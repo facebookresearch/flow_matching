@@ -75,9 +75,8 @@ def _exact_diff_to_float64(x: Tensor, y: Tensor) -> Tensor:
     return _exact_mixed_diff_to_float64(x, y)
 
 
-def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
+def _promote_float_dtypes(dx: torch.dtype, dy: torch.dtype) -> torch.dtype:
     """Pure-Python real-to-float dtype promotion (avoids torch.promote_types Dynamo breaks)."""
-    dx, dy = x.dtype, y.dtype
     if dx.is_complex or dy.is_complex:
         raise TypeError("Manifold operations do not support complex tensors.")
     if dx == dy:
@@ -91,6 +90,31 @@ def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
     if dx == torch.float64 or dy == torch.float64:
         return torch.float64
     return torch.float32
+
+
+def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
+    """Pure-Python real-to-float dtype promotion for two tensors."""
+    return _promote_float_dtypes(x.dtype, y.dtype)
+
+
+def _is_jit_tracing() -> bool:
+    fn = getattr(torch.jit, "is_tracing", None)
+    return bool(fn()) if callable(fn) else False
+
+
+def _can_cpu_data_branch(x: Tensor, *others: Tensor) -> bool:
+    """Return True only for plain eager CPU tensors outside compile/JIT/functorch."""
+    if _is_compiling() or x.device.type != "cpu" or type(x) is not Tensor:
+        return False
+    if _is_jit_tracing():
+        return False
+    is_ft = torch._C._functorch.is_functorch_wrapped_tensor
+    if is_ft(x):
+        return False
+    for t in others:
+        if type(t) is not Tensor or is_ft(t):
+            return False
+    return True
 
 
 def _promoted_geodesic_dtype(
@@ -242,7 +266,7 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
             or not (x.is_floating_point() and y.is_floating_point())
             else torch.float32
         )
-        x_acc, y_acc = torch.broadcast_tensors(
+        x_acc, y_acc = torch.broadcast_tensors(  # type: ignore[no-untyped-call]
             x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
         )
         non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
@@ -294,7 +318,9 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
     def _validate_geodesic_coefficients(
         x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
     ) -> None:
-        point_shape = torch.broadcast_shapes(x_0.shape, x_1.shape)
+        point_shape = torch.broadcast_shapes(  # type: ignore[no-untyped-call]
+            x_0.shape, x_1.shape
+        )
         coeff_target = (*point_shape[:-1], 1) if len(point_shape) > 0 else ()
         for name, coeff in (("alpha_t", alpha_t), ("d_alpha_t", d_alpha_t)):
             if coeff.ndim > 0 and coeff.shape[-1] != 1:
@@ -303,7 +329,9 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
                     f"dimension 1), got shape {tuple(coeff.shape)}."
                 )
             try:
-                merged = torch.broadcast_shapes(coeff_target, coeff.shape)
+                merged = torch.broadcast_shapes(  # type: ignore[no-untyped-call]
+                    coeff_target, coeff.shape
+                )
             except RuntimeError as exc:
                 raise ValueError(
                     f"{name} with shape {tuple(coeff.shape)} cannot broadcast to "
@@ -367,9 +395,11 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
     def _jvp_geodesic_and_velocity(
         self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
     ) -> Tuple[Tensor, Tensor]:
-        x_0_b, x_1_b = torch.broadcast_tensors(x_0, x_1)
+        x_0_b, x_1_b = torch.broadcast_tensors(  # type: ignore[no-untyped-call]
+            x_0, x_1
+        )
         common_dtype = _promoted_float_dtype(alpha_t, d_alpha_t)
-        alpha_b, d_alpha_b = torch.broadcast_tensors(
+        alpha_b, d_alpha_b = torch.broadcast_tensors(  # type: ignore[no-untyped-call]
             alpha_t.to(dtype=common_dtype), d_alpha_t.to(dtype=common_dtype)
         )
 
@@ -488,6 +518,35 @@ def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor, half_u: Tensor) ->
     small = da.abs() <= 0.5
     coef = torch.where(small, da * 2.0, da)
     return coef * torch.where(small, half_u, x_1 - x_0)
+
+
+def _euclidean_interp_and_vel(
+    x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+) -> Tuple[Tensor, Tensor]:
+    """Compute Euclidean ``(x_t, dx_t)`` using direct ``u = x_1 - x_0`` on eager CPU when finite."""
+    if _can_cpu_data_branch(x_0, x_1, alpha_t, d_alpha_t):
+        u = x_1 - x_0
+        with torch.no_grad():
+            u_fin = bool(torch.isfinite(u.sum()))
+        if u_fin:
+            a = alpha_t.to(dtype=u.dtype)
+            da = d_alpha_t.to(dtype=u.dtype)
+            near_end = a > 0.5
+            if a.numel() == 1:
+                if bool(near_end.item()):
+                    x_t = x_1 + (a - 1.0) * u
+                else:
+                    x_t = x_0 + a * u
+            else:
+                base = torch.where(near_end, x_1, x_0)
+                coef = torch.where(near_end, a - 1.0, a)
+                x_t = base + coef * u
+            return x_t, da * u
+    half_u = _euclidean_half_disp(x_0, x_1)
+    return (
+        _euclidean_interp(x_0, x_1, alpha_t, half_u),
+        _euclidean_vel(x_0, x_1, d_alpha_t, half_u),
+    )
 
 
 class Euclidean(_TrackedOverrideMixin, Manifold):
@@ -679,12 +738,12 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
         else:
             pt_dtype = _promoted_float_dtype(x_0, x_1)
             out_x_dtype = (
-                _promoted_float_dtype(x_0.new_empty((), dtype=pt_dtype), alpha_t)
+                _promote_float_dtypes(pt_dtype, alpha_t.dtype)
                 if alpha_t.ndim > 0 or pt_dtype == torch.float64
                 else pt_dtype
             )
             out_dx_dtype = (
-                _promoted_float_dtype(x_0.new_empty((), dtype=pt_dtype), d_alpha_t)
+                _promote_float_dtypes(pt_dtype, d_alpha_t.dtype)
                 if d_alpha_t.ndim > 0 or pt_dtype == torch.float64
                 else pt_dtype
             )
@@ -707,20 +766,15 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
                 )
                 x_0_f = x_0.to(dtype=work_dtype)
                 x_1_f = x_1.to(dtype=work_dtype)
-                a_f = alpha_t.to(dtype=work_dtype)
-                half_u_f = _euclidean_half_disp(x_0_f, x_1_f)
-                x_t = _euclidean_interp(x_0_f, x_1_f, a_f, half_u_f).to(
-                    dtype=out_x_dtype
+                x_t_w, dx_t_w = _euclidean_interp_and_vel(
+                    x_0_f, x_1_f, alpha_t, d_alpha_t
                 )
-                dx_t = _euclidean_vel(x_0_f, x_1_f, d_alpha_t, half_u_f).to(
-                    dtype=out_dx_dtype
-                )
+                x_t = x_t_w.to(dtype=out_x_dtype)
+                dx_t = dx_t_w.to(dtype=out_dx_dtype)
             else:
                 x_0_p = x_0.to(dtype=pt_dtype)
                 x_1_p = x_1.to(dtype=pt_dtype)
-                half_u = _euclidean_half_disp(x_0_p, x_1_p)
-                x_t = _euclidean_interp(x_0_p, x_1_p, alpha_t, half_u)
-                dx_t = _euclidean_vel(x_0_p, x_1_p, d_alpha_t, half_u)
+                x_t, dx_t = _euclidean_interp_and_vel(x_0_p, x_1_p, alpha_t, d_alpha_t)
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
         return x_t, dx_t
