@@ -4,15 +4,14 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor
 
+from flow_matching.utils.manifolds.manifold import _is_compiling
 
-def _is_jit_tracing() -> bool:
-    fn = getattr(torch.jit, "is_tracing", None)
-    return bool(fn()) if callable(fn) else False
+_JIT_IS_TRACING: Optional[Callable[[], bool]] = getattr(torch.jit, "is_tracing", None)
 
 
 def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> Tensor:
@@ -85,7 +84,9 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
     # subsequent in-place mutations to input_tensor and can save inference-mode
     # time grids for backward. Under no_grad / inference_mode, return a true
     # zero-copy broadcast view.
-    if torch.is_grad_enabled() or _is_jit_tracing():
+    if torch.is_grad_enabled() or (
+        not _is_compiling() and _JIT_IS_TRACING is not None and _JIT_IS_TRACING()
+    ):
         input_tensor = input_tensor.clone()
     return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
         expand_to
