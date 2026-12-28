@@ -360,7 +360,7 @@ class TestCoreBranchCoverage(unittest.TestCase):
             except RuntimeError as exc:
                 if "softmax_lastdim_kernel_impl" not in str(
                     exc
-                ) and "not implemented for 'Half'" not in str(exc):
+                ) or "not implemented for 'Half'" not in str(exc):
                     raise
                 has_cpu_half_softmax = False
             if has_cpu_half_softmax:

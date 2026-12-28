@@ -20,7 +20,7 @@ _CONSTRAINED_JOB_SCOPES: dict[
     str, dict[str, tuple[tuple[int, ...], tuple[str, ...]]]
 ] = {
     "ci.yaml": {
-        "test-cpu": ((10, 11, 12, 13), ("torch", "mypy")),
+        "test-cpu": ((10, 11, 12, 13, 14), ("torch", "mypy")),
         "package": ((12,), ("torch",)),
         "docs": ((10,), ("torch",)),
     },
@@ -42,8 +42,7 @@ _YAML_METADATA_LINE_RE = re.compile(
 _BOOTSTRAP_INSTALL_RE = re.compile(
     r'(?:python|"\$VENV_DIR/bin/python") -m pip install '
     r"(?:--upgrade pip(?: setuptools| build(?: twine)?)?|"
-    r"--no-deps --no-build-isolation -e \.|"
-    r"dist/\*\.(?:whl|tar\.gz))"
+    r"--no-deps --no-build-isolation -e \.)"
 )
 _DRY_RUN_DEV_RE = re.compile(
     r'python -m pip install --dry-run --no-build-isolation "\.\[dev\]"'
@@ -117,6 +116,13 @@ def _split_shell_commands(line: str) -> list[str]:
             buf = []
             idx += 2
             continue
+        if ch == "&" and (
+            (idx > 0 and line[idx - 1] in (">", "<"))
+            or (idx + 1 < len(line) and line[idx + 1] == ">")
+        ):
+            buf.append(ch)
+            idx += 1
+            continue
         if ch in ("|", "&"):
             part = "".join(buf).strip()
             if part:
@@ -185,9 +191,14 @@ def _validate_floor_job_constraints(
     scope_label: str,
     expected_pins: tuple[str, ...],
 ) -> None:
+    cleaned_block = "\n".join(
+        _strip_unquoted_comment(line)
+        for line in floor_block.splitlines()
+        if not line.lstrip().startswith("#")
+    )
     heredoc_match = re.search(
         r"cat\s+<<'EOF'\s*>\s*\"\$FLOOR_CONSTRAINTS\"\n(.*?)\n\s*EOF\b",
-        floor_block,
+        cleaned_block,
         re.S,
     )
     if heredoc_match is None:
@@ -203,12 +214,22 @@ def _validate_floor_job_constraints(
     grep_marker = (
         "grep -E '^mypy==' .github/ci-constraints.txt >> \"$FLOOR_CONSTRAINTS\""
     )
-    if grep_marker not in floor_block:
+    normalized_block = re.sub(r"\\\n\s*", " ", cleaned_block)
+    norm_heredoc = re.search(
+        r"cat\s+<<'EOF'\s*>\s*\"\$FLOOR_CONSTRAINTS\"\n(.*?)\n\s*EOF\b",
+        normalized_block,
+        re.S,
+    )
+    assert norm_heredoc is not None
+    if grep_marker not in normalized_block:
         raise AssertionError(
             f"{scope_label}: must append mypy pin from .github/ci-constraints.txt to $FLOOR_CONSTRAINTS"
         )
-    normalized_block = re.sub(r"\\\n\s*", " ", floor_block)
     grep_pos = normalized_block.index(grep_marker)
+    if grep_pos < norm_heredoc.end():
+        raise AssertionError(
+            f"{scope_label}: mypy pin must be appended after $FLOOR_CONSTRAINTS heredoc"
+        )
     mypy_installs = [
         cmd for cmd in _extract_pip_installs(floor_block) if re.search(r"\bmypy\b", cmd)
     ]
@@ -629,7 +650,22 @@ class TestPackagingAndManifest(unittest.TestCase):
                 "ci-extended.yaml:min-deps-examples",
                 floor_specs["min-deps-examples"],
             )
-        # Positive fixtures: continuation lines, --constraint flag, and comments pass.
+        with self.assertRaisesRegex(AssertionError, "must be appended after"):
+            _validate_floor_job_constraints(
+                core_block.replace(grep_stmt, "").replace(
+                    "cat <<'EOF' > \"$FLOOR_CONSTRAINTS\"",
+                    f"{grep_stmt}\n          cat <<'EOF' > \"$FLOOR_CONSTRAINTS\"",
+                ),
+                "ci-extended.yaml:min-deps-core",
+                floor_specs["min-deps-core"],
+            )
+        with self.assertRaisesRegex(AssertionError, "must append mypy pin"):
+            _validate_floor_job_constraints(
+                core_block.replace(grep_stmt, f"# {grep_stmt}"),
+                "ci-extended.yaml:min-deps-core",
+                floor_specs["min-deps-core"],
+            )
+        # Positive fixtures: continuation lines, --constraint flag, redirections, and comments pass.
         _validate_ci_constraints(
             constraints_text,
             {
@@ -637,10 +673,105 @@ class TestPackagingAndManifest(unittest.TestCase):
                     'python-version: "3.11"\n'
                     "# Note: pip install order matters.\n"
                     "python -m pip install \\\n"
-                    "  --constraint .github/ci-constraints.txt torch torchvision mypy\n"
+                    "  --constraint .github/ci-constraints.txt torch torchvision mypy 2>&1\n"
                 )
             },
         )
+
+    def test_setup_py_declares_pypi_project_urls_keywords_and_python_classifiers(
+        self,
+    ) -> None:
+        setup_path = _REPO_ROOT / "setup.py"
+        setup_src = setup_path.read_text(encoding="utf-8")
+        tree = ast.parse(setup_src, filename=str(setup_path))
+
+        # Parse top-level URL & PROJECT_URLS constants plus setup(...) kwargs via AST.
+        url_val: str | None = None
+        project_urls: dict[str, str] = {}
+        setup_call: ast.Call | None = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name) and target.id == "URL":
+                    val = ast.literal_eval(node.value)
+                    if isinstance(val, str):
+                        url_val = val
+                elif isinstance(target, ast.Name) and target.id == "PROJECT_URLS":
+                    self.assertIsInstance(node.value, ast.Dict)
+                    assert isinstance(node.value, ast.Dict)
+                    for k_node, v_node in zip(node.value.keys, node.value.values):
+                        assert k_node is not None
+                        k = ast.literal_eval(k_node)
+                        if isinstance(v_node, ast.Name) and v_node.id == "URL":
+                            assert url_val is not None
+                            project_urls[k] = url_val
+                        elif isinstance(v_node, ast.JoinedStr):
+                            parts: list[str] = []
+                            for p in v_node.values:
+                                if isinstance(p, ast.Constant) and isinstance(
+                                    p.value, str
+                                ):
+                                    parts.append(p.value)
+                                elif (
+                                    isinstance(p, ast.FormattedValue)
+                                    and isinstance(p.value, ast.Name)
+                                    and p.value.id == "URL"
+                                ):
+                                    assert url_val is not None
+                                    parts.append(url_val)
+                                else:
+                                    self.fail(
+                                        f"Unexpected expression in PROJECT_URLS[{k!r}]"
+                                    )
+                            project_urls[k] = "".join(parts)
+                        else:
+                            project_urls[k] = ast.literal_eval(v_node)
+            elif (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr == "setup"
+            ):
+                setup_call = node.value
+
+        self.assertIsNotNone(setup_call, "Could not locate setuptools.setup(...) call")
+        assert setup_call is not None
+        kw = {k.arg: k.value for k in setup_call.keywords if k.arg is not None}
+
+        for label in (
+            "Homepage",
+            "Documentation",
+            "Repository",
+            "Changelog",
+            "Issue Tracker",
+            "Paper",
+        ):
+            self.assertIn(label, project_urls, f"setup.py PROJECT_URLS missing {label}")
+            self.assertTrue(
+                project_urls[label].startswith("https://"),
+                f"PROJECT_URLS[{label!r}] must use https://, got {project_urls[label]!r}",
+            )
+        self.assertIn("project_urls", kw, "setuptools.setup() must pass project_urls")
+        self.assertIn("keywords", kw, "setuptools.setup() must pass keywords")
+        keywords = ast.literal_eval(kw["keywords"])
+        self.assertIsInstance(keywords, list)
+        self.assertGreaterEqual(len(keywords), 4)
+
+        classifiers = ast.literal_eval(kw["classifiers"])
+        self.assertIn("Operating System :: OS Independent", classifiers)
+        self.assertIn("Intended Audience :: Science/Research", classifiers)
+        ci_text = (_REPO_ROOT / ".github" / "workflows" / "ci.yaml").read_text(
+            encoding="utf-8"
+        )
+        test_cpu_block = _extract_job_block(ci_text, "test-cpu")
+        matrix_versions = re.findall(r'"(3\.\d+)"', test_cpu_block)
+        self.assertGreaterEqual(len(matrix_versions), 5)
+        for ver in matrix_versions:
+            self.assertIn(
+                f"Programming Language :: Python :: {ver}",
+                classifiers,
+                f"setup.py classifiers missing Python {ver} tested in ci.yaml:test-cpu",
+            )
 
 
 if __name__ == "__main__":

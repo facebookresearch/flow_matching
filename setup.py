@@ -71,9 +71,18 @@ readme_path = os.path.join(_ROOT_DIR, "README.md")
 
 try:
     with open(readme_path, encoding="utf-8") as f:
-        long_description = "\n" + f.read()
+        long_description = f.read()
 except FileNotFoundError:
     long_description = DESCRIPTION
+
+PROJECT_URLS = {
+    "Homepage": URL,
+    "Documentation": "https://facebookresearch.github.io/flow_matching/",
+    "Repository": URL,
+    "Changelog": f"{URL}/blob/main/CHANGELOG.md",
+    "Issue Tracker": f"{URL}/issues",
+    "Paper": "https://arxiv.org/abs/2412.06264",
+}
 
 setuptools.setup(
     name=NAME,
@@ -85,6 +94,17 @@ setuptools.setup(
     author_email=EMAIL,
     python_requires=REQUIRES_PYTHON,
     url=URL,
+    project_urls=PROJECT_URLS,
+    keywords=[
+        "flow matching",
+        "generative modeling",
+        "pytorch",
+        "ode",
+        "sde",
+        "riemannian",
+        "discrete flow matching",
+        "optimal transport",
+    ],
     packages=setuptools.find_packages(include=["flow_matching", "flow_matching.*"]),
     package_data={"flow_matching": ["py.typed"]},
     extras_require={
@@ -107,12 +127,16 @@ setuptools.setup(
     classifiers=[
         # Trove classifiers
         # Full list: https://pypi.python.org/pypi?%3Aaction=list_classifiers
+        "Intended Audience :: Developers",
+        "Intended Audience :: Science/Research",
+        "Operating System :: OS Independent",
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Programming Language :: Python :: 3 :: Only",
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
         "Typing :: Typed",
     ],
 )
