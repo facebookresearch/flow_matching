@@ -12,6 +12,15 @@ from torch.nn import Module, Parameter, ParameterList
 logger = logging.getLogger(__name__)
 
 
+def _has_internal_overlap(t: torch.Tensor) -> bool:
+    if t.layout != torch.strided or t.numel() <= 1 or t.is_meta:
+        return False
+    checker = getattr(torch, "_debug_has_internal_overlap", None)
+    if callable(checker):
+        return bool(checker(t) != 0)
+    return any(stride == 0 and size > 1 for stride, size in zip(t.stride(), t.shape))
+
+
 def _set_submodule_param(root: Module, dotted_name: str, param: Parameter) -> None:
     parent_path, _, attr_name = dotted_name.rpartition(".")
     parent = root.get_submodule(parent_path) if parent_path else root
@@ -818,7 +827,11 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
             sh = module.shadow_params[idx]
             if sh.layout == torch.strided and sh.numel() > 0 and not sh.is_meta:
                 skey = (sh.device, sh.untyped_storage().data_ptr())
-                if skey in live_storage_keys or skey in seen_shadow_storages:
+                if (
+                    skey in live_storage_keys
+                    or skey in seen_shadow_storages
+                    or _has_internal_overlap(sh)
+                ):
                     with torch.inference_mode(False), torch.no_grad():
                         detached_sh = Parameter(
                             sh.detach().clone(), requires_grad=False
@@ -970,6 +983,15 @@ class EMA(Module):
         return super().train(mode)
 
     def update_ema(self) -> None:
+        tracked = self._tracked_params()
+        pairs = list(zip(self.shadow_params, tracked))
+        for shadow, param in pairs:
+            if shadow.shape != param.shape:
+                raise ValueError(
+                    f"EMA shadow shape {tuple(shadow.shape)} does not match its "
+                    f"parameter shape {tuple(param.shape)}; re-create the EMA after "
+                    "changing the model."
+                )
         with torch.inference_mode(self.num_updates.is_inference()), torch.no_grad():
             self.num_updates += 1
         # Compute lerp weight without GPU-CPU syncs:
@@ -997,9 +1019,6 @@ class EMA(Module):
                     (1.0 + num_updates_f) / (10.0 + num_updates_f), max=self.decay
                 )
                 weight_t = 1.0 - decay_t
-
-        tracked = self._tracked_params()
-        pairs = list(zip(self.shadow_params, tracked))
 
         # Verify no two strided tensors share underlying storage (e.g. overlapping
         # views installed by load_state_dict(assign=True)) before using in-place
@@ -1033,6 +1052,8 @@ class EMA(Module):
                     and shadow.device == param.device
                     and shadow.device.type in ("cpu", "cuda")
                     and shadow.dtype == param.dtype
+                    and shadow.shape == param.shape
+                    and not _has_internal_overlap(shadow)
                     and shadow.dtype.is_floating_point
                 ):
                     key = (shadow.device, shadow.dtype)
@@ -1066,10 +1087,14 @@ class EMA(Module):
                                 d_grp = decay_t.to(device=dev, dtype=work_dt)
                             w_grp = weight_t.to(device=dev, dtype=work_dt)
                         # Budget temporary buffers at max(64 MiB, largest single
-                        # tensor's working scratch): 3 working copies (half_s,
-                        # half_p, diffs) for both fp32/fp64 and fp16/bf16 (12 B/elem).
+                        # tensor's working scratch): diffs only on the default
+                        # fp32/fp64 path (shadows are halved in place), 3 working
+                        # copies on the small-decay path, 12 B/elem for fp16/bf16.
                         bytes_per_elem = (
-                            12 if is_low_prec else 3 * shadows_grp[0].element_size()
+                            12
+                            if is_low_prec
+                            else (3 if small_decay else 1)
+                            * shadows_grp[0].element_size()
                         )
 
                         def _flush_chunk(
@@ -1089,6 +1114,21 @@ class EMA(Module):
                                 else:
                                     for dst, src in zip(sc, pc):
                                         dst.copy_(src)
+                                return
+                            if not _low and not _small_decay:
+                                # Default fp32/fp64 path: halve the shadows in place
+                                # (no copies). 0.5 * p is exact for normal p, so the
+                                # alpha=0.5 subtraction rounds once, like (s - p) / 2.
+                                # Always restore scale by 2.0 in finally so mid-update
+                                # OOM or interrupts never leave shadow_params halved.
+                                torch._foreach_mul_(sc, 0.5)
+                                try:
+                                    diffs = torch._foreach_sub(sc, pc, alpha=0.5)
+                                    torch._foreach_mul_(diffs, _w)
+                                    torch._foreach_sub_(sc, diffs)
+                                    del diffs
+                                finally:
+                                    torch._foreach_mul_(sc, 2.0)
                                 return
                             # Evaluate on halved operands and double back: scaling
                             # by 0.5 / 2 is exact for normal values (bitwise equal

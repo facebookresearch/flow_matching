@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import importlib
+import importlib.machinery
 import importlib.util
 import pathlib
 import sys
@@ -26,13 +27,23 @@ _HAS_EINOPS = importlib.util.find_spec("einops") is not None
 _TEXT_ROOT_NAMES = ("data", "logic", "model", "scripts", "utils", "train", "run_train")
 
 
+def _make_stub_module(name: str, is_package: bool = False) -> types.ModuleType:
+    mod = types.ModuleType(name)
+    mod.__spec__ = importlib.machinery.ModuleSpec(
+        name, loader=None, is_package=is_package
+    )
+    if is_package:
+        mod.__path__ = []  # type: ignore[attr-defined]
+    return mod
+
+
 def _dummy_hf_stubs() -> Dict[str, Any]:
-    ds_mod = types.ModuleType("datasets")
+    ds_mod = _make_stub_module("datasets")
     ds_mod.DatasetDict = dict  # type: ignore[attr-defined]
     ds_mod.load_dataset = lambda *a, **kw: None  # type: ignore[attr-defined]
-    tr_mod = types.ModuleType("transformers")
+    tr_mod = _make_stub_module("transformers", is_package=True)
     tr_mod.GPT2TokenizerFast = SimpleNamespace(from_pretrained=lambda *a, **kw: None)  # type: ignore[attr-defined]
-    tu_mod = types.ModuleType("transformers.tokenization_utils")
+    tu_mod = _make_stub_module("transformers.tokenization_utils")
     tu_mod.PreTrainedTokenizer = object  # type: ignore[attr-defined]
     tr_mod.tokenization_utils = tu_mod  # type: ignore[attr-defined]
     return {
@@ -347,7 +358,7 @@ class TestTextOvernightFixes(unittest.TestCase):
         import weakref
 
         stubs: Dict[str, Any] = {**_dummy_hf_stubs()}
-        model_stub = types.ModuleType("model")
+        model_stub = _make_stub_module("model")
         model_stub.Transformer = object  # type: ignore[attr-defined]
         stubs["model"] = model_stub
         if not _HAS_OMEGACONF:
@@ -355,9 +366,11 @@ class TestTextOvernightFixes(unittest.TestCase):
                 OmegaConf=SimpleNamespace(), DictConfig=dict
             )
         if importlib.util.find_spec("tqdm") is None:
-            tqdm_stub = types.ModuleType("tqdm")
+            tqdm_stub = _make_stub_module("tqdm")
             tqdm_stub.tqdm = lambda it, **_kw: it  # type: ignore[attr-defined]
             stubs["tqdm"] = tqdm_stub
+        if importlib.util.find_spec("wandb") is None:
+            stubs["wandb"] = _make_stub_module("wandb")
         with _scoped_text_env(stubs), tempfile.TemporaryDirectory() as td:
             ev_mod = importlib.import_module("scripts.eval")
 
@@ -448,6 +461,402 @@ class TestTextOvernightFixes(unittest.TestCase):
                     perplexity_n_samples=2,
                 )
             self.assertEqual(wrapper_alive_during_eval, [False])
+
+    def test_rejected_load_leaves_sampler_unchanged(self) -> None:
+        stubs: Dict[str, Any] = {**_dummy_hf_stubs()}
+        if not _HAS_OMEGACONF:
+            stubs["omegaconf"] = SimpleNamespace(
+                OmegaConf=SimpleNamespace(), DictConfig=dict
+            )
+        with _scoped_text_env(stubs):
+            du_mod = importlib.import_module("data.utils")
+
+            class _SeqDS(torch.utils.data.Dataset):
+                def __init__(self, n: int) -> None:
+                    self._n = n
+
+                def __len__(self) -> int:
+                    return self._n
+
+                def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+                    return {"input_ids": torch.tensor([idx])}
+
+            sampler = du_mod.StatefulDistributedSampler(
+                _SeqDS(100), num_replicas=2, rank=0, seed=42
+            )
+            with self.assertRaisesRegex(ValueError, "seed"):
+                sampler.load_state_dict({"yielded": 4, "epoch": 5, "seed": "bad"})
+            self.assertEqual(
+                (sampler.epoch, sampler.seed, sampler.yielded, sampler.consumed),
+                (0, 42, 0, 0),
+            )
+
+    def test_train_state_restore_preflights_samplers_and_handles_fifo_and_symlink(
+        self,
+    ) -> None:
+        import os
+        import tempfile
+
+        stubs: Dict[str, Any] = {**_dummy_hf_stubs()}
+        if not _HAS_OMEGACONF:
+            stubs["omegaconf"] = SimpleNamespace(
+                OmegaConf=SimpleNamespace(), DictConfig=dict
+            )
+        with _scoped_text_env(stubs), tempfile.TemporaryDirectory() as td:
+            du_mod = importlib.import_module("data.utils")
+            state_mod = importlib.import_module("logic.state")
+
+            class _SeqDS(torch.utils.data.Dataset):
+                def __init__(self, n: int) -> None:
+                    self._n = n
+
+                def __len__(self) -> int:
+                    return self._n
+
+                def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+                    return {"input_ids": torch.tensor([idx])}
+
+            cuda_devs = (
+                list(range(torch.cuda.device_count()))
+                if torch.cuda.is_available()
+                else []
+            )
+            with torch.random.fork_rng(devices=cuda_devs):
+                # 1) Save checkpoint with train_len=12, test_len=8, weight=3, lr=0.3, step=3, seeds=3
+                m_src = nn.Linear(2, 2, bias=False)
+                with torch.no_grad():
+                    m_src.weight.fill_(3.0)
+                opt_src = torch.optim.SGD(m_src.parameters(), lr=0.3)
+                ds_src = SimpleNamespace(
+                    train=SimpleNamespace(
+                        sampler=du_mod.StatefulDistributedSampler(
+                            _SeqDS(12), num_replicas=1, rank=0, seed=3
+                        )
+                    ),
+                    test=SimpleNamespace(
+                        sampler=du_mod.StatefulDistributedSampler(
+                            _SeqDS(8), num_replicas=1, rank=0, seed=3
+                        )
+                    ),
+                )
+                ts_src = state_mod.TrainState(
+                    model=m_src, optimizer=opt_src, step=3, data_state=ds_src
+                )
+                ckpt_path = pathlib.Path(td) / "checkpoint.pth"
+                ts_src.save_checkpoint(ckpt_path, rank=0)
+
+                # 2) Restore into train_len=13, test_len=8: must raise ValueError WITHOUT
+                #    mutating weight, lr, step, test_seed, or train_seed!
+                m_dst = nn.Linear(2, 2, bias=False)
+                with torch.no_grad():
+                    m_dst.weight.fill_(1.0)
+                opt_dst = torch.optim.SGD(m_dst.parameters(), lr=0.1)
+                ds_dst = SimpleNamespace(
+                    train=SimpleNamespace(
+                        sampler=du_mod.StatefulDistributedSampler(
+                            _SeqDS(13), num_replicas=1, rank=0, seed=1
+                        )
+                    ),
+                    test=SimpleNamespace(
+                        sampler=du_mod.StatefulDistributedSampler(
+                            _SeqDS(8), num_replicas=1, rank=0, seed=1
+                        )
+                    ),
+                )
+                ts_dst = state_mod.TrainState(
+                    model=m_dst, optimizer=opt_dst, step=1, data_state=ds_dst
+                )
+                with self.assertRaisesRegex(ValueError, "dataset_len mismatch"):
+                    ts_dst.restore_checkpoint(
+                        ckpt_path, device=torch.device("cpu"), rank=0
+                    )
+                self.assertEqual(float(m_dst.weight[0, 0].item()), 1.0)
+                self.assertEqual(float(opt_dst.param_groups[0]["lr"]), 0.1)
+                self.assertEqual(ts_dst.step, 1)
+                self.assertEqual(ds_dst.test.sampler.seed, 1)
+                self.assertEqual(ds_dst.train.sampler.seed, 1)
+
+                # 3) Symlinked regular checkpoint still loads cleanly!
+                sym_ckpt = pathlib.Path(td) / "linked_checkpoint.pth"
+                sym_ckpt.symlink_to(ckpt_path)
+                m_ok = nn.Linear(2, 2, bias=False)
+                with torch.no_grad():
+                    m_ok.weight.fill_(1.0)
+                opt_ok = torch.optim.SGD(m_ok.parameters(), lr=0.1)
+                ds_ok = SimpleNamespace(
+                    train=SimpleNamespace(
+                        sampler=du_mod.StatefulDistributedSampler(
+                            _SeqDS(12), num_replicas=1, rank=0, seed=1
+                        )
+                    ),
+                    test=SimpleNamespace(
+                        sampler=du_mod.StatefulDistributedSampler(
+                            _SeqDS(8), num_replicas=1, rank=0, seed=1
+                        )
+                    ),
+                )
+                ts_ok = state_mod.TrainState(
+                    model=m_ok, optimizer=opt_ok, step=1, data_state=ds_ok
+                )
+                ts_ok.restore_checkpoint(sym_ckpt, device=torch.device("cpu"), rank=0)
+                self.assertEqual(float(m_ok.weight[0, 0].item()), 3.0)
+                self.assertEqual(ts_ok.step, 3)
+
+                # 4) FIFO at checkpoint path fails immediately without blocking!
+                if hasattr(os, "mkfifo"):
+                    import threading
+
+                    fifo_ckpt = pathlib.Path(td) / "fifo_checkpoint.pth"
+                    os.mkfifo(fifo_ckpt)
+                    box: Dict[str, Any] = {}
+
+                    def _restore_fifo() -> None:
+                        try:
+                            ts_ok.restore_checkpoint(
+                                fifo_ckpt, device=torch.device("cpu"), rank=0
+                            )
+                        except BaseException as exc:
+                            box["exc"] = exc
+
+                    th = threading.Thread(target=_restore_fifo, daemon=True)
+                    th.start()
+                    th.join(timeout=20)
+                    if th.is_alive():
+                        os.close(os.open(fifo_ckpt, os.O_WRONLY | os.O_NONBLOCK))
+                        th.join(timeout=20)
+                        self.fail("restore_checkpoint blocked on a FIFO")
+                    self.assertIsInstance(box.get("exc"), ValueError)
+                    self.assertIn("regular file", str(box["exc"]))
+
+                # 5) A dangling symlink must fail loud instead of restarting at step 1!
+                dangling = pathlib.Path(td) / "dangling_checkpoint.pth"
+                dangling.symlink_to(pathlib.Path(td) / "missing" / "checkpoint.pth")
+                with self.assertRaisesRegex(FileNotFoundError, "missing file"):
+                    ts_ok.restore_checkpoint(
+                        dangling, device=torch.device("cpu"), rank=0
+                    )
+                self.assertEqual(ts_ok.step, 3)
+
+    def _train_test_stubs(self) -> Dict[str, Any]:
+        stubs: Dict[str, Any] = {**_dummy_hf_stubs()}
+        model_stub = _make_stub_module("model")
+        model_stub.Transformer = object  # type: ignore[attr-defined]
+        stubs["model"] = model_stub
+        if not _HAS_OMEGACONF:
+            oc_stub = _make_stub_module("omegaconf", is_package=True)
+            oc_stub.OmegaConf = SimpleNamespace(is_config=lambda _x: False)  # type: ignore[attr-defined]
+            oc_stub.DictConfig = dict  # type: ignore[attr-defined]
+            dc_stub = _make_stub_module("omegaconf.dictconfig")
+            dc_stub.DictConfig = dict  # type: ignore[attr-defined]
+            oc_stub.dictconfig = dc_stub  # type: ignore[attr-defined]
+            stubs["omegaconf"] = oc_stub
+            stubs["omegaconf.dictconfig"] = dc_stub
+        if importlib.util.find_spec("tqdm") is None:
+            tqdm_stub = _make_stub_module("tqdm")
+            tqdm_stub.tqdm = lambda it, **_kw: it  # type: ignore[attr-defined]
+            stubs["tqdm"] = tqdm_stub
+        if importlib.util.find_spec("wandb") is None:
+            stubs["wandb"] = _make_stub_module("wandb")
+        return stubs
+
+    def _train_test_cfg(self, td: str, opt_name: Any) -> Any:
+        class _DictNS(dict):
+            def __getattr__(self, item: str) -> Any:
+                try:
+                    return self[item]
+                except KeyError as exc:
+                    raise AttributeError(item) from exc
+
+        return _DictNS(
+            work_dir=td,
+            compute=_DictNS(ngpus=1, nodes=1),
+            logging=_DictNS(
+                log_freq=1,
+                log_lr_every=1,
+                log_file_name="stdout.log",
+                enable_wandb=False,
+                entity=None,
+                project="p",
+                group=None,
+            ),
+            data=_DictNS(train="d", valid="d", cache_dir=td, num_workers=0),
+            training=_DictNS(
+                batch_size=2,
+                snapshot=1,
+                eval_freq=1,
+                perplexity_freq=1,
+                seed=0,
+            ),
+            eval=_DictNS(
+                batch_size=2,
+                sample_batch_size=2,
+                perplexity=False,
+                perplexity_batch_size=2,
+            ),
+            optim=_DictNS(
+                optimizer=opt_name,
+                lr=1e-3,
+                beta1=0.9,
+                beta2=0.95,
+                eps=1e-8,
+                weight_decay=0.0,
+                fused=False,
+                warmup=0,
+                grad_clip=1.0,
+                eta_min_ratio=0.1,
+                n_iters=1,
+                log_lr_every=1,
+            ),
+            flow=_DictNS(
+                source_distribution="uniform",
+                loss_function="cross_entropy",
+                exponent=1.0,
+                scheduler_type="polynomial",
+                sampling_steps=2,
+            ),
+            model=_DictNS(
+                hidden_size=16,
+                cond_dim=8,
+                length=4,
+                n_blocks=1,
+                n_heads=2,
+                dropout=0.0,
+                compile=False,
+                time_factor=1000.0,
+            ),
+        )
+
+    def test_train_rejects_unsupported_optimizer_before_logger_and_tokenizer(
+        self,
+    ) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            stubs = self._train_test_stubs()
+            with _scoped_text_env(stubs):
+                tr_mod = importlib.import_module("train")
+                logger_calls: List[bool] = []
+                tok_calls: List[bool] = []
+
+                def _fail_logger(**_kw: Any) -> Any:
+                    logger_calls.append(True)
+                    raise AssertionError("TrainLogger must not be initialized")
+
+                def _fail_tok(*_a: Any, **_kw: Any) -> Any:
+                    tok_calls.append(True)
+                    raise AssertionError("Tokenizer must not be loaded")
+
+                cuda_devs = (
+                    list(range(torch.cuda.device_count()))
+                    if torch.cuda.is_available()
+                    else []
+                )
+                with (
+                    torch.random.fork_rng(devices=cuda_devs),
+                    patch.object(
+                        tr_mod.logging, "TrainLogger", side_effect=_fail_logger
+                    ),
+                    patch.object(
+                        tr_mod,
+                        "GPT2TokenizerFast",
+                        SimpleNamespace(from_pretrained=_fail_tok),
+                    ),
+                ):
+                    for bad_opt in ("SGD", "Adam", "adamw", None, 123):
+                        bad_cfg = self._train_test_cfg(td, bad_opt)
+                        with self.assertRaisesRegex(
+                            ValueError, "Unsupported optim.optimizer"
+                        ):
+                            tr_mod.run_train(rank=0, cfg=bad_cfg)
+                self.assertEqual(logger_calls, [])
+                self.assertEqual(tok_calls, [])
+
+    def test_train_closes_iterators_in_finally(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            stubs = self._train_test_stubs()
+            cfg = self._train_test_cfg(td, "AdamW")
+            with _scoped_text_env(stubs):
+                tr_mod = importlib.import_module("train")
+                closed: List[str] = []
+
+                class _TrackedIter:
+                    def __init__(self, tag: str) -> None:
+                        self._tag = tag
+
+                    def close(self) -> None:
+                        closed.append(self._tag)
+
+                class _TinyMod(nn.Module):
+                    def __init__(self, *_a: Any, **_kw: Any) -> None:
+                        super().__init__()
+                        self.w = nn.Parameter(torch.ones(2))
+
+                class _DummyDDP(nn.Module):
+                    def __init__(self, m: nn.Module, **_kw: Any) -> None:
+                        super().__init__()
+                        self.module = m
+
+                class _DummyLogger:
+                    def __init__(self, **_kw: Any) -> None:
+                        pass
+
+                    def info(self, *_a: Any, **_kw: Any) -> None:
+                        pass
+
+                    def log_devices(self, *_a: Any, **_kw: Any) -> None:
+                        pass
+
+                    def finish(self, **_kw: Any) -> None:
+                        pass
+
+                cuda_devs = (
+                    list(range(torch.cuda.device_count()))
+                    if torch.cuda.is_available()
+                    else []
+                )
+                with (
+                    torch.random.fork_rng(devices=cuda_devs),
+                    patch.object(tr_mod.logging, "TrainLogger", _DummyLogger),
+                    patch.object(tr_mod, "Transformer", _TinyMod),
+                    patch.object(tr_mod, "DDP", _DummyDDP),
+                    patch.object(
+                        tr_mod,
+                        "GPT2TokenizerFast",
+                        SimpleNamespace(
+                            from_pretrained=lambda *_a, **_kw: SimpleNamespace(
+                                vocab_size=16
+                            )
+                        ),
+                    ),
+                    patch.object(
+                        tr_mod.data,
+                        "get_data_state",
+                        return_value=SimpleNamespace(
+                            train=SimpleNamespace(
+                                sampler=SimpleNamespace(num_replicas=1)
+                            ),
+                            test=SimpleNamespace(
+                                sampler=SimpleNamespace(num_replicas=1)
+                            ),
+                        ),
+                    ),
+                    patch.object(
+                        tr_mod.data,
+                        "get_data_loaders",
+                        return_value=(_TrackedIter("train"), _TrackedIter("eval")),
+                    ),
+                    patch.object(
+                        tr_mod.training,
+                        "step",
+                        side_effect=RuntimeError("boom"),
+                    ),
+                    patch.object(tr_mod.torch.cuda, "is_available", return_value=False),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "boom"):
+                        tr_mod.run_train(rank=0, cfg=cfg)
+                self.assertEqual(closed, ["train", "eval"])
 
 
 if __name__ == "__main__":

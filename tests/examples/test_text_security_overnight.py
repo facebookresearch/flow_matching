@@ -90,18 +90,18 @@ class TestTextSecurityOvernight(unittest.TestCase):
                 "${" * 20000,
                 "{" * 20000 + ":" * 20000 + "${a}",
             ):
-                t0 = time.perf_counter()
+                t0 = time.process_time()
                 cv_mod.validate_no_unsafe_resolvers({"x": pathological_ok})
-                self.assertLess(time.perf_counter() - t0, 1.0)
+                self.assertLess(time.process_time() - t0, 1.0)
 
             for pathological_bad in (
                 "${" * 20000 + "oc.env:SECRET",
                 "${" + "{" * 10000 + ":" * 10000,
             ):
-                t1 = time.perf_counter()
+                t1 = time.process_time()
                 with self.assertRaises(ValueError):
                     cv_mod.validate_no_unsafe_resolvers({"x": pathological_bad})
-                self.assertLess(time.perf_counter() - t1, 1.0)
+                self.assertLess(time.process_time() - t1, 1.0)
 
             # Nested & unclosed resolver checks remain enforced.
             for bad_val in (
