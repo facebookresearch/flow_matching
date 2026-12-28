@@ -1949,3 +1949,92 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     out = st(x=torch.ones((2, 1), dtype=torch.float64, device=dev), t=r)
                     self.assertTrue(torch.isnan(out[0]).all())
                     self.assertTrue(torch.isfinite(out[1]).all())
+
+    def test_extra_repr_is_safe_and_omits_module_children(self) -> None:
+        """ScheduleTransformedModel.extra_repr avoids user __eq__, handles object.__new__, and skips nn.Module children."""
+
+        class _RaisingEqScheduler(CondOTScheduler):
+            def __eq__(self, other: object) -> bool:
+                raise RuntimeError("boom")
+
+        class _TensorEqScheduler(CondOTScheduler):
+            def __eq__(self, other: object) -> object:  # type: ignore[override]
+                return torch.tensor([True, False])
+
+        class _ModuleScheduler(ConvexScheduler, torch.nn.Module):
+            def __init__(self) -> None:
+                torch.nn.Module.__init__(self)
+                self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                return SchedulerOutput(
+                    t, 1.0 - t, torch.ones_like(t), -torch.ones_like(t)
+                )
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                return kappa
+
+        class _ZeroModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return torch.zeros_like(x)
+
+        st_plain = ScheduleTransformedModel(
+            _ZeroModel(), CondOTScheduler(), CosineScheduler()
+        )
+        self.assertIn("original_scheduler=", st_plain.extra_repr())
+        self.assertIn("new_scheduler=", st_plain.extra_repr())
+
+        for sched_h in (_RaisingEqScheduler(), _TensorEqScheduler()):
+            st_h = ScheduleTransformedModel(_ZeroModel(), sched_h, CosineScheduler())
+            self.assertIn("original_scheduler=", repr(st_h))
+
+        st_mod = ScheduleTransformedModel(
+            _ZeroModel(), _ModuleScheduler(), CondOTScheduler()
+        )
+        self.assertNotIn("original_scheduler=", st_mod.extra_repr())
+        self.assertIn("new_scheduler=", st_mod.extra_repr())
+        self.assertEqual(repr(st_mod).count("_ModuleScheduler"), 1)
+        st_mod_new = ScheduleTransformedModel(
+            _ZeroModel(), CondOTScheduler(), _ModuleScheduler()
+        )
+        self.assertIn("original_scheduler=", st_mod_new.extra_repr())
+        self.assertNotIn("new_scheduler=", st_mod_new.extra_repr())
+        self.assertEqual(repr(st_mod_new).count("_ModuleScheduler"), 1)
+        self.assertEqual(object.__new__(ScheduleTransformedModel).extra_repr(), "")
+
+        # Extra kwargs matching internal helper parameter names (r, r_orig, s_r, lvp_sing)
+        # must forward cleanly to self.model on both identity and non-identity paths.
+        class _ExtrasRecorder(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+                self.seen: dict[str, object] = {}
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                self.seen = dict(extras)
+                return torch.zeros_like(x)
+
+        for orig_s, new_s in (
+            (CondOTScheduler(), CondOTScheduler()),
+            (CondOTScheduler(), CosineScheduler()),
+        ):
+            rec = _ExtrasRecorder()
+            st_rec = ScheduleTransformedModel(rec, orig_s, new_s)
+            _ = st_rec(
+                x=torch.zeros((2, 2)),
+                t=torch.tensor([0.25, 0.75]),
+                r=123,
+                r_orig="ok",
+                s_r=456,
+                lvp_sing="tag",
+            )
+            self.assertEqual(
+                rec.seen,
+                {"r": 123, "r_orig": "ok", "s_r": 456, "lvp_sing": "tag"},
+            )
