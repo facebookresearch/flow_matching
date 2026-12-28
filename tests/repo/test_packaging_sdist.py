@@ -215,18 +215,21 @@ def _validate_floor_job_constraints(
         "grep -E '^mypy==' .github/ci-constraints.txt >> \"$FLOOR_CONSTRAINTS\""
     )
     normalized_block = re.sub(r"\\\n\s*", " ", cleaned_block)
-    norm_heredoc = re.search(
-        r"cat\s+<<'EOF'\s*>\s*\"\$FLOOR_CONSTRAINTS\"\n(.*?)\n\s*EOF\b",
-        normalized_block,
-        re.S,
+    norm_heredocs = list(
+        re.finditer(
+            r"cat\s+<<'EOF'\s*>\s*\"\$FLOOR_CONSTRAINTS\"\n(.*?)\n\s*EOF\b",
+            normalized_block,
+            re.S,
+        )
     )
-    assert norm_heredoc is not None
+    if not norm_heredocs:
+        raise AssertionError(f"{scope_label}: missing $FLOOR_CONSTRAINTS heredoc block")
     if grep_marker not in normalized_block:
         raise AssertionError(
             f"{scope_label}: must append mypy pin from .github/ci-constraints.txt to $FLOOR_CONSTRAINTS"
         )
     grep_pos = normalized_block.index(grep_marker)
-    if grep_pos < norm_heredoc.end():
+    if grep_pos < norm_heredocs[-1].end():
         raise AssertionError(
             f"{scope_label}: mypy pin must be appended after $FLOOR_CONSTRAINTS heredoc"
         )
@@ -665,15 +668,20 @@ class TestPackagingAndManifest(unittest.TestCase):
                 "ci-extended.yaml:min-deps-core",
                 floor_specs["min-deps-core"],
             )
-        # Positive fixtures: continuation lines, --constraint flag, redirections, and comments pass.
+        # Positive fixtures: continuation lines, --constraint flag, redirections before -c, and comments pass.
+        redir_cmd = (
+            "python -m pip install 2>&1 --constraint .github/ci-constraints.txt "
+            "torch torchvision mypy"
+        )
+        self.assertEqual(_split_shell_commands(redir_cmd), [redir_cmd])
         _validate_ci_constraints(
             constraints_text,
             {
                 "sample.yaml": (
                     'python-version: "3.11"\n'
                     "# Note: pip install order matters.\n"
-                    "python -m pip install \\\n"
-                    "  --constraint .github/ci-constraints.txt torch torchvision mypy 2>&1\n"
+                    "python -m pip install 2>&1 \\\n"
+                    "  --constraint .github/ci-constraints.txt torch torchvision mypy\n"
                 )
             },
         )
@@ -752,6 +760,11 @@ class TestPackagingAndManifest(unittest.TestCase):
                 f"PROJECT_URLS[{label!r}] must use https://, got {project_urls[label]!r}",
             )
         self.assertIn("project_urls", kw, "setuptools.setup() must pass project_urls")
+        self.assertTrue(
+            isinstance(kw["project_urls"], ast.Name)
+            and kw["project_urls"].id == "PROJECT_URLS",
+            "setuptools.setup() must pass project_urls=PROJECT_URLS",
+        )
         self.assertIn("keywords", kw, "setuptools.setup() must pass keywords")
         keywords = ast.literal_eval(kw["keywords"])
         self.assertIsInstance(keywords, list)
@@ -764,8 +777,17 @@ class TestPackagingAndManifest(unittest.TestCase):
             encoding="utf-8"
         )
         test_cpu_block = _extract_job_block(ci_text, "test-cpu")
-        matrix_versions = re.findall(r'"(3\.\d+)"', test_cpu_block)
-        self.assertGreaterEqual(len(matrix_versions), 5)
+        matrix_match = re.search(r"python-version:\s*\[([^\]]+)\]", test_cpu_block)
+        self.assertIsNotNone(
+            matrix_match, "Could not locate python-version matrix in ci.yaml:test-cpu"
+        )
+        assert matrix_match is not None
+        matrix_versions = re.findall(r'"(3\.\d+)"', matrix_match.group(1))
+        self.assertEqual(
+            matrix_versions,
+            ["3.10", "3.11", "3.12", "3.13", "3.14"],
+            f"Unexpected ci.yaml:test-cpu Python matrix: {matrix_versions}",
+        )
         for ver in matrix_versions:
             self.assertIn(
                 f"Programming Language :: Python :: {ver}",
