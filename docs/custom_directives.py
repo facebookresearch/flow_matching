@@ -18,11 +18,6 @@ from pathlib import Path
 from typing import List
 from urllib.parse import quote, urlencode, urlparse
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 import requests
 from docutils import nodes
 from docutils.parsers.rst import Directive, directives
@@ -168,10 +163,8 @@ def _read_regular_bytes_nofollow(path: Path, *, max_bytes: int) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Cached shield at {path} must be a regular file.")
-        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
-            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-            if cur_flags & os.O_NONBLOCK:
-                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+        if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         with os.fdopen(fd, "rb") as fp:
             fd = -1
             data = fp.read(max_bytes + 1)

@@ -329,6 +329,16 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                         "utf-16"
                     ),
                 ),
+                # Only strict UTF-8 is accepted: expat would detect UTF-16 without a BOM,
+                # and lenient decoding would validate repaired text instead of stored bytes.
+                (
+                    "utf16le_without_bom",
+                    '<svg xmlns="http://www.w3.org/2000/svg"/>'.encode("utf-16-le"),
+                ),
+                (
+                    "invalid_utf8_bytes",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><text>\xc0\xbc\xff</text></svg>',
+                ),
                 (
                     "utf8_xml_stylesheet_pi",
                     b'<?xml-stylesheet type="text/css" href="https://evil.example/x.css"?>'

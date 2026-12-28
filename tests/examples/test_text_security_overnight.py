@@ -458,6 +458,101 @@ class TestTextSecurityOvernight(unittest.TestCase):
             self.assertNotIn("SNAP_SECRET_XYZ", str(fresh_ctx.exception))
             self.assertFalse((fresh_out / "checkpoints").exists())
 
+            # A relative load_dir is resolved against Hydra's launch cwd
+            # (hydra.job.chdir=true moves the process into the new output dir).
+            launch_cwd = pathlib.Path(tmpdir) / "launch_cwd"
+            rel_run = "rel_saved_run_7f3c"
+            (launch_cwd / rel_run / "checkpoints").mkdir(parents=True)
+            self.assertFalse(os.path.exists(rel_run))
+            seen_load_dirs: list[str] = []
+
+            class _StopAfterResolve(Exception):
+                pass
+
+            def _record_resume(cfg: Any, task_overrides: Any = None) -> Any:
+                seen_load_dirs.append(str(cfg.load_dir))
+                raise _StopAfterResolve()
+
+            chdir_out = pathlib.Path(tmpdir) / "chdir_out"
+            fake_chdir_hydra = types.SimpleNamespace(
+                mode=rt_mod.RunMode.RUN,
+                run=types.SimpleNamespace(dir=str(chdir_out)),
+                runtime=types.SimpleNamespace(
+                    output_dir=str(chdir_out), cwd=str(launch_cwd)
+                ),
+                overrides=types.SimpleNamespace(task=[f"+load_dir={rel_run}"]),
+            )
+            with (
+                patch.object(rt_mod.HydraConfig, "get", return_value=fake_chdir_hydra),
+                patch.object(rt_mod, "resolve_resume_config", _record_resume),
+                self.assertRaises(_StopAfterResolve),
+            ):
+                rt_mod._run_with_cfg(
+                    OmegaConf.create(
+                        {"load_dir": rel_run, "logging": {"enable_wandb": False}}
+                    )
+                )
+            self.assertEqual(seen_load_dirs, [str(launch_cwd / rel_run)])
+
+            # main() wraps hydra.output_subdir with ${oc.select:load_dir,null} so a
+            # same-dir relaunch from a legacy custom .pth does not overwrite .hydra/config.yaml.
+            legacy_out = pathlib.Path(tmpdir) / "legacy_custom_ckpt_run"
+            (legacy_out / ".hydra").mkdir(parents=True)
+            (legacy_out / ".hydra" / "config.yaml").write_text(
+                "data:\n  train: wikitext103\n", encoding="utf-8"
+            )
+            custom_pth = legacy_out / "custom_step10.pth"
+            custom_pth.write_bytes(b"legacy")
+
+            composed_holder: list[Any] = []
+
+            class _FakeHydra:
+                def compose_config(self, *args: Any, **kwargs: Any) -> Any:
+                    return OmegaConf.create(
+                        {
+                            "load_dir": str(custom_pth),
+                            "hydra": {
+                                "output_subdir": ".hydra",
+                                "runtime": {"output_dir": str(legacy_out)},
+                                "overrides": {"hydra": []},
+                            },
+                        }
+                    )
+
+            def _fake_cli_main() -> None:
+                c = _FakeHydra().compose_config()
+                raw_wrapped = c.hydra._get_node("output_subdir")._value()
+                resolved_sub = c.hydra.output_subdir
+                composed_holder.append((raw_wrapped, resolved_sub))
+
+            fake_internal = types.ModuleType("hydra._internal")
+            fake_internal_hydra = types.ModuleType("hydra._internal.hydra")
+            setattr(fake_internal_hydra, "Hydra", _FakeHydra)
+            setattr(fake_internal, "hydra", fake_internal_hydra)
+            prev_internal = {
+                k: sys.modules.get(k)
+                for k in ("hydra._internal", "hydra._internal.hydra")
+            }
+            sys.modules["hydra._internal"] = fake_internal
+            sys.modules["hydra._internal.hydra"] = fake_internal_hydra
+            prev_res_before = BaseContainer._resolvers.get("_fm_safe_output_subdir")
+            try:
+                with patch.object(rt_mod, "_cli_main", _fake_cli_main):
+                    rt_mod.main(cfg=None)
+            finally:
+                for k, prev in prev_internal.items():
+                    if prev is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = prev
+            self.assertEqual(len(composed_holder), 1)
+            raw_wrapped, resolved_sub = composed_holder[0]
+            self.assertIn("${oc.select:load_dir,null}", raw_wrapped)
+            self.assertIsNone(resolved_sub)
+            self.assertIs(
+                BaseContainer._resolvers.get("_fm_safe_output_subdir"), prev_res_before
+            )
+
             # _resolve_hydra_output_dir prefers runtime.output_dir (safe under hydra.job.chdir=true).
             fake_hcfg = types.SimpleNamespace(
                 mode=rt_mod.RunMode.RUN,
