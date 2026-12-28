@@ -120,7 +120,13 @@ def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
                 if raw_path_start == -1
                 else raw_head[raw_auth_start:raw_path_start]
             )
-            raw_rest = "" if raw_path_start == -1 else raw_head[raw_path_start:]
+            # Strip `;params` on the raw path too: NFKC can expand a character inside a
+            # parameter into `/` (U+2100 `a/c`, U+2105 `c/o`, U+FF0F) and split it.
+            raw_rest = (
+                ""
+                if raw_path_start == -1
+                else _strip_url_path_params(raw_head[raw_path_start:])
+            )
             raw_host = raw_auth.rsplit("@", 1)[-1]
             # The ASCII authority may still hold a look-alike `@` after look-alike
             # delimiters (e.g. `//user:pw\uff0f\uff20host`): drop NFKC userinfo too.
@@ -427,7 +433,7 @@ def open_regular_file_readonly_nofollow(path: Path) -> BinaryIO:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(
-                f"Refusing to load non-regular checkpoint file: {path.name!r}."
+                f"Refusing to load non-regular checkpoint file: {os.fspath(path)!r}."
             )
         if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
             os.set_blocking(fd, True)
@@ -507,14 +513,17 @@ def download_https_checkpoint(
         except FileNotFoundError:
             cached_fp = None
         except OSError as exc:
-            # A leaf symlink (dangling or valid) is never read or hashed: treat it as a
-            # cache miss so the verified download below atomically replaces the link itself.
+            # O_NOFOLLOW reports a leaf symlink (dangling or valid) as ELOOP (EMLINK on
+            # FreeBSD, EFTYPE on NetBSD; a looping parent directory already failed in
+            # mkdir above). Never read or hash it: treat it as a cache miss so the
+            # verified download below atomically replaces the link itself. No second
+            # islink() check: a peer process may already have replaced the link.
             nofollow_errnos = (
                 errno.ELOOP,
                 errno.EMLINK,
                 getattr(errno, "EFTYPE", -1),
             )
-            if exc.errno not in nofollow_errnos or not os.path.islink(cached_file):
+            if exc.errno not in nofollow_errnos:
                 raise
             cached_fp = None
         if cached_fp is not None:

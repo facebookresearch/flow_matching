@@ -154,11 +154,53 @@ def _ddp_rank0_cache_hit_worker(
                         g.write(b"tamper")
                 return out
 
+            class _MemResp(io.BytesIO):
+                def geturl(self) -> str:
+                    return url
+
+                def __enter__(self) -> "_MemResp":
+                    return self
+
+                def __exit__(self, *exc: Any) -> None:
+                    self.close()
+
+            class _MemOpener:
+                def open(self, request: Any, timeout: Any = None) -> _MemResp:
+                    return _MemResp(pathlib.Path(hub_dir, "good.bin").read_bytes())
+
+            def _dl_in_memory(*args: Any, **kwargs: Any) -> pathlib.Path:
+                kwargs["opener"] = _MemOpener()
+                return real_dl(*args, **kwargs)
+
+            real_bcast = dist.broadcast_object_list
+
+            def _link_then_bcast(obj: Any, *args: Any, **kwargs: Any) -> Any:
+                # Rank 0 holds its verified FD; the path rank 1 reuses is now a leaf
+                # symlink to a valid copy (as a node-local cache entry on a peer node).
+                if rank == 0:
+                    copy = cached.parent.parent / "valid_copy.pth"
+                    copy.write_bytes(pathlib.Path(hub_dir, "good.bin").read_bytes())
+                    link_tmp = cached.parent / "link.tmp"
+                    os.symlink(copy, link_tmp)
+                    os.replace(link_tmp, cached)
+                return real_bcast(obj, *args, **kwargs)
+
             patches = [patch.object(torch.hub, "get_dir", return_value=hub_dir)]
             if mode == "swap_after_download":
                 patches.append(
                     patch.object(
                         cd_mod, "download_https_checkpoint", side_effect=_dl_then_swap
+                    )
+                )
+            elif mode == "peer_finds_live_link":
+                patches.append(
+                    patch.object(
+                        dist, "broadcast_object_list", side_effect=_link_then_bcast
+                    )
+                )
+                patches.append(
+                    patch.object(
+                        cd_mod, "download_https_checkpoint", side_effect=_dl_in_memory
                     )
                 )
             else:
@@ -170,7 +212,7 @@ def _ddp_rank0_cache_hit_worker(
             try:
                 ls_mod._load_checkpoint(url)
                 outcome = "LOADED"
-            except RuntimeError as exc:
+            except (OSError, RuntimeError) as exc:
                 outcome = str(exc)
             finally:
                 for p in patches:
@@ -481,9 +523,11 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 if dist.is_available() and dist.is_gloo_available():
                     (pathlib.Path(tmpdir) / "url.txt").write_text(url, encoding="utf-8")
                     (pathlib.Path(tmpdir) / "evil.bin").write_bytes(evil_bytes)
+                    (pathlib.Path(tmpdir) / "good.bin").write_bytes(good_bytes)
                     for mode, expected in (
                         ("swap_after_download", "failed SHA256 check on rank 0 load"),
                         ("rewrite_during_load", "changed while rank 0 was loading it"),
+                        ("peer_finds_live_link", "LOADED"),
                     ):
                         _fresh_cache()
                         ctx = mp.get_context("spawn")
@@ -513,7 +557,10 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                             q.close()
                         for rank_id, outcome, pg_ok in results:
                             with self.subTest(ddp_mode=mode, rank=rank_id):
-                                self.assertNotEqual(outcome, "LOADED")
+                                if expected == "LOADED":
+                                    self.assertEqual(outcome, "LOADED")
+                                else:
+                                    self.assertNotEqual(outcome, "LOADED")
                                 if rank_id == 0 or mode == "swap_after_download":
                                     self.assertIn(expected, outcome)
                                 self.assertTrue(pg_ok)

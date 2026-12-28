@@ -6,6 +6,7 @@
 
 import base64
 import email.message
+import errno
 import hashlib
 import importlib
 import io
@@ -438,6 +439,60 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
                         secret_target.read_bytes(), b"SECRET_LOCAL_FILE_CONTENT"
                     )
 
+            # 1b. A peer process (another DDP rank on this node) may repair the link right
+            # after this process's O_NOFOLLOW open failed: still a cache miss, never ELOOP.
+            race_url = f"https://example.org/race/ckpt-sha256-{good_prefix}.pth"
+            race_dir = (
+                pathlib.Path(tmpdir)
+                / hashlib.sha256(race_url.encode("utf-8")).hexdigest()[:16]
+            )
+            race_dir.mkdir(parents=True, exist_ok=True)
+            race_link = race_dir / f"ckpt-sha256-{good_prefix}.pth"
+            os.symlink(pathlib.Path(tmpdir) / "missing_target.pth", race_link)
+            real_open_nofollow = cd_mod.open_regular_file_readonly_nofollow
+
+            def _open_then_peer_repairs(path: pathlib.Path) -> Any:
+                try:
+                    return real_open_nofollow(path)
+                finally:
+                    peer_tmp = path.with_name("peer.tmp")
+                    peer_tmp.write_bytes(good_bytes)
+                    os.replace(peer_tmp, path)
+
+            with patch.object(
+                cd_mod,
+                "open_regular_file_readonly_nofollow",
+                side_effect=_open_then_peer_repairs,
+            ):
+                try:
+                    raced = cd_mod.download_https_checkpoint(
+                        race_url,
+                        url_validator=ls_mod._validate_download_hop,
+                        model_dir=tmpdir,
+                        opener=_MemOpener(good_bytes, race_url),
+                    )
+                except OSError as exc:
+                    self.fail(f"a concurrent repair made the cache miss fail: {exc!r}")
+            self.assertFalse(raced.is_symlink())
+            self.assertEqual(raced.read_bytes(), good_bytes)
+
+            # 1c. Non-symlink OSErrors (e.g. EACCES) must still fail closed (never cache miss).
+            with (
+                patch.object(
+                    cd_mod,
+                    "open_regular_file_readonly_nofollow",
+                    side_effect=OSError(errno.EACCES, "Permission denied"),
+                ),
+                self.assertRaises(OSError) as eacces_ctx,
+            ):
+                cd_mod.download_https_checkpoint(
+                    race_url,
+                    url_validator=ls_mod._validate_download_hop,
+                    model_dir=tmpdir,
+                    opener=_MemOpener(good_bytes, race_url),
+                )
+            self.assertEqual(eacces_ctx.exception.errno, errno.EACCES)
+
             # 2. FIFO at cached_file must fail immediately (non-blocking) with ValueError
             # without attempting any network fetch.
             if hasattr(os, "mkfifo"):
@@ -475,6 +530,8 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
                     self.fail("opening a FIFO cache entry blocked")
                 self.assertEqual(len(fifo_result), 1)
                 self.assertIsInstance(fifo_result[0], ValueError)
+                # The message names the cache entry to remove (its directory is a URL hash).
+                self.assertIn(str(fifo_path), str(fifo_result[0]))
 
             # 3. 4xx/5xx HTTPError after redirect to signed CDN URL must redact exc.url,
             # exc.filename, and exc.fp.url, AND close exc.fp cleanly.
@@ -524,6 +581,9 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
                 "//SECRETPW\uff1f:pw\uff20cdn.example.org",
                 "https:/a@SECRETPW\uff0f\uff20cdn.example.org/ckpt.pth",
                 "https:a@SECRETPW\uff20cdn.example.org/ckpt.pth",
+                # NFKC expands U+2105 / U+2100 inside a `;param` to `c/o` / `a/c`.
+                "//user:SECRETPW\uff20cdn.example.org/run;\u2105sid=TOK999/ckpt.pth",
+                "https://cdn.example.org\uff0fx/run;\u2100sid=TOK999/ckpt.pth",
             ):
                 with self.subTest(bad_url=bad_url):
                     redacted = str(

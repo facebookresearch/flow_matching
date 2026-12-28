@@ -343,8 +343,13 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                                     "changed while rank 0 was loading it."
                                 )
                         else:
-                            reused_path = status[0] is not None and os.path.isfile(
-                                status[0]
+                            # A leaf symlink at rank 0's path (e.g. a node-local cache on a
+                            # peer node) goes through download_https_checkpoint, which treats
+                            # it as a cache miss instead of failing on O_NOFOLLOW below.
+                            reused_path = (
+                                status[0] is not None
+                                and os.path.isfile(status[0])
+                                and not os.path.islink(status[0])
                             )
                             if reused_path:
                                 cached_path = Path(status[0])
