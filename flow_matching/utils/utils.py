@@ -9,9 +9,9 @@ from typing import Callable, Optional
 import torch
 from torch import Tensor
 
-from flow_matching.utils.manifolds.manifold import _is_compiling
-
-_JIT_IS_TRACING: Optional[Callable[[], bool]] = getattr(torch.jit, "is_tracing", None)
+# Typed binding of torch.jit.is_tracing (untyped and not re-exported under
+# mypy --strict); the default keeps working if a future PyTorch drops it.
+_jit_is_tracing: Callable[[], bool] = getattr(torch.jit, "is_tracing", lambda: False)
 
 
 def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> Tensor:
@@ -84,9 +84,7 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
     # subsequent in-place mutations to input_tensor and can save inference-mode
     # time grids for backward. Under no_grad / inference_mode, return a true
     # zero-copy broadcast view.
-    if torch.is_grad_enabled() or (
-        not _is_compiling() and _JIT_IS_TRACING is not None and _JIT_IS_TRACING()
-    ):
+    if torch.is_grad_enabled() or _jit_is_tracing():
         input_tensor = input_tensor.clone()
     return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
         expand_to

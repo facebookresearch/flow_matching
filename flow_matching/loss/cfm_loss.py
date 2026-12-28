@@ -427,8 +427,10 @@ class ConditionalFlowMatchingLoss(_Loss):
         if isinstance(self.loss_weight, str):
             if self.loss_weight == "min_snr":
                 parts.append(f"min_snr_gamma={self.min_snr_gamma}")
+            # eps only clamps the velocity_equivalent x_1 / x_0 denominators.
             if (
-                self.loss_weight in ("velocity_equivalent", "min_snr")
+                self.loss_weight == "velocity_equivalent"
+                and self.prediction_type != "velocity"
                 and self.eps != 1e-5
             ):
                 parts.append(f"eps={self.eps}")
