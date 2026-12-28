@@ -76,7 +76,11 @@ def _log_prob_entry(
     eff_dtype = in_dtype if in_dtype.is_floating_point else acc_dtype
     finfo = torch.finfo(eff_dtype)
     floor = float(finfo.tiny) * float(finfo.eps)
-    if floor < tiny and u_acc.device.type == "cpu" and _cpu_flushes_denormals():
+    if (
+        floor < tiny
+        and u_acc.device.type == "cpu"
+        and (_is_compiling() or _cpu_flushes_denormals())
+    ):
         log_floor = math.log(float(finfo.tiny)) + math.log(float(finfo.eps))
         safe = torch.where(u_acc <= 0.0, u_acc.new_ones(()), u_acc)
         return torch.where(u_acc <= 0.0, u_acc.new_full((), log_floor), torch.log(safe))
@@ -88,17 +92,20 @@ def _needs_log_prob_subnormal_detach(uc: Tensor, uu: Tensor) -> bool:
     if uc.requires_grad or uu.requires_grad:
         return True
     if _is_compiling():
-        return torch.is_grad_enabled()
-    if (
+        # Always preserve detach in compiled graphs (fused by Inductor; also
+        # protects compiled forward-mode AD run inside torch.no_grad()).
+        return True
+    # Check functorch wrappers BEFORE unpack_dual: jvp(vmap(...)) passes a
+    # BatchedTensor for which aten::_unpack_dual has no batching rule.
+    if torch._C._functorch.is_functorch_wrapped_tensor(
+        uc
+    ) or torch._C._functorch.is_functorch_wrapped_tensor(uu):
+        return True
+    return (
         torch.autograd.forward_ad.unpack_dual(uc).tangent  # type: ignore[no-untyped-call]
         is not None
         or torch.autograd.forward_ad.unpack_dual(uu).tangent  # type: ignore[no-untyped-call]
         is not None
-    ):
-        return True
-    return bool(
-        torch._C._functorch.is_functorch_wrapped_tensor(uc)
-        or torch._C._functorch.is_functorch_wrapped_tensor(uu)
     )
 
 
