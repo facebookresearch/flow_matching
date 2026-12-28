@@ -1611,6 +1611,89 @@ class TestCFGModelWrapper(unittest.TestCase):
         ):
             self.assertIn(frag, rep)
 
+    def test_log_prob_forward_ad_ddp_buffer_order_and_flush_denormal_safety(
+        self,
+    ) -> None:
+        import subprocess
+        import sys
+
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+        from torch.autograd import forward_ad
+
+        # 1. Canonical sorted-key buffer registration keeps DDP broadcast slots
+        #    identical across ranks regardless of nested dict insertion order!
+        m_ddp = _CountingConditionalModel(dim=2)
+        cfg_ab = CFGModelWrapper(
+            m_ddp,
+            uncond_kwargs={
+                "cond": {"a": torch.tensor([1.0]), "b": torch.tensor([2.0])}
+            },
+        )
+        cfg_ba = CFGModelWrapper(
+            m_ddp,
+            uncond_kwargs={
+                "cond": {"b": torch.tensor([2.0]), "a": torch.tensor([1.0])}
+            },
+        )
+        slots_ab = [(n, float(b.item())) for n, b in cfg_ab.named_buffers()]
+        slots_ba = [(n, float(b.item())) for n, b in cfg_ba.named_buffers()]
+        self.assertEqual(slots_ab, slots_ba)
+        self.assertEqual(list(cfg_ba.uncond_kwargs["cond"].keys()), ["b", "a"])
+
+        # 2. Forward-mode AD (torch.func.jvp AND native forward_ad.make_dual) with
+        #    requires_grad=False stays finite on subnormal probabilities!
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                u_f = torch.tensor([[1e-40, 1.0]], device=dev)
+                c_f = torch.tensor([[1e-20, 1.0]], device=dev)
+                with forward_ad.dual_level():
+                    du = forward_ad.make_dual(u_f, torch.ones_like(u_f))
+                    out_d = _blend_cfg(c_f, du, 2.0, "log_prob")
+                    tang_d = forward_ad.unpack_dual(out_d).tangent
+                self.assertIsNotNone(tang_d)
+                torch.testing.assert_close(
+                    tang_d,
+                    torch.tensor([[0.25, -0.25]], device=dev),
+                    rtol=1e-4,
+                    atol=1e-5,
+                )
+                jvp_res = torch.func.jvp(
+                    lambda uu: _blend_cfg(c_f, uu, 2.0, "log_prob"),
+                    (u_f,),
+                    (torch.ones_like(u_f),),
+                )
+                tang_j = jvp_res[1]
+                torch.testing.assert_close(
+                    tang_j,
+                    torch.tensor([[0.25, -0.25]], device=dev),
+                    rtol=1e-4,
+                    atol=1e-5,
+                )
+
+        # 3. CPU torch.set_flush_denormal(True) in an isolated subprocess must
+        #    never produce NaN from log(0) on exact-zero probabilities!
+        ftz_script = (
+            "import torch\n"
+            "from flow_matching.utils.cfg_wrapper import _blend_cfg\n"
+            "torch.set_flush_denormal(True)\n"
+            "for dt in (torch.float16, torch.bfloat16, torch.float32, torch.float64):\n"
+            "    pc = torch.tensor([[0.1, 0.9]], dtype=dt)\n"
+            "    pu = torch.tensor([[0.0, 1.0]], dtype=dt)\n"
+            "    out = _blend_cfg(pc, pu, 2.0, 'log_prob')\n"
+            "    assert torch.isfinite(out).all(), (dt, out)\n"
+            "    d0 = torch.tensor([[1.0, 0.0]], dtype=dt)\n"
+            "    d1 = torch.tensor([[0.0, 1.0]], dtype=dt)\n"
+            "    mid = _blend_cfg(d0, d1, 0.5, 'log_prob')\n"
+            "    assert torch.allclose(mid.float(), torch.tensor([[0.5, 0.5]]), atol=1e-2), (dt, mid)\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", ftz_script],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

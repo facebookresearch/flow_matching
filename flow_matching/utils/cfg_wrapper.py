@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import numbers
 from typing import Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 
@@ -56,10 +57,49 @@ def _promote_cfg_dtype(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
     return torch.float32
 
 
-def _smallest_positive(dtype: torch.dtype, fallback: torch.dtype) -> float:
-    """Return the smallest positive (subnormal) value of a floating-point ``dtype``."""
-    finfo = torch.finfo(dtype if dtype.is_floating_point else fallback)
-    return float(finfo.tiny) * float(finfo.eps)
+def _cpu_flushes_denormals() -> bool:
+    """Return True if the host CPU thread currently flushes subnormals to zero."""
+    return (2.0**-1022) * 0.5 == 0.0
+
+
+def _log_prob_entry(
+    u_acc: Tensor, in_dtype: torch.dtype, acc_dtype: torch.dtype, tiny: float
+) -> Tensor:
+    """Compute ``log(u_acc)`` clamping exact zeros to ``in_dtype``'s underflow floor.
+
+    Under IEEE-754 arithmetic, ``u_acc.clamp_min(floor)`` preserves exact logs for
+    all positive (including subnormal) probabilities in 2 ATen ops. When CPU
+    flush-to-zero (``torch.set_flush_denormal(True)``) would flush a subnormal
+    ``floor < tiny`` to ``0.0``, substitutes the finite log placeholder
+    ``log(tiny) + log(eps)`` on ``u_acc <= 0.0`` with a normal log operand.
+    """
+    eff_dtype = in_dtype if in_dtype.is_floating_point else acc_dtype
+    finfo = torch.finfo(eff_dtype)
+    floor = float(finfo.tiny) * float(finfo.eps)
+    if floor < tiny and u_acc.device.type == "cpu" and _cpu_flushes_denormals():
+        log_floor = math.log(float(finfo.tiny)) + math.log(float(finfo.eps))
+        safe = torch.where(u_acc <= 0.0, u_acc.new_ones(()), u_acc)
+        return torch.where(u_acc <= 0.0, u_acc.new_full((), log_floor), torch.log(safe))
+    return torch.log(u_acc.clamp_min(floor))
+
+
+def _needs_log_prob_subnormal_detach(uc: Tensor, uu: Tensor) -> bool:
+    """Return True when reverse- or forward-mode AD may differentiate through ``log``."""
+    if uc.requires_grad or uu.requires_grad:
+        return True
+    if _is_compiling():
+        return torch.is_grad_enabled()
+    if (
+        torch.autograd.forward_ad.unpack_dual(uc).tangent  # type: ignore[no-untyped-call]
+        is not None
+        or torch.autograd.forward_ad.unpack_dual(uu).tangent  # type: ignore[no-untyped-call]
+        is not None
+    ):
+        return True
+    return bool(
+        torch._C._functorch.is_functorch_wrapped_tensor(uc)
+        or torch._C._functorch.is_functorch_wrapped_tensor(uu)
+    )
 
 
 def _blend_cfg(
@@ -106,11 +146,11 @@ def _blend_cfg(
         # Clamp at the smallest positive value of each input dtype: every positive
         # (including subnormal) probability keeps its exact log, NaNs propagate,
         # and an exact zero (an underflowed value, e.g. float16 softmax < 2^-25)
-        # never ranks above a positive entry or hijacks guided mass.
-        log_c = torch.log(uc.clamp_min(_smallest_positive(u_cond.dtype, acc_dtype)))
-        log_u = torch.log(uu.clamp_min(_smallest_positive(u_uncond.dtype, acc_dtype)))
-        if uc.requires_grad or uu.requires_grad:
-            # 1 / p overflows float32 backward below finfo.tiny: zero gradient there.
+        # never ranks above a positive entry or hijacks guided mass (FTZ-safe).
+        log_c = _log_prob_entry(uc, u_cond.dtype, acc_dtype, tiny)
+        log_u = _log_prob_entry(uu, u_uncond.dtype, acc_dtype, tiny)
+        if _needs_log_prob_subnormal_detach(uc, uu):
+            # 1 / p overflows float32 backward/forward AD below finfo.tiny.
             log_c = torch.where(uc >= tiny, log_c, log_c.detach())
             log_u = torch.where(uu >= tiny, log_u, log_u.detach())
         guided_logits = log_u + scale * (log_c - log_u)
@@ -400,7 +440,14 @@ class CFGModelWrapper(ModelWrapper):
                 self.register_buffer(bname, node.detach().clone(), persistent=False)
                 return _BufferRef(bname)
             if isinstance(node, dict):
-                return {dk: _reg_leaf(dv) for dk, dv in node.items()}
+                # Register leaf buffers in canonical sorted-key order so DDP
+                # non-persistent buffer broadcast slots stay identical across
+                # ranks regardless of dict insertion order, then rebuild the
+                # template in caller order.
+                refs: Dict[Any, Any] = {}
+                for dk in sorted(node.keys(), key=lambda x: (type(x).__name__, str(x))):
+                    refs[dk] = _reg_leaf(node[dk])
+                return {dk: refs[dk] for dk in node}
             if isinstance(node, list):
                 return [_reg_leaf(v) for v in node]
             if isinstance(node, tuple):
