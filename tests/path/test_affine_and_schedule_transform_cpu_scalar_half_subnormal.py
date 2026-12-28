@@ -442,6 +442,12 @@ class TestAffineAndScheduleTransformEdgeCases(unittest.TestCase):
             r_j = torch.tensor([1e-312, 0.5], dtype=torch.float64)
             dr_j = torch.tensor([0.0, 1.0], dtype=torch.float64)
             with torch.no_grad():
+                out_ng_sub = stm(x2_j, r_j)
+                self.assertTrue(torch.isfinite(out_ng_sub).all())
+                torch.testing.assert_close(
+                    out_ng_sub[0, 0].item(), out[0, 0].item(), rtol=1e-12, atol=0.0
+                )
+            with torch.no_grad():
                 jvp_ng = torch.func.jvp(lambda rr: stm(x2_j, rr), (r_j,), (dr_j,))
                 self.assertTrue(torch.isfinite(jvp_ng[1]).all())
                 self.assertEqual(jvp_ng[1][0, 0].item(), 0.0)

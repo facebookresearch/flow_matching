@@ -132,7 +132,7 @@ class RiemannianODESolver(Solver):
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool, optional): Whether to print progress bars. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
-            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32`` (for ``float64`` states, ``t`` is promoted to ``float64`` to match ``ODESolver`` and ``SDESolver``). If ``None`` (default), passes ``t`` in ``x_init.dtype`` while ``x_m`` is in ``x_init.dtype`` and keeps the discretization ``t`` dtype once ``widen_model_input=True`` widens ``x_m``; ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` preserves the ``float32``/``float64`` integration dtype (also promoting half-precision explicit ``time_grid`` to ``float32`` for any state dtype when ``step_size is None``). Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times or gradients with respect to ``time_grid`` are required. Defaults to None.
+            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32`` (for ``float64`` states, ``t`` is promoted to ``float64`` to match ``ODESolver`` and ``SDESolver``). If ``None`` (default), uses ``x_init.dtype`` while ``x_m`` is in ``x_init.dtype`` and ``float32`` once ``widen_model_input=True`` widens ``x_m`` (even if a ``float64`` grid or velocity promotes ``x_m`` further); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` preserves the ``float32``/``float64`` integration dtype (also promoting half-precision explicit ``time_grid`` to ``float32`` for any state dtype when ``step_size is None``). Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times or gradients with respect to ``time_grid`` are required. Defaults to None.
             widen_model_input (bool, optional): When integrating ``float16``/``bfloat16`` states in ``float32``, controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
             **model_extras: Additional input for the model.
 
@@ -292,7 +292,13 @@ class RiemannianODESolver(Solver):
             # (promoting half-precision grids to float32 when preserve_time_dtype=True
             # so midpoint/RK4 stage times t0 + c*dt do not round to endpoints).
             with torch.set_grad_enabled(enable_grad):
-                if preserve_time_dtype is True and time_grid.dtype in (
+                if (
+                    state_dtype == torch.float64
+                    and time_grid.dtype.is_floating_point
+                    and time_grid.dtype != torch.float64
+                ):
+                    t_discretization = time_grid.to(dtype=torch.float64)
+                elif preserve_time_dtype is True and time_grid.dtype in (
                     torch.float16,
                     torch.bfloat16,
                 ):
@@ -358,7 +364,11 @@ class RiemannianODESolver(Solver):
                 )
 
             n_steps = math.ceil((t_final - t_init) / step_size)
-            t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
+            t_dtype = (
+                torch.float64
+                if (time_grid.dtype == torch.float64 or state_dtype == torch.float64)
+                else torch.float32
+            )
             grid_pts = [t_init + step_size * i for i in range(n_steps)]
             while len(grid_pts) > 1 and grid_pts[-1] >= t_final:
                 grid_pts.pop()

@@ -35,6 +35,8 @@ def _torch_major_minor() -> tuple[int, int]:
 
 
 _CAN_QUERY_COMPILED_FUNCTORCH = _torch_major_minor() >= (2, 5)
+# TorchDynamo compares tensor identity (``a is b``) from PyTorch 2.2 on.
+_CAN_COMPARE_COMPILED_IDENTITY = _torch_major_minor() >= (2, 2)
 _COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 
 
@@ -1768,9 +1770,49 @@ class AffineProbPath(ProbPath[PathSample]):
                 half_beta = 0.5 * beta_t
                 sigma_w = torch.sqrt(-torch.expm1(-T_t))
                 b_vp = -half_beta / sigma_w
-            if widen_vp_f64:
-                half_beta = half_beta.to(dtype=torch.float32)
-                b_vp = b_vp.to(dtype=torch.float32)
+            if widen_vp_f64 or (
+                not t_w.dtype.is_complex
+                and t_w.dtype == torch.float64
+                and max_beta > 1e30
+            ):
+                # Combine in float64 so coefficients beyond the float32 range still
+                # give a representable result, and factor half_beta * (x - eps) where
+                # T_t >= 750 (sigma_w == 1.0 identically in float64) so Triton/Inductor
+                # FMA fusion cannot leak product-rounding error when x_t == epsilon.
+                out_dt = (
+                    (
+                        t_f.new_empty(()) + x_t.new_empty(()) + epsilon.new_empty(())
+                    ).dtype
+                    if widen_vp_f64
+                    else None
+                )
+                x64_dt = torch.complex128 if x_t.dtype.is_complex else torch.float64
+                e64_dt = torch.complex128 if epsilon.dtype.is_complex else torch.float64
+                x_w = x_t if x_t.dtype == x64_dt else x_t.to(dtype=x64_dt)
+                e_w = (
+                    x_w
+                    if (_CAN_COMPARE_COMPILED_IDENTITY or not _is_compiling())
+                    and epsilon is x_t
+                    else (
+                        epsilon if epsilon.dtype == e64_dt else epsilon.to(dtype=e64_dt)
+                    )
+                )
+                res_64 = _combine(half_beta, x_w, b_vp, e_w, t)
+                if not t_w.dtype.is_complex and max_beta > 1e30:
+                    x_al, e_al = _align_conversion_axes(x_w, e_w, t)
+                    sigma_one = (
+                        torch.isfinite(t_w) & (T_t >= 750.0) & torch.isfinite(half_beta)
+                    )
+                    hb_al = _align_coef_to_rank(half_beta, res_64.shape)
+                    s1_al = _align_coef_to_rank(sigma_one, res_64.shape)
+                    diff_xe = x_al - e_al
+                    use_fact = s1_al & torch.isfinite(diff_xe.detach())
+                    safe_hb = torch.where(use_fact, hb_al, torch.zeros_like(hb_al))
+                    safe_diff = torch.where(
+                        use_fact, diff_xe, torch.zeros_like(diff_xe)
+                    )
+                    res_64 = torch.where(use_fact, safe_hb * safe_diff, res_64)
+                return res_64.to(dtype=out_dt) if out_dt is not None else res_64
             return _combine(
                 half_beta,
                 x_t,
@@ -1956,8 +1998,13 @@ class AffineProbPath(ProbPath[PathSample]):
                     b_t = sg_o / da_o
             return _combine(a_t, x_t, b_t, velocity, t, coefs_finite=(n <= 1.0))
 
-        half_t_v2t = t.dtype in (torch.float16, torch.bfloat16) and kind != "vp"
-        scheduler_output = sched(t.to(dtype=torch.float32) if half_t_v2t else t)
+        t_v2t = (
+            t
+            if (t.dtype.is_floating_point or t.dtype.is_complex)
+            else t.to(dtype=torch.get_default_dtype())
+        )
+        half_t_v2t = t_v2t.dtype in (torch.float16, torch.bfloat16)
+        scheduler_output = sched(t_v2t.to(dtype=torch.float32) if half_t_v2t else t)
 
         alpha_t = scheduler_output.alpha_t
         d_alpha_t = scheduler_output.d_alpha_t
@@ -1995,13 +2042,12 @@ class AffineProbPath(ProbPath[PathSample]):
                 large_mag = (-torch.expm1(-2.0 * u_l)) * torch.exp(
                     u_l - torch.log(0.5 * B * abs_1mt_l)
                 )
-                b_w = torch.where(
+                b_t = torch.where(
                     small,
                     one_minus_t
                     * (1.0 + (u_s * u_s) * (1.0 / 6.0 + (u_s * u_s) / 120.0)),
                     torch.copysign(large_mag, one_minus_t),
                 )
-                b_t = b_w.to(dtype=out_dt)
             else:
                 # For beta_min > 0, compute sigma_t^2 = -expm1(-T) directly (without
                 # sqrt's zero-subgradient mask at t = 1) so b_t = -expm1(-T) / d_alpha_t
@@ -2042,9 +2088,16 @@ class AffineProbPath(ProbPath[PathSample]):
                     b_t,
                     velocity,
                     t,
-                    half_source=a_t,
+                    half_source=t_v2t if half_t_v2t else None,
                 )
-            return _combine(a_t, x_t, b_t, velocity, t)
+            return _combine(
+                a_t,
+                x_t,
+                b_t,
+                velocity,
+                t,
+                half_source=t_v2t if half_t_v2t else None,
+            )
 
         rem_sing = (sigma_t == 0) & torch.isinf(d_sigma_t)
         safe_ds = torch.where(rem_sing, -torch.ones_like(d_sigma_t), d_sigma_t)
@@ -2072,7 +2125,9 @@ class AffineProbPath(ProbPath[PathSample]):
             velocity,
             t,
             half_source=(
-                t if (half_t_v2t and _should_narrow_half_output(t, a_t, b_t)) else None
+                t_v2t
+                if (half_t_v2t and _should_narrow_half_output(t_v2t, a_t, b_t))
+                else None
             ),
         )
 
@@ -2217,9 +2272,9 @@ class AffineProbPath(ProbPath[PathSample]):
             )
             b = sched_v2e.beta_min
             B = sched_v2e.beta_max
+            max_beta = max(abs(b), abs(B))
             widen_vp0_f64 = (
-                b == 0.0
-                and B > 1e30
+                (max_beta > 1e30 or 0.0 < max_beta < 1e-30)
                 and out_dt in (torch.float16, torch.bfloat16, torch.float32)
                 and t.device.type != "mps"
             )
