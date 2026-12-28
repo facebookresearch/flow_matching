@@ -16,6 +16,11 @@ from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 
+def _assert_same_values(a: torch.Tensor, b: torch.Tensor) -> None:
+    # Exact values with NaN positions; the sign of a zero may differ between paths.
+    torch.testing.assert_close(a, b, rtol=0.0, atol=0.0, equal_nan=True)
+
+
 class _ExpInputObserver(TorchFunctionMode):
     """Records input shapes passed to torch.exp / Tensor.exp."""
 
@@ -802,6 +807,227 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         )
         kl_uninit = object.__new__(MixturePathGeneralizedKL)
         self.assertEqual(kl_uninit.extra_repr(), "reduction=None, path=None")
+
+    def test_fast_path_hazard_masks_isolation_and_rate_rounding(self) -> None:
+        """t without grad (fast path) equals t with grad on the #233 hazards and isolates them."""
+        inf, nan = float("inf"), float("nan")
+        point_mass = [-1e4, -1e4, 0.0, -1e4, -1e4]  # aligned at token 2 -> bracket == 0
+        plain = [0.3, -0.2, 0.1, 0.0, 0.5]
+        cases = (
+            ("zero_over_zero_condot", CondOTScheduler(), point_mass, 2, 2, 1.0, True),
+            (
+                "zero_over_zero_poly2",
+                PolynomialConvexScheduler(n=2.0),
+                point_mass,
+                2,
+                2,
+                1.0,
+                True,
+            ),
+            (
+                "zero_rate_inf_poly2",
+                PolynomialConvexScheduler(n=2.0),
+                [0.3, -inf, 0.1, 0.0, 0.5],
+                1,
+                3,
+                0.0,
+                True,
+            ),
+            (
+                "inf_rate_zero_poly05",
+                PolynomialConvexScheduler(n=0.5),
+                point_mass,
+                2,
+                2,
+                0.0,
+                True,
+            ),
+            (
+                "t1_unaligned_poly2",
+                PolynomialConvexScheduler(n=2.0),
+                plain,
+                1,
+                3,
+                1.0,
+                False,
+            ),
+            ("nan_t_condot", CondOTScheduler(), plain, 1, 3, nan, False),
+        )
+        gen = torch.Generator().manual_seed(11)
+        z_rest = torch.randn(3, 5, generator=gen, dtype=torch.float64)
+        x1_rest, xt_rest = torch.tensor([0, 4, 1]), torch.tensor([0, 2, 3])
+        # t = 0.3: -dk / den and -dk * (1 / den) round differently for Poly(2) and Poly(0.5).
+        t_rest = torch.tensor([0.3, 0.3, 0.9], dtype=torch.float64)
+        for name, sched, row, x1_h, xt_h, t_h, masked in cases:
+            with self.subTest(case=name):
+                z = torch.cat([torch.tensor([row], dtype=torch.float64), z_rest])
+                x1 = torch.cat([torch.tensor([x1_h]), x1_rest])
+                xt = torch.cat([torch.tensor([xt_h]), xt_rest])
+                t = torch.cat([torch.tensor([t_h], dtype=torch.float64), t_rest])
+                kl = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(sched), reduction="none"
+                )
+                res = {}
+                for t_grad in (False, True):
+                    zz = z.clone().requires_grad_(True)
+                    w = torch.zeros(5, dtype=torch.float64, requires_grad=True)
+                    out = kl(zz + w, x1, xt, t.clone().requires_grad_(t_grad))
+                    # Hazard row unselected: shared bias and sibling rows equal the
+                    # ordinary-rows-only reference exactly.
+                    g_z, g_w = torch.autograd.grad(
+                        out[1:].sum(), (zz, w), retain_graph=True
+                    )
+                    out_ref = kl(
+                        zz[1:] + w,
+                        x1[1:],
+                        xt[1:],
+                        t[1:].clone().requires_grad_(t_grad),
+                    )
+                    g_zr, g_wr = torch.autograd.grad(out_ref.sum(), (zz, w))
+                    self.assertTrue(torch.equal(g_z, g_zr))
+                    self.assertTrue(torch.equal(g_w, g_wr))
+                    self.assertTrue(
+                        torch.equal(g_z[0], torch.zeros(5, dtype=torch.float64))
+                    )
+                    # Hazard row selected.
+                    (sel,) = torch.autograd.grad(out.sum(), (zz,))
+                    if masked:
+                        self.assertEqual(out[0].item(), 0.0)
+                        self.assertTrue(torch.isfinite(sel).all())
+                        self.assertTrue(
+                            torch.equal(sel[0], torch.zeros(5, dtype=torch.float64))
+                        )
+                    else:
+                        self.assertFalse(torch.isfinite(sel[0]).all())
+                    res[t_grad] = (out.detach(), g_z, g_w, sel)
+                # Fast path == general path: exact values (including the -dk / den rate).
+                for a, b in zip(res[False], res[True]):
+                    _assert_same_values(a, b)
+
+    def test_poly1_matches_condot_and_t_only_gradient_oracle(self) -> None:
+        """Poly(1) equals CondOT exactly; d/dt without logits grad matches -bracket / (1 - t)^2."""
+        gen = torch.Generator().manual_seed(12)
+        z = torch.randn(3, 4, 6, generator=gen, dtype=torch.float64)
+        x1 = torch.randint(0, 6, (3, 4), generator=gen)
+        xt = torch.randint(0, 6, (3, 4), generator=gen)
+        xt[:, 0] = x1[:, 0]
+        # 0.75: 1 - t and -expm1(log(t)) differ, so a non-CondOT Poly(1) rate shows.
+        t = torch.tensor([0.3, 0.55, 0.75], dtype=torch.float64)
+        outs = {}
+        for name, sched in (
+            ("condot", CondOTScheduler()),
+            ("poly1", PolynomialConvexScheduler(n=1.0)),
+        ):
+            kl = MixturePathGeneralizedKL(
+                MixtureDiscreteProbPath(sched), reduction="none"
+            )
+            zz = z.clone().requires_grad_(True)
+            out = kl(zz, x1, xt, t)
+            (g,) = torch.autograd.grad(out.sum(), (zz,))
+            tt = t.clone().requires_grad_(True)
+            out_t = kl(z, x1, xt, tt)  # logits without grad: only the time path
+            (g_t,) = torch.autograd.grad(out_t.sum(), (tt,), allow_unused=True)
+            self.assertIsNotNone(g_t)
+            outs[name] = (out.detach(), g, g_t)
+            bracket = out.detach() * -(1.0 - t)[:, None]  # loss = -bracket / (1 - t)
+            oracle = (-bracket / (1.0 - t)[:, None] ** 2).sum(-1)
+            torch.testing.assert_close(g_t, oracle, rtol=1e-12, atol=0.0)
+        for a, b in zip(outs["condot"], outs["poly1"]):
+            _assert_same_values(a, b)
+
+    def test_extra_repr_is_concise_and_never_raises(self) -> None:
+        """extra_repr prints type names (and n) and never runs user repr/getattr code."""
+
+        class _RaisingReprScheduler(CondOTScheduler):
+            def __repr__(self) -> str:
+                raise RuntimeError("scheduler repr")
+
+        class _RaisingPath:
+            def __getattr__(self, name: str) -> object:
+                raise RuntimeError(f"path attribute {name}")
+
+        class _RaisingRepr:
+            def __repr__(self) -> str:
+                raise RuntimeError("reduction repr")
+
+        poly = MixturePathGeneralizedKL(
+            MixtureDiscreteProbPath(PolynomialConvexScheduler(n=2.0)), reduction="sum"
+        )
+        self.assertEqual(
+            repr(poly),
+            "MixturePathGeneralizedKL(reduction='sum', "
+            "path=MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0)))",
+        )
+        kl = MixturePathGeneralizedKL(MixtureDiscreteProbPath(_RaisingReprScheduler()))
+        uninit = object.__new__(MixturePathGeneralizedKL)
+        odd = MixturePathGeneralizedKL(MixtureDiscreteProbPath(CondOTScheduler()))
+        odd.path = _RaisingPath()  # type: ignore[assignment]
+        bad_red = MixturePathGeneralizedKL(MixtureDiscreteProbPath(CondOTScheduler()))
+        bad_red.reduction = _RaisingRepr()  # type: ignore[assignment]
+        expected = (
+            (
+                kl,
+                "reduction='mean', path=MixtureDiscreteProbPath(scheduler=_RaisingReprScheduler)",
+            ),
+            (uninit, "reduction=None, path=None"),
+            (odd, "reduction='mean', path=_RaisingPath(scheduler=None)"),
+            (
+                bad_red,
+                "reduction=_RaisingRepr, path=MixtureDiscreteProbPath(scheduler=CondOTScheduler)",
+            ),
+        )
+        for module, text in expected:
+            try:
+                got = module.extra_repr()
+            except Exception as exc:
+                self.fail(f"extra_repr raised {type(exc).__name__}: {exc}")
+            self.assertEqual(got, text)
+
+    def test_make_fx_and_jit_trace_fixed_t_replay_at_aligned_t_one(self) -> None:
+        """Graph capture (make_fx real/pre_dispatch and jit.trace) preserves finite t=1 replay grads."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        x0 = torch.zeros((2, 1), dtype=torch.long)
+        lg_ex = torch.tensor(
+            [[[0.0, float("-inf")]], [[0.0, 0.0]]], dtype=torch.float64
+        )
+        t_sample = torch.tensor([0.2, 0.5], dtype=torch.float64)
+        for sched, exp_dz in (
+            (CondOTScheduler(), 2.0),
+            (PolynomialConvexScheduler(n=2.0), 20.0 / 9.0),
+        ):
+            kl = MixturePathGeneralizedKL(
+                MixtureDiscreteProbPath(sched), reduction="sum"
+            )
+            for pre_disp in (False, True):
+                with self.subTest(sched=type(sched).__name__, pre_dispatch=pre_disp):
+                    gm = make_fx(
+                        lambda tt: kl(lg_ex, x0, x0, tt),
+                        tracing_mode="real",
+                        pre_dispatch=pre_disp,
+                    )(t_sample)
+                    z = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+                    (gz,) = torch.autograd.grad(
+                        gm(torch.tensor([1.0, 0.5], dtype=torch.float64) + z), (z,)
+                    )
+                    torch.testing.assert_close(
+                        gz,
+                        torch.tensor(exp_dz, dtype=torch.float64),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+            if hasattr(torch.jit, "trace"):
+                tr = torch.jit.trace(lambda tt: kl(lg_ex, x0, x0, tt), (t_sample,))
+                z = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+                (gz_tr,) = torch.autograd.grad(
+                    tr(torch.tensor([1.0, 0.5], dtype=torch.float64) + z), (z,)
+                )
+                torch.testing.assert_close(
+                    gz_tr,
+                    torch.tensor(exp_dz, dtype=torch.float64),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
 
 
 if __name__ == "__main__":

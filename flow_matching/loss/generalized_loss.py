@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import inspect
 import sys
 from typing import Any, cast, Optional
 
@@ -20,6 +21,17 @@ _VALID_REDUCTIONS = ("mean", "sum", "none")
 
 _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 _TORCH_MM = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
+try:
+    from torch.fx.experimental import proxy_tensor as _PROXY_TENSOR_MOD
+
+    _GET_PROXY_MODE = getattr(
+        _PROXY_TENSOR_MOD,
+        "get_proxy_mode",
+        getattr(_PROXY_TENSOR_MOD, "get_innermost_proxy_mode", None),
+    )
+except ImportError:  # pragma: no cover
+    _GET_PROXY_MODE = None
+_PRE_DISPATCH_KEY = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", None)
 if _TORCH_MM == (2, 3):
     # Work around an upstream PyTorch 2.3 bug where lazy-importing Dynamo inside
     # a custom autograd.Function jvp transform on a cold process raises
@@ -566,7 +578,7 @@ class _ZeroSafeRateMulFn(torch.autograd.Function):
     def backward(
         ctx: Any, *grad_outputs: Tensor
     ) -> tuple[Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
-        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0])
+        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0], ctx.needs_input_grad)
 
 
 class _ZeroSafeRateMulJvpFn(_ZeroSafeRateMulFn):
@@ -612,10 +624,10 @@ class _ZeroSafeRateMulJvpFn(_ZeroSafeRateMulFn):
 
 
 def _zero_safe_rate_mul_backward(
-    ctx: Any, grad_out: Tensor
+    ctx: Any, grad_out: Tensor, needs_input_grad: tuple[bool, ...]
 ) -> tuple[Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     d_kappa, denom, bracket = ctx.saved_tensors
-    need_dk, need_den, need_br = ctx.needs_input_grad
+    need_dk, need_den, need_br = needs_input_grad
     z_out = grad_out == 0
     den_s = torch.where(
         z_out & ((denom == 0) | (~torch.isfinite(denom))),
@@ -666,7 +678,9 @@ class _ZeroSafeRateMulLegacyFn(torch.autograd.Function):
     def backward(
         ctx: Any, *grad_outputs: Tensor
     ) -> tuple[Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
-        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0])
+        # Dynamo 2.2-2.3 cannot unpack ``ctx.needs_input_grad`` in a compiled
+        # backward, so this compile-only variant computes all three gradients.
+        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0], (True, True, True))
 
 
 class _ZeroSafeScaleMulFn(torch.autograd.Function):
@@ -796,16 +810,28 @@ class MixturePathGeneralizedKL(_Loss):
         self.path = path
 
     def extra_repr(self) -> str:
-        """Return a concise parameter summary for ``repr(self)``."""
+        """Return a concise parameter summary for ``repr(self)``.
+
+        Prints type names (plus ``n`` for ``PolynomialConvexScheduler``) and reads
+        the path's attributes statically, so it never runs user ``__repr__`` or
+        ``__getattr__`` code and never raises.
+        """
         reduction = getattr(self, "reduction", None)
         path = getattr(self, "path", None)
-        if path is None:
-            return f"reduction={reduction!r}, path=None"
-        sched = getattr(path, "scheduler", None)
-        return (
-            f"reduction={reduction!r}, "
-            f"path={type(path).__name__}(scheduler={sched!r})"
+        red = (
+            repr(reduction)
+            if reduction is None or type(reduction) is str
+            else type(reduction).__name__
         )
+        if path is None:
+            return f"reduction={red}, path=None"
+        sched = inspect.getattr_static(path, "scheduler", None)
+        sched_repr = "None" if sched is None else type(sched).__name__
+        if type(sched) is PolynomialConvexScheduler:
+            n = inspect.getattr_static(sched, "n", None)
+            if type(n) is float or type(n) is int:
+                sched_repr = f"{sched_repr}(n={n!r})"
+        return f"reduction={red}, path={type(path).__name__}(scheduler={sched_repr})"
 
     def forward(self, logits: Tensor, x_1: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Evaluates the generalized KL loss.
@@ -934,11 +960,27 @@ class MixturePathGeneralizedKL(_Loss):
             )
         ) or has_rate_fwd_ad
 
-        in_functorch = torch._C._are_functorch_transforms_active()
+        # Dynamo traces the functorch probe only from PyTorch 2.5, so check the
+        # version first and keep the general rate path when compiling on < 2.5.
+        # Outside compile, also keep the pre-division-masked general path during
+        # jit.trace or make_fx (real/fake/symbolic/pre_dispatch) graph capture so
+        # replaying a fixed-t trace with differentiable t at t = 1 stays finite.
+        graph_capture = (not compiling) and (
+            torch.jit.is_tracing()
+            or type(t) is not Tensor
+            or (_GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None)
+            or (
+                _PRE_DISPATCH_KEY is not None
+                and bool(
+                    torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY)
+                )
+            )
+        )
         if (
             not rate_needs_grad
-            and not in_functorch
-            and not (compiling and _TORCH_MM < (2, 4))
+            and not graph_capture
+            and not (compiling and _TORCH_MM < (2, 5))
+            and not torch._C._are_functorch_transforms_active()
         ):
             # Fast path (99%+ of training/eval): compute rate = -d_kappa / (1 - kappa)
             # once at shape (B,) instead of broadcasting (B, L) float64 d_kappa & denom,
