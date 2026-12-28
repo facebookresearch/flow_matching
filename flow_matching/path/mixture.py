@@ -5,8 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import sys
-
-from typing import Any, Optional
+from typing import Any, cast, Optional
 
 import torch
 import torch.nn.functional as F
@@ -15,20 +14,13 @@ from torch import Tensor
 
 from flow_matching.path.path import ProbPath
 
-from flow_matching.path.path_sample import DiscretePathSample
-from flow_matching.path.scheduler import (
-    CondOTScheduler,
-    ConvexScheduler,
-    PolynomialConvexScheduler,
-)
-
-_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-_HAS_COMPILER_IS_COMPILING = _compiler_is_compiling is not None
+_COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+_HAS_COMPILER_IS_COMPILING = _COMPILER_IS_COMPILING is not None
 
 
 def _is_compiling() -> bool:
-    if _compiler_is_compiling is not None:
-        return bool(_compiler_is_compiling())
+    if _COMPILER_IS_COMPILING is not None:
+        return bool(_COMPILER_IS_COMPILING())
     if "torch._dynamo" not in sys.modules:
         return False
     return bool(torch._dynamo.is_compiling())
@@ -46,6 +38,14 @@ def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
     while y.ndim < x.ndim:
         y = y.unsqueeze(1)
     return x, y
+
+
+from flow_matching.path.path_sample import DiscretePathSample
+from flow_matching.path.scheduler import (
+    CondOTScheduler,
+    ConvexScheduler,
+    PolynomialConvexScheduler,
+)
 
 
 def _align_logits_and_tokens(
@@ -252,7 +252,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
     def __init__(self, scheduler: ConvexScheduler):
         if not isinstance(scheduler, ConvexScheduler):
             raise AssertionError(
-                "Scheduler for ConvexProbPath must be a ConvexScheduler."
+                "Scheduler for MixtureDiscreteProbPath must be a ConvexScheduler."
             )
 
         self.scheduler = scheduler
@@ -293,17 +293,16 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
 
     def _jump_rate_scale(
         self, t_aligned: Tensor, target_dtype: Optional[torch.dtype] = None
-    ) -> tuple[Tensor, bool, Optional[Tensor]]:
+    ) -> tuple[Tensor, Optional[Tensor]]:
         track_t_grad = torch.is_grad_enabled() and t_aligned.requires_grad
         if _is_builtin_poly_call(self.scheduler) and t_aligned.dtype.is_floating_point:
             n = float(self.scheduler.n)  # type: ignore[attr-defined]
             if n != 1.0:
-                out_dt = (
+                scale_dt = (
                     _promote_float_dtypes(t_aligned.dtype, target_dtype)
                     if target_dtype is not None
                     else t_aligned.dtype
                 )
-                scale_dt = torch.float32 if out_dt == torch.float16 else out_dt
                 work_dt = (
                     torch.float32 if t_aligned.device.type == "mps" else torch.float64
                 )
@@ -370,7 +369,6 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                     )
                 return (
                     torch.where(use_wide, wide_scale, base_scale),
-                    out_dt == torch.float16,
                     None,
                 )
         t_eval = t_aligned
@@ -398,8 +396,8 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             and (raw_num.requires_grad or raw_denom.requires_grad)
             and not raw_denom.dtype.is_complex
         ):
-            return _safe_div_grad(raw_num, raw_denom), False, zero_sigma
-        return raw_num / raw_denom, False, zero_sigma
+            return _safe_div_grad(raw_num, raw_denom), zero_sigma
+        return raw_num / raw_denom, zero_sigma
 
     def _one_hot_velocity(
         self,
@@ -416,7 +414,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             one_hot = x_t_long.new_zeros((*x_t_long.shape, vocabulary_size)).scatter(
                 -1, x_t_long.unsqueeze(-1), 1
             )
-        scale, widened_fp16, zero_sigma = self._jump_rate_scale(
+        scale, zero_sigma = self._jump_rate_scale(
             t_aligned, target_dtype=posterior.dtype
         )
         one_hot_bool = one_hot.bool()
@@ -443,19 +441,6 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             eff_scale = torch.where(pm_row, torch.zeros_like(scale), scale)
         else:
             eff_scale = scale
-        if widened_fp16:
-            bad_s = ~torch.isfinite(scale)
-            safe_s = torch.where(bad_s, torch.zeros_like(eff_scale), eff_scale)
-            s_div = torch.where(
-                safe_s.abs() > 32768.0,
-                torch.full_like(safe_s, 256.0),
-                torch.ones_like(safe_s),
-            )
-            live = (delta * (safe_s / s_div).to(dtype=torch.float16)) * s_div.to(
-                dtype=torch.float16
-            )
-            sing = (eff_scale.detach() * delta.detach()).to(dtype=torch.float16)
-            return torch.where(bad_s, sing, live)
         if needs_grad and not scale.dtype.is_complex:
             bad_s = ~torch.isfinite(scale)
             safe_s = torch.where(bad_s, torch.zeros_like(eff_scale), eff_scale)
@@ -494,9 +479,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             right-aligned broadcasting is used. At singular jump-rate endpoints
             (such as ``t = 1`` where ``sigma_t == 0``, or ``t = 0`` for
             ``PolynomialConvexScheduler(n < 1)``), exact point-mass posteriors
-            map ``0 * inf`` to ``0`` and reverse-/forward-mode derivatives on
-            singular rows use a zero surrogate so unselected singular rows do
-            not inject ``NaN`` into shared gradients.
+            at ``x_t`` map ``0 * inf`` to ``0`` and reverse-/forward-mode
+            derivatives on singular rows use a zero surrogate so unselected
+            singular rows do not inject ``NaN`` into shared gradients.
 
         Returns:
             Tensor: velocity.
@@ -510,18 +495,24 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 f"x_t must be an integer tensor of token indices, got dtype {x_t.dtype}."
             )
 
-        is_poly_sub1 = (
-            _is_builtin_poly_call(self.scheduler)
-            and float(self.scheduler.n) < 1.0  # type: ignore[attr-defined]
+        # Promote float16 softmax to float32 for built-in CondOT/Poly schedulers
+        # so small off-diagonal probability tails do not underflow to 0 before
+        # rate scaling near t = 1 (casting back to float16 after scaling).
+        half_builtin = posterior_logits.dtype == torch.float16 and (
+            _is_builtin_condot_call(self.scheduler)
+            or _is_builtin_poly_call(self.scheduler)
         )
-        promote_half_softmax = (
+        promote_half_softmax = half_builtin or (
             posterior_logits.dtype in (torch.float16, torch.bfloat16)
             and t.dtype in (torch.float32, torch.float64)
-        ) or (posterior_logits.dtype == torch.float16 and is_poly_sub1)
-        narrow_fp16_poly = (
-            posterior_logits.dtype == torch.float16
-            and is_poly_sub1
-            and (t.dtype == torch.float16 or not t.dtype.is_floating_point)
+        )
+        narrow_fp16_builtin = half_builtin and (
+            t.dtype == torch.float16
+            or (
+                not t.dtype.is_floating_point
+                and not t.dtype.is_complex
+                and torch.get_default_dtype() == torch.float16
+            )
         )
         if promote_half_softmax:
             posterior = torch.softmax(posterior_logits, dim=-1, dtype=torch.float32)
@@ -546,7 +537,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 x_t.long(),
                 t_aligned,
                 vocabulary_size,
-                narrow_to_fp16=narrow_fp16_poly,
+                narrow_to_fp16=narrow_fp16_builtin,
             )
 
         if x_t.shape != posterior.shape[:-1]:
@@ -568,15 +559,15 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                     x_t_long,
                     t_aligned,
                     vocabulary_size,
-                    narrow_to_fp16=narrow_fp16_poly,
-                ) + (marker.to(dtype=torch.float16) if narrow_fp16_poly else marker)
+                    narrow_to_fp16=narrow_fp16_builtin,
+                ) + (marker.to(dtype=torch.float16) if narrow_fp16_builtin else marker)
                 return out_empty
             if posterior.shape[:-1] != batch_shape:
                 posterior = posterior.expand(*batch_shape, vocabulary_size)
             if x_t.shape != batch_shape:
                 x_t = x_t.expand(*batch_shape)
 
-        scale, widened_fp16, zero_sigma = self._jump_rate_scale(
+        scale, zero_sigma = self._jump_rate_scale(
             t_aligned, target_dtype=posterior.dtype
         )
 
@@ -624,26 +615,13 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             or torch.jit.is_tracing()
         ):
             out.scatter_(-1, idx, diag)
-            if widened_fp16:
-                s_div = torch.where(
-                    eff_scale.abs() > 32768.0,
-                    torch.full_like(eff_scale, 256.0),
-                    torch.ones_like(eff_scale),
-                )
-                s_a = (eff_scale / s_div).to(dtype=torch.float16)
-                s_b = s_div.to(dtype=torch.float16)
-                if out.shape == torch.broadcast_shapes(out.shape, s_a.shape):
-                    out.mul_(s_a)
-                    out.mul_(s_b)
-                    return out
-                return (out * s_a) * s_b
             if eff_scale.dtype == out.dtype and out.shape == torch.broadcast_shapes(
                 out.shape, eff_scale.shape
             ):
                 out.mul_(eff_scale)
-                return out.to(dtype=torch.float16) if narrow_fp16_poly else out
+                return out.to(dtype=torch.float16) if narrow_fp16_builtin else out
             res_ng = eff_scale * out
-            return res_ng.to(dtype=torch.float16) if narrow_fp16_poly else res_ng
+            return res_ng.to(dtype=torch.float16) if narrow_fp16_builtin else res_ng
         delta = out.scatter(-1, idx, diag)
         del out
         use_custom_mul = (
@@ -654,29 +632,12 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             and not in_functorch
             and not torch.jit.is_tracing()
         )
-        if widened_fp16:
-            bad_s = ~torch.isfinite(scale)
-            safe_s = torch.where(bad_s, torch.zeros_like(scale), scale)
-            s_div = torch.where(
-                safe_s.abs() > 32768.0,
-                torch.full_like(safe_s, 256.0),
-                torch.ones_like(safe_s),
-            )
-            s_a = (
-                torch.where(bad_s, scale, safe_s / s_div).to(dtype=torch.float16)
-                if use_custom_mul
-                else (safe_s / s_div).to(dtype=torch.float16)
-            )
-            s_b = s_div.to(dtype=torch.float16)
-            if use_custom_mul:
-                res_a = _ZeroSafeScaleMulFn.apply(s_a, delta, bad_s, point_mass_inf)
-                return res_a * s_b
-            live = (delta * s_a) * s_b
-            sing = (eff_scale.detach() * delta.detach()).to(dtype=torch.float16)
-            return torch.where(bad_s, sing, live)
         if use_custom_mul:
             bad_s = ~torch.isfinite(scale)
-            res = _ZeroSafeScaleMulFn.apply(scale, delta, bad_s, point_mass_inf)
+            res = cast(
+                Tensor,
+                _ZeroSafeScaleMulFn.apply(scale, delta, bad_s, point_mass_inf),
+            )
         elif not scale.dtype.is_complex:
             bad_s = ~torch.isfinite(scale)
             safe_s = torch.where(bad_s, torch.zeros_like(eff_scale), eff_scale)
@@ -685,4 +646,4 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             res = torch.where(bad_s, sing, live)
         else:
             res = eff_scale * delta
-        return res.to(dtype=torch.float16) if narrow_fp16_poly else res
+        return res.to(dtype=torch.float16) if narrow_fp16_builtin else res
