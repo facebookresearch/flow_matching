@@ -38,7 +38,8 @@ def _load_rotary_module() -> Iterator[types.ModuleType]:
         spec = importlib.util.spec_from_file_location(
             "_test_examples_text_rotary", _ROTARY_PATH
         )
-        assert spec is not None and spec.loader is not None
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load module spec for {_ROTARY_PATH}")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         yield mod

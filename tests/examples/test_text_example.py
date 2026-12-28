@@ -40,12 +40,16 @@ def _module_under_directory(mod: object, directory: str) -> bool:
     return False
 
 
+if __package__:
+    from ._example_test_utils import load_module_from_file as _shared_load_module
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        load_module_from_file as _shared_load_module,
+    )
+
+
 def _load_module_from_file(module_name: str, file_path: str):
-    spec = importlib.util.spec_from_file_location(module_name, file_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _shared_load_module(file_path, module_name)
 
 
 _SHADOWED_TOPLEVEL = ("data", "logic", "model", "utils")

@@ -15,8 +15,7 @@ import tempfile
 import unittest
 import warnings
 from collections import OrderedDict
-from contextlib import contextmanager
-from typing import Any, Iterator, List
+from typing import Any, List
 from unittest.mock import patch
 
 import numpy as np
@@ -25,44 +24,20 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
-_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-_IMAGE_DIR = str(_REPO_ROOT / "examples" / "image")
+if __package__:
+    from ._example_test_utils import (
+        IMAGE_DIR as _IMAGE_DIR,
+        scoped_image_env as _scoped_image_env,
+    )
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        IMAGE_DIR as _IMAGE_DIR,
+        scoped_image_env as _scoped_image_env,
+    )
+
 _HAS_TORCHVISION = importlib.util.find_spec("torchvision") is not None
 _HAS_PIL = importlib.util.find_spec("PIL") is not None
 _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
-
-
-@contextmanager
-def _scoped_image_env() -> Iterator[None]:
-    saved_path = list(sys.path)
-    saved_mods = {
-        k: v
-        for k, v in sys.modules.items()
-        if k
-        in (
-            "train",
-            "train_arg_parser",
-            "models",
-            "training",
-        )
-        or k.startswith(("models.", "training."))
-    }
-    for k in list(saved_mods):
-        sys.modules.pop(k, None)
-    sys.path.insert(0, _IMAGE_DIR)
-    try:
-        yield
-    finally:
-        for k in list(sys.modules):
-            if k in (
-                "train",
-                "train_arg_parser",
-                "models",
-                "training",
-            ) or k.startswith(("models.", "training.")):
-                sys.modules.pop(k, None)
-        sys.modules.update(saved_mods)
-        sys.path[:] = saved_path
 
 
 def _cifar_ddp_download_worker(rank: int, init_file: str, out_file: str) -> None:
@@ -1009,17 +984,18 @@ class TestImageReliabilityAndModels(unittest.TestCase):
                 ("probe_perm", "unreadable local cache"),
                 ("reopen_err", "reopen failed on rank 2"),
             ):
-                p_init = os.path.join(td, f"cifar_{mode}_gloo")
-                p_out = os.path.join(td, f"cifar_{mode}_out.json")
-                mp.spawn(
-                    _cifar_ddp_probe_and_reopen_err_worker,
-                    args=(p_init, p_out, mode),
-                    nprocs=3,
-                    join=True,
-                )
-                p_errs = json.loads(pathlib.Path(p_out).read_text(encoding="utf-8"))
-                for rk in ("0", "1", "2"):
-                    self.assertIn(needle, p_errs[rk])
+                with self.subTest(ddp_error_mode=mode):
+                    p_init = os.path.join(td, f"cifar_{mode}_gloo")
+                    p_out = os.path.join(td, f"cifar_{mode}_out.json")
+                    mp.spawn(
+                        _cifar_ddp_probe_and_reopen_err_worker,
+                        args=(p_init, p_out, mode),
+                        nprocs=3,
+                        join=True,
+                    )
+                    p_errs = json.loads(pathlib.Path(p_out).read_text(encoding="utf-8"))
+                    for rk in ("0", "1", "2"):
+                        self.assertIn(needle, p_errs[rk])
 
             # 2) train._run wires _build_eval_base_dataset into data_loader_eval passed to eval_model
             # (proving real ImageFolder images arriving at eval_model are never horizontally flipped).

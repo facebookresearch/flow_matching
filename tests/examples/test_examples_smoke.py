@@ -12,8 +12,8 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from typing import Any, Dict, Iterator, List
+from contextlib import redirect_stderr, redirect_stdout
+from typing import Any, Dict, List
 from unittest.mock import patch
 
 import torch
@@ -43,28 +43,20 @@ def _module_under_directory(mod: object, directory: str) -> bool:
     return False
 
 
-@contextmanager
-def _scoped_sys_path(directory: str) -> Iterator[None]:
-    """Temporarily prepend `directory` to sys.path and clean up example modules including namespace packages."""
-    prev_modules = set(sys.modules.keys())
-    sys.path.insert(0, directory)
-    try:
-        yield
-    finally:
-        if directory in sys.path:
-            sys.path.remove(directory)
-        for name in list(sys.modules.keys() - prev_modules):
-            mod = sys.modules.get(name)
-            if mod is not None and _module_under_directory(mod, directory):
-                sys.modules.pop(name, None)
+if __package__:
+    from ._example_test_utils import (
+        load_module_from_file as _shared_load_module,
+        scoped_sys_path as _scoped_sys_path,
+    )
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        load_module_from_file as _shared_load_module,
+        scoped_sys_path as _scoped_sys_path,
+    )
 
 
 def _load_module_from_file(module_name: str, file_path: str):
-    spec = importlib.util.spec_from_file_location(module_name, file_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _shared_load_module(file_path, module_name)
 
 
 class TestImageExampleComponents(unittest.TestCase):
@@ -107,7 +99,8 @@ class TestImageExampleComponents(unittest.TestCase):
 
                 for param in (unet.input_blocks[0][0].weight, unet.label_emb.weight):
                     self.assertIsNotNone(param.grad)
-                    assert param.grad is not None
+                    if param.grad is None:
+                        return
                     self.assertTrue(torch.isfinite(param.grad).all())
                     self.assertGreater(param.grad.abs().sum().item(), 0.0)
 
@@ -143,7 +136,8 @@ class TestImageExampleComponents(unittest.TestCase):
 
                 pix_grad = dunet.pixel_embedding.embedding_table.weight.grad
                 self.assertIsNotNone(pix_grad)
-                assert pix_grad is not None
+                if pix_grad is None:
+                    return
                 self.assertTrue(torch.isfinite(pix_grad).all())
                 self.assertGreater(pix_grad.abs().sum().item(), 0.0)
 

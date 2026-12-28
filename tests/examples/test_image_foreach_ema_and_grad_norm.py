@@ -6,54 +6,20 @@
 
 import importlib
 import math
-import os
-import sys
 import unittest
-from contextlib import contextmanager
-from typing import Iterable, Iterator
+from typing import Any, List
 from unittest.mock import patch
 
 import torch
 import torch.nn as nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
-_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-_IMAGE_DIR = os.path.join(_REPO_ROOT, "examples", "image")
-
-
-def _path_is_under(path: str, directory: str) -> bool:
-    try:
-        return os.path.commonpath([os.path.abspath(path), directory]) == directory
-    except ValueError:
-        return False
-
-
-def _module_under_directory(mod: object, directory: str) -> bool:
-    mod_file = getattr(mod, "__file__", None)
-    if isinstance(mod_file, str) and _path_is_under(mod_file, directory):
-        return True
-    mod_path = getattr(mod, "__path__", None)
-    if isinstance(mod_path, Iterable):
-        return any(
-            isinstance(entry, str) and _path_is_under(entry, directory)
-            for entry in mod_path
-        )
-    return False
-
-
-@contextmanager
-def _scoped_image_path() -> Iterator[None]:
-    prev_modules = set(sys.modules.keys())
-    sys.path.insert(0, _IMAGE_DIR)
-    try:
-        yield
-    finally:
-        if _IMAGE_DIR in sys.path:
-            sys.path.remove(_IMAGE_DIR)
-        for name in list(sys.modules.keys()):
-            if name not in prev_modules and _module_under_directory(
-                sys.modules[name], _IMAGE_DIR
-            ):
-                sys.modules.pop(name, None)
+if __package__:
+    from ._example_test_utils import scoped_image_env as _scoped_image_path
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        scoped_image_env as _scoped_image_path,
+    )
 
 
 class TestImageForeachEmaAndGradNorm(unittest.TestCase):
@@ -261,7 +227,9 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                     # Direct Parameter replacement on ema.model must be observed
                     # immediately on update_ema() and eval() (no stale cache).
                     first_layer = model[0]
-                    assert isinstance(first_layer, nn.Linear)
+                    self.assertIsInstance(first_layer, nn.Linear)
+                    if not isinstance(first_layer, nn.Linear):
+                        return
                     first_layer.weight = nn.Parameter(
                         torch.full_like(first_layer.weight, 100.0)
                     )
@@ -438,6 +406,72 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                 self.assertEqual(int(mixed_ema.num_updates.item()), 3)
             finally:
                 torch.cuda.set_sync_debug_mode(prev_mode)
+
+    def test_cifar10_unet_ema_update_dispatch_count_and_zero_cuda_syncs(self) -> None:
+        """Lock in <= 30 dispatched ops and 0 CUDA host syncs on real 390-param CIFAR-10 UNet."""
+
+        class _DispatchCounter(TorchDispatchMode):
+            def __init__(self) -> None:
+                self.count = 0
+                self.ops: List[str] = []
+
+            def __torch_dispatch__(
+                self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+            ) -> Any:
+                self.count += 1
+                self.ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        with _scoped_image_path():
+            cfg_mod = importlib.import_module("models.model_configs")
+            for dev in devices:
+                with self.subTest(device=dev):
+                    rng_devs = [torch.cuda.current_device()] if dev == "cuda" else []
+                    with torch.random.fork_rng(devices=rng_devs):
+                        torch.default_generator.manual_seed(820)
+                        if dev == "cuda":
+                            torch.cuda.manual_seed(820)
+                        ema = cfg_mod.instantiate_model(
+                            architecture="cifar10",
+                            is_discrete=False,
+                            use_ema=True,
+                        ).to(dev)
+                    self.assertGreaterEqual(len(ema.shadow_params), 300)
+                    first_param = next(ema.model.parameters())
+                    before_shadow = ema.shadow_params[0].detach().clone()
+                    with torch.no_grad():
+                        first_param.add_(1.0)
+
+                    expected_weight = 1.0 - min(ema.decay, 2.0 / 11.0)
+                    if dev == "cuda":
+                        prev_mode = torch.cuda.get_sync_debug_mode()
+                        try:
+                            torch.cuda.synchronize()
+                            torch.cuda.set_sync_debug_mode("error")
+                            with _DispatchCounter() as dc:
+                                ema.update_ema()
+                            torch.cuda.set_sync_debug_mode(0)
+                            torch.cuda.synchronize()
+                        finally:
+                            torch.cuda.set_sync_debug_mode(prev_mode)
+                    else:
+                        with _DispatchCounter() as dc:
+                            ema.update_ema()
+
+                    foreach_ops = [op for op in dc.ops if "_foreach_" in op]
+                    self.assertGreaterEqual(len(foreach_ops), 1)
+                    self.assertLessEqual(
+                        dc.count,
+                        30,
+                        f"Real CIFAR-10 UNet EMA.update_ema() dispatched {dc.count} ops on {dev} (expected <= 30)",
+                    )
+                    self.assertEqual(int(ema.num_updates.item()), 1)
+                    actual_delta = (
+                        (ema.shadow_params[0].detach() - before_shadow).mean().item()
+                    )
+                    self.assertAlmostEqual(actual_delta, expected_weight, places=5)
+                    del ema
 
 
 if __name__ == "__main__":

@@ -10,10 +10,7 @@ import io
 import math
 import pathlib
 import pickle
-import sys
 import unittest
-from contextlib import contextmanager
-from typing import Iterator
 
 import torch
 
@@ -21,28 +18,12 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _IMAGE_DIR = str(_REPO_ROOT / "examples" / "image")
 
 
-@contextmanager
-def _scoped_image_env() -> Iterator[None]:
-    saved_path = list(sys.path)
-    saved_mods = {
-        k: v
-        for k, v in sys.modules.items()
-        if k in ("train", "train_arg_parser", "models", "training")
-        or k.startswith(("models.", "training."))
-    }
-    for k in list(saved_mods):
-        sys.modules.pop(k, None)
-    sys.path.insert(0, _IMAGE_DIR)
-    try:
-        yield
-    finally:
-        for k in list(sys.modules):
-            if k in ("train", "train_arg_parser", "models", "training") or k.startswith(
-                ("models.", "training.")
-            ):
-                sys.modules.pop(k, None)
-        sys.modules.update(saved_mods)
-        sys.path[:] = saved_path
+if __package__:
+    from ._example_test_utils import scoped_image_env as _scoped_image_env
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        scoped_image_env as _scoped_image_env,
+    )
 
 
 class TestImageUNetHardening(unittest.TestCase):
