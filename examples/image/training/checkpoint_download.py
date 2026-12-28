@@ -17,7 +17,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import BinaryIO, Callable, Optional, Union
+from typing import Any, BinaryIO, Callable, Optional, Tuple, Union
 from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse
 
 try:
@@ -379,6 +379,28 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+_PATH_BASE: Any = type(Path())
+StatIdentity = Tuple[int, int, int, int, int]
+
+
+class VerifiedCheckpointPath(_PATH_BASE):
+    """Cached checkpoint path returned by ``download_https_checkpoint``.
+
+    ``sha256`` is the hex digest of the bytes checked against the pinned prefix
+    (``None`` when the filename pins no digest) and ``verified_stat`` is the
+    ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` identity of that exact
+    inode, so a caller opening the path and seeing the same identity skips a second
+    full hash pass.
+    """
+
+    sha256: Optional[str] = None
+    verified_stat: Optional[StatIdentity] = None
+
+
+def _stat_identity(st: os.stat_result) -> StatIdentity:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _sha256_stream(fp: BinaryIO) -> str:
     digest = hashlib.sha256()
     while True:
@@ -482,7 +504,9 @@ def download_https_checkpoint(
             cached_fp = None
         if cached_fp is not None:
             with cached_fp:
+                before = _stat_identity(os.fstat(cached_fp.fileno()))
                 actual = _sha256_stream(cached_fp)
+                after = _stat_identity(os.fstat(cached_fp.fileno()))
             if not actual.startswith(hash_prefix):
                 raise RuntimeError(
                     f"Cached checkpoint {cached_file} failed SHA256 check "
@@ -491,7 +515,11 @@ def download_https_checkpoint(
                     "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "
                     f"rename the file if '-{hash_prefix}' is a date or step number."
                 )
-            return cached_file
+            hit = VerifiedCheckpointPath(cached_file)
+            if before == after:
+                hit.sha256 = actual
+                hit.verified_stat = after
+            return hit
 
     if opener is not None:
         active_opener = opener
@@ -505,6 +533,8 @@ def download_https_checkpoint(
     req = urllib.request.Request(validated, headers={"User-Agent": "flow_matching"})
 
     tmp_name: Optional[str] = None
+    ident_fd: Optional[int] = None
+    result = VerifiedCheckpointPath(cached_file)
     try:
         digest = hashlib.sha256() if hash_prefix is not None else None
         try:
@@ -539,6 +569,9 @@ def download_https_checkpoint(
                     tmp_file.write(chunk)
                     if digest is not None:
                         digest.update(chunk)
+                tmp_file.flush()
+                # Keep a handle on the verified inode to record its identity after rename.
+                ident_fd = os.dup(tmp_file.fileno())
 
         if digest is not None and hash_prefix is not None:
             actual = digest.hexdigest()
@@ -553,9 +586,15 @@ def download_https_checkpoint(
         if tmp_name is None:
             raise RuntimeError("Checkpoint download failed to create temporary file.")
         os.replace(tmp_name, cached_file)
+        if digest is not None and ident_fd is not None:
+            result.sha256 = digest.hexdigest()
+            result.verified_stat = _stat_identity(os.fstat(ident_fd))
     except BaseException:
         if tmp_name is not None and os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
+    finally:
+        if ident_fd is not None:
+            os.close(ident_fd)
 
-    return cached_file
+    return result

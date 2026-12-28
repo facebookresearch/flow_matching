@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import email.message
+import hashlib
 import importlib
 import importlib.util
 import io
@@ -120,17 +121,21 @@ class TestExamplesSecurity(unittest.TestCase):
                 mock_bad_load.assert_not_called()
 
             with tempfile.TemporaryDirectory() as dl_tmpdir:
-                dl_ckpt = pathlib.Path(dl_tmpdir) / "ckpt-12345678.pth"
-                torch.save({"model": {}}, dl_ckpt)
+                dl_buf = io.BytesIO()
+                torch.save({"model": {}}, dl_buf)
+                dl_bytes = dl_buf.getvalue()
+                dl_prefix = hashlib.sha256(dl_bytes).hexdigest()[:8]
+                dl_name = f"ckpt-{dl_prefix}.pth"
+                dl_ckpt = pathlib.Path(dl_tmpdir) / dl_name
+                dl_ckpt.write_bytes(dl_bytes)
+                dl_url = f"https://example.com/{dl_name}"
                 with patch.object(
                     cd_mod, "download_https_checkpoint", return_value=dl_ckpt
                 ) as mock_dl:
-                    res = ls_mod._load_checkpoint(
-                        "https://example.com/ckpt-12345678.pth"
-                    )
+                    res = ls_mod._load_checkpoint(dl_url)
                 self.assertEqual(res, {"model": {}})
                 mock_dl.assert_called_once_with(
-                    "https://example.com/ckpt-12345678.pth",
+                    dl_url,
                     url_validator=ls_mod._validate_download_hop,
                     ip_checker=ls_mod._is_disallowed_ip,
                 )

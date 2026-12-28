@@ -7,10 +7,13 @@
 import argparse
 import copy
 import datetime
+import errno
 import json
 import logging
 import os
+import secrets
 import socket
+import stat
 import sys
 import time
 from pathlib import Path
@@ -213,10 +216,80 @@ def _local_fid_sample_count(total_samples: int, world_size: int) -> int:
     return per_rank + (1 if distributed_mode.get_rank() < remainder else 0)
 
 
+def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    """Serialize JSON first, then replace ``path`` (or leaf symlink target) atomically.
+
+    An existing file keeps its permission bits and a new file gets the umask default,
+    matching ``open(path, "w")``.
+    """
+    serialized = json.dumps(payload, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = Path(os.path.realpath(path)) if path.is_symlink() else path
+    try:
+        old_mode: Optional[int] = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        old_mode = None
+    tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+    try:
+        # Mode "x" is O_CREAT | O_EXCL: never opens a planted name and respects umask.
+        with open(tmp_path, "x", encoding="utf-8") as tmp_file:
+            if old_mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(tmp_file.fileno(), old_mode)
+            tmp_file.write(serialized)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _append_log(output_dir: str, log_stats: Dict) -> None:
     if output_dir and distributed_mode.is_main_process():
-        with open(os.path.join(output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
-            f.write(json.dumps(log_stats) + "\n")
+        line = json.dumps(log_stats) + "\n"
+        log_path = os.path.join(output_dir, "log.txt")
+        # Follow a leaf symlink (logs on shared storage), respect process umask when
+        # creating a new log file (via exclusive open("x"), avoiding permissive os.open
+        # mode literals), and never block on or write to a FIFO or device.
+        flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(log_path, flags)
+        except FileNotFoundError:
+            create_target = (
+                os.path.realpath(log_path) if os.path.islink(log_path) else log_path
+            )
+            try:
+                with open(create_target, "x", encoding="utf-8"):
+                    pass
+            except FileExistsError:
+                pass
+            try:
+                fd = os.open(log_path, flags)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    raise ValueError(
+                        f"Refusing to append to non-regular log file: {log_path!r}."
+                    ) from exc
+                raise
+        except OSError as exc:
+            if exc.errno == errno.ENXIO:
+                raise ValueError(
+                    f"Refusing to append to non-regular log file: {log_path!r}."
+                ) from exc
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(
+                    f"Refusing to append to non-regular log file: {log_path!r}."
+                )
+            if hasattr(os, "set_blocking"):
+                os.set_blocking(fd, True)
+            with os.fdopen(fd, mode="a", encoding="utf-8") as f:
+                fd = -1
+                f.write(line)
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
 
 def main(args: argparse.Namespace) -> None:
@@ -373,8 +446,7 @@ def _run(args: argparse.Namespace) -> None:
         if not args.eval_only:
             args_filepath = Path(args.output_dir) / "args.json"
             logger.info("Saving args to %s", args_filepath)
-            with open(args_filepath, "w", encoding="utf-8") as f:
-                json.dump(_serialized_args(args), f, indent=2)
+            _write_json_atomic(args_filepath, _serialized_args(args))
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:
