@@ -337,6 +337,18 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                 self.assertIn("min_snr_gamma=3.0", rep_snr)
                 self.assertIn("eps=0.0001", rep_snr)
 
+                # Callable loss_weight with tensor-returning __eq__ must not break repr().
+                class _TensorEqWeight:
+                    def __call__(self, tt: Tensor) -> Tensor:
+                        return torch.ones_like(tt)
+
+                    def __eq__(self, other: object) -> Tensor:  # type: ignore[override]
+                        return torch.tensor([True, False])
+
+                l_teq = ConditionalFlowMatchingLoss(path=CondOTProbPath())
+                l_teq.loss_weight = _TensorEqWeight()
+                self.assertIn("loss_weight=_TensorEqWeight", repr(l_teq))
+
                 # 2. Near-boundary FP32 PoincareBall(c=1.0) exact FP64 conformal norm:
                 #    x=[0.6, 0.7999999523162842], residual=[1e-7, 0] -> ~17.59219 (NOT 2.81475!).
                 x_nb = torch.tensor(

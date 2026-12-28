@@ -419,10 +419,14 @@ class ConditionalFlowMatchingLoss(_Loss):
             f"loss_weight={weight_repr}",
             f"reduction={self.reduction!r}",
         ]
-        if self.loss_weight == "min_snr":
-            parts.append(f"min_snr_gamma={self.min_snr_gamma}")
-        if self.loss_weight in ("velocity_equivalent", "min_snr") and self.eps != 1e-5:
-            parts.append(f"eps={self.eps}")
+        if isinstance(self.loss_weight, str):
+            if self.loss_weight == "min_snr":
+                parts.append(f"min_snr_gamma={self.min_snr_gamma}")
+            if (
+                self.loss_weight in ("velocity_equivalent", "min_snr")
+                and self.eps != 1e-5
+            ):
+                parts.append(f"eps={self.eps}")
         if self.manifold is not None:
             parts.append(f"manifold={self.manifold.__class__.__name__}")
         return ", ".join(parts)
