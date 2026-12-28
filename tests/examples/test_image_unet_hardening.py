@@ -186,6 +186,18 @@ class TestImageUNetHardening(unittest.TestCase):
                 out_meta = m_meta(torch.empty(2, 4, 8, 8), torch.empty(2))
                 self.assertEqual(out_meta.device.type, "meta")
                 self.assertEqual(tuple(out_meta.shape), (2, 4, 8, 8))
+                # Double backward and forward-mode AD reach _autocast_context too.
+                x_meta = torch.empty(2, 4, 8, 8, requires_grad=True)
+                (g_meta,) = torch.autograd.grad(
+                    m_meta(x_meta, torch.empty(2)).sum(), x_meta, create_graph=True
+                )
+                g_meta.sum().backward()
+                jvp_meta = torch.func.jvp(
+                    lambda xx: m_meta(xx, torch.empty(2)),
+                    (torch.empty(2, 4, 8, 8),),
+                    (torch.empty(2, 4, 8, 8),),
+                )
+                self.assertEqual(jvp_meta[1].device.type, "meta")
 
             # 3. AttentionPool2d validates num_heads_channels upfront
             for bad_hc in (0, -4, True, 10, 12, 16.0):
@@ -193,6 +205,27 @@ class TestImageUNetHardening(unittest.TestCase):
                     unet_mod.AttentionPool2d(
                         spacial_dim=4, embed_dim=32, num_heads_channels=bad_hc
                     )
+
+    @unittest.skipUnless(
+        hasattr(torch.amp, "is_autocast_available")
+        and torch.amp.is_autocast_available("xla"),
+        "needs torch.amp.is_autocast_available",
+    )
+    def test_autocast_capable_backends_keep_autocast_handling(self) -> None:
+        """Only backends without autocast (such as 'meta') skip the autocast handling."""
+        with _scoped_image_env():
+            unet_mod = importlib.import_module("models.unet")
+            with torch.autocast("xla", dtype=torch.bfloat16):
+                self.assertEqual(
+                    unet_mod._capture_autocast_state("xla"),
+                    ("xla", True, torch.bfloat16),
+                )
+                with unet_mod._autocast_context("xla", enabled=False):
+                    self.assertFalse(torch.is_autocast_enabled("xla"))
+            self.assertEqual(
+                unet_mod._capture_autocast_state("meta"),
+                ("meta", False, torch.float32),
+            )
 
 
 if __name__ == "__main__":

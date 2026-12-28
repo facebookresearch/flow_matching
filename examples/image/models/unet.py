@@ -93,13 +93,26 @@ def _math_sdp_context():
 _AUTOCAST_DEVICE_TYPES = frozenset({"cpu", "cuda", "xpu", "mps", "hpu", "mtia"})
 
 
+# Dynamo cannot trace torch.amp.is_autocast_available on PyTorch 2.4-2.8. The
+# answer depends only on the device type string, so compiled code evaluates it
+# once at trace time and uses the result as a constant.
+@torch.compiler.assume_constant_result
+def _autocast_available(device_type: str) -> bool:
+    # PyTorch 2.4+ knows every backend that supports autocast (including xla, ipu
+    # and maia); older versions fall back to the static list.
+    is_available = getattr(torch.amp, "is_autocast_available", None)
+    if is_available is not None:
+        return bool(is_available(device_type))
+    return device_type in _AUTOCAST_DEVICE_TYPES
+
+
 def _autocast_context(
     device_type: str,
     *,
     enabled: bool,
     dtype: Optional[torch.dtype] = None,
 ) -> Any:
-    if device_type not in _AUTOCAST_DEVICE_TYPES:
+    if not _autocast_available(device_type):
         return contextlib.nullcontext()
     if dtype is None:
         return torch.amp.autocast(device_type=device_type, enabled=enabled)
@@ -107,7 +120,7 @@ def _autocast_context(
 
 
 def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
-    if device_type not in _AUTOCAST_DEVICE_TYPES:
+    if not _autocast_available(device_type):
         return (device_type, False, torch.float32)
     # Prefer PyTorch 2.4+ device-qualified helpers (zero deprecation warnings)
     # and fall back to PyTorch 2.1-2.3 helpers when unavailable.

@@ -636,6 +636,73 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                         # logits bytes; an extra full-vocabulary buffer would make it ~2x.
                         self.assertLess(peak, int(1.3 * logits_bytes))
 
+    def test_t_type_validation_nonfinite_poly_sibling_grad_and_mixed_f64_t_backward(
+        self,
+    ) -> None:
+        """Verify bool/complex t rejection, Poly non-finite t sibling isolation, and float32 logits + float64 t backward."""
+        path_p = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0))
+        kl = MixturePathGeneralizedKL(path=path_p, reduction="none")
+        lg = torch.tensor(
+            [[1.0, 2.0, 3.0], [3.0, 2.0, 1.0]], dtype=torch.float32, requires_grad=True
+        )
+        x1 = torch.tensor([0, 1], dtype=torch.long)
+        xt = torch.tensor([1, 0], dtype=torch.long)
+
+        # 1. Reject bool and complex t upfront
+        with self.assertRaises(TypeError):
+            kl(lg, x1, xt, torch.tensor([True, False]))
+        with self.assertRaises(TypeError):
+            kl(lg, x1, xt, torch.tensor([0.5 + 0.0j, 0.5 + 0.0j]))
+
+        # 2. Non-finite t row on PolynomialConvexScheduler(n != 1) isolates valid sibling
+        #    gradient (gt_nf[0] == 0.0, all finite) and keeps NaN when the NaN row is selected.
+        #    n = 3.0 also covers d_kappa = 3 t^2, whose backward at t = inf is 0 * inf.
+        for n_nf in (2.0, 3.0):
+            kl_nf = MixturePathGeneralizedKL(
+                path=MixtureDiscreteProbPath(
+                    scheduler=PolynomialConvexScheduler(n=n_nf)
+                ),
+                reduction="none",
+            )
+            for bad in (float("inf"), float("nan")):
+                with self.subTest(n=n_nf, bad=bad):
+                    t_nf = torch.tensor(
+                        [bad, 0.5], dtype=torch.float64, requires_grad=True
+                    )
+                    out_nf = kl_nf(lg, x1, xt, t_nf)
+                    self.assertTrue(torch.isnan(out_nf[0]).all())
+                    self.assertTrue(torch.isfinite(out_nf[1]).all())
+                    (gt_nf,) = torch.autograd.grad(
+                        out_nf[1].sum(), (t_nf,), retain_graph=True
+                    )
+                    self.assertTrue(torch.isfinite(gt_nf).all())
+                    self.assertEqual(gt_nf[0].item(), 0.0)
+                    (gt_sel,) = torch.autograd.grad(out_nf[0].sum(), (t_nf,))
+                    self.assertTrue(torch.isnan(gt_sel[0]).all())
+                    self.assertEqual(gt_sel[1].item(), 0.0)
+
+        # 3. Mixed float32 logits + float64 t preserves forward/backward float64 softmax
+        #    consistency and common-logit-shift invariance (grad.sum() == 0) at extreme gaps
+        kl_cot = MixturePathGeneralizedKL(
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()), reduction="none"
+        )
+        lg_m = torch.tensor([[0.0, -104.0]], dtype=torch.float32, requires_grad=True)
+        t_f64 = torch.tensor([1.0 - 2.0**-52], dtype=torch.float64)
+        tok0 = torch.tensor([0], dtype=torch.long)
+        out_m = kl_cot(lg_m, tok0, tok0, t_f64)
+        (g_m,) = torch.autograd.grad(out_m.sum(), (lg_m,))
+        e_neg = float(torch.exp(torch.tensor(-104.0, dtype=torch.float64)).item())
+        p1_ref = e_neg / (1.0 + e_neg)
+        exp_val = (1.0 / (2.0**-52)) * p1_ref
+        torch.testing.assert_close(
+            out_m, torch.tensor([exp_val], dtype=torch.float64), rtol=1e-6, atol=0.0
+        )
+        exp_grad = torch.tensor([[-exp_val, exp_val]], dtype=torch.float32)
+        torch.testing.assert_close(g_m, exp_grad, rtol=1e-5, atol=0.0)
+        torch.testing.assert_close(
+            g_m.sum(), torch.tensor(0.0, dtype=torch.float32), rtol=0.0, atol=1e-35
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
