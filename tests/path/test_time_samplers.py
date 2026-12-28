@@ -1309,7 +1309,85 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                             dtype=dt,
                             generator=gen_sub,
                         )
-                    self.assertIn("exp", rec_sub.names)
+                    if dt == torch.float16:
+                        self.assertNotIn("exp", rec_sub.names)
+                    else:
+                        self.assertIn("exp", rec_sub.names)
+
+    def test_logit_normal_eps_gate_boundary(self) -> None:
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _OpNames(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.names: list[str] = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                self.names.append(func.overloadpacket.__name__)
+                return func(*args, **(kwargs or {}))
+
+        # Below exp(neg_thresh) the exp branch can change the last bit of
+        # unclamped draws, so it must run; above 2 * exp(neg_thresh) it cannot.
+        cases = (
+            (torch.float32, -20.0, 1.0, 2.0**-30, 2.0**-26),
+            (torch.float64, -40.0, 12.0, 2.0**-59, 2.0**-40),
+        )
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            for dt, mean, std, eps_keep, eps_skip in cases:
+                with self.subTest(device=dev, dtype=dt):
+                    outs: dict[float, torch.Tensor] = {}
+                    names: dict[float, list[str]] = {}
+                    for eps in (0.0, eps_keep, eps_skip):
+                        gen = torch.Generator(device=dev).manual_seed(11)
+                        with _OpNames() as rec:
+                            outs[eps] = sample_logit_normal(
+                                (8192,),
+                                mean=mean,
+                                std=std,
+                                eps=eps,
+                                device=dev,
+                                dtype=dt,
+                                generator=gen,
+                            )
+                        names[eps] = rec.names
+                    for eps in (eps_keep, eps_skip):
+                        self.assertTrue(
+                            torch.equal(outs[eps], outs[0.0].clamp_min(eps))
+                        )
+                    self.assertIn("exp", names[eps_keep])
+                    self.assertNotIn("exp", names[eps_skip])
+            # float16 rounds every draw below neg_thresh to 0.0, so it skips the
+            # branch at any eps; bfloat16 keeps float32 subnormals and needs it.
+            for dt_half, mean_half in ((torch.float16, -20.0), (torch.bfloat16, -90.0)):
+                with self.subTest(device=dev, dtype=dt_half):
+                    gen_half = torch.Generator(device=dev).manual_seed(11)
+                    with _OpNames() as rec_half:
+                        t_half = sample_logit_normal(
+                            (8192,),
+                            mean=mean_half,
+                            std=1.0,
+                            eps=0.0,
+                            device=dev,
+                            dtype=dt_half,
+                            generator=gen_half,
+                        )
+                    gen32 = torch.Generator(device=dev).manual_seed(11)
+                    t32 = sample_logit_normal(
+                        (8192,),
+                        mean=mean_half,
+                        std=1.0,
+                        eps=0.0,
+                        device=dev,
+                        dtype=torch.float32,
+                        generator=gen32,
+                    )
+                    self.assertTrue(torch.equal(t_half, t32.to(dt_half)))
+                    if dt_half == torch.float16:
+                        self.assertNotIn("exp", rec_half.names)
+                    else:
+                        self.assertIn("exp", rec_half.names)
+                        self.assertGreater(int((t_half > 0).sum().item()), 0)
 
     def test_vp_subnormal_betas_log_space(self) -> None:
         devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
