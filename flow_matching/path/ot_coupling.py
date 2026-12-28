@@ -570,7 +570,12 @@ def sinkhorn_plan(
             approach the independent uniform plan :math:`1/B^2`; very small
             ``reg`` may require more iterations for tight primal optimality
             (marginals are always projected to :math:`1/B`). Defaults to
-            ``0.05``.
+            ``0.05``. With ``normalize_cost=True`` the cost is divided by its
+            mean, so ``reg`` must be small compared with the relative spread of
+            the pair costs. That spread shrinks as the dimension grows: on
+            CIFAR-sized images (``3 * 32 * 32`` values) the default plan is
+            nearly uniform and the pairs are close to independent; use
+            ``reg`` of about ``0.002`` there.
         num_iters (int): Number of log-domain Sinkhorn iterations (``>= 1``).
             Defaults to ``100``.
         cost (str): Ground cost metric: ``"sq_euclidean"`` (squared L2,
@@ -665,8 +670,24 @@ def sinkhorn_plan(
             "use a larger reg or float64 inputs."
         )
     with _autocast_disabled(x_0.device.type):
+        # For normalized Euclidean costs at very small reg (< 1e-3), 1 / reg amplifies
+        # float32 subtraction/normalization ULP rounding on near-ties by > 1e3x; compute
+        # the pairwise cost, mean normalization, centering, and division by reg in float64
+        # off MPS (row-chunked / non-MM cdist keeps memory bounded, leaving reg >= 1e-3
+        # bitwise unchanged).
+        cost_dtype = (
+            torch.float64
+            if (
+                normalize_cost
+                and cost in ("sq_euclidean", "euclidean")
+                and acc_dtype == torch.float32
+                and x_0.device.type != "mps"
+                and reg_f < 1e-3
+            )
+            else acc_dtype
+        )
         scaled_cost, deferred_log_scales = _pairwise_cost_matrix(
-            x_0, x_1, cost, manifold, acc_dtype, normalize_cost
+            x_0, x_1, cost, manifold, cost_dtype, normalize_cost
         )
         raw_non_finite = (~torch.isfinite(x_0)).any() | (~torch.isfinite(x_1)).any()
         non_finite = raw_non_finite | (~torch.isfinite(scaled_cost)).any()
@@ -739,7 +760,11 @@ def sinkhorn_plan(
                 rk = reg_init
                 for k in range(n_anneal):
                     rk = rk * ratio
-                    log_k_step = (safe_cost * (-1.0 / rk)).clamp_min(min_log_k)
+                    log_k_step = (
+                        (safe_cost * (-1.0 / rk))
+                        .clamp_min(min_log_k)
+                        .to(dtype=acc_dtype)
+                    )
                     u = log_marginal - torch.logsumexp(
                         log_k_step + v.unsqueeze(0), dim=1
                     )
@@ -753,10 +778,12 @@ def sinkhorn_plan(
                         lf_next_c = torch.clamp(
                             log_cap.new_full((), -math.log(rk * ratio)), max=log_cap
                         )
-                        scale_uv = torch.exp(lf_next_c - lf_cur_c)
+                        scale_uv = torch.exp(lf_next_c - lf_cur_c).to(dtype=acc_dtype)
                         u = u * scale_uv
                         v = v * scale_uv
-            log_k = (safe_cost * (-1.0 / reg_f)).clamp_min(min_log_k)
+            log_k = (
+                (safe_cost * (-1.0 / reg_f)).clamp_min(min_log_k).to(dtype=acc_dtype)
+            )
         if x_0.device.type == "cpu":
             # Pre-transpose once on CPU so v-updates reduce along contiguous dim=1
             # (1.23x-1.56x faster on CPU) without extra GPU HBM allocation.
@@ -806,7 +833,12 @@ def sample_ot_coupling(
         x_1 (Tensor): Target minibatch tensor of shape ``(B, ...)`` matching
             ``x_0.shape`` and ``x_0.device``.
         reg (float): Positive entropic regularization strength. Defaults to
-            ``0.05``.
+            ``0.05``. With ``normalize_cost=True`` the cost is divided by its
+            mean, so ``reg`` must be small compared with the relative spread of
+            the pair costs. That spread shrinks as the dimension grows: on
+            CIFAR-sized images (``3 * 32 * 32`` values) the default plan is
+            nearly uniform and the pairs are close to independent; use
+            ``reg`` of about ``0.002`` there.
         num_iters (int): Number of log-domain Sinkhorn iterations. Defaults to
             ``100``.
         cost (str): Ground cost metric (``"sq_euclidean"``, ``"euclidean"``,

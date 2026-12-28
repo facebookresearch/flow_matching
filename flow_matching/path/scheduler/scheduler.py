@@ -758,25 +758,69 @@ class VPScheduler(Scheduler):
         one_minus_t = 1.0 - t_w
         # Mask tail/infinite times BEFORE squaring so unselected rows (e.g. t = +-1e38
         # or +-inf) never overflow one_minus_t * (B - b) and leak 0 * inf = NaN grads.
+        # abs(1 - t) >= tail_1mt is True for infinite t and False for NaN t.
         if B == b:
-            is_tail = torch.isneginf(t_w) | (one_minus_t >= 1600.0 / b)
-            safe_1mt = torch.where(is_tail, one_minus_t.new_zeros(()), one_minus_t)
-            T_w = safe_1mt * b
-            dT_w = torch.full_like(t_w, -b)
+            tail_1mt = 1600.0 / b
+            is_tail = one_minus_t >= tail_1mt
         else:
             d_b = B - b
             beta_ratio = b / d_b
             tail_1mt = beta_ratio + math.hypot(
                 beta_ratio, math.sqrt(3200.0) / math.sqrt(d_b)
             )
-            is_tail = torch.isinf(t_w) | (torch.abs(one_minus_t) >= tail_1mt)
-            safe_1mt = torch.where(is_tail, one_minus_t.new_zeros(()), one_minus_t)
+            is_tail = torch.abs(one_minus_t) >= tail_1mt
+        # If tail_1mt is finite in work_dt and both dT and 0.5 * d_b stay safely
+        # in-range (no overflow at tail_1mt and no subnormal underflow), tail rows
+        # take 1 - t = tail_1mt (> 0): then T >= 1600 without cancellation,
+        # exp(-0.5 * T) underflows to 0, and the outputs take their tail limits
+        # (alpha_t = d_alpha_t = d_sigma_t = 0, sigma_t = 1) with a zero gradient
+        # and no output masks (this path runs on every VP sample()). Otherwise
+        # fall back to 1 - t = 0 with explicit output masks.
+        finfo_w = torch.finfo(work_dt)
+        fmax_w = float(finfo_w.max)
+        ftiny_w = float(finfo_w.tiny)
+        if B == b:
+            mask_tail = not (
+                tail_1mt <= fmax_w
+                and b >= 4.0 * ftiny_w
+                and tail_1mt * b <= 0.5 * fmax_w
+            )
+        else:
+            mask_tail = not (
+                tail_1mt <= fmax_w
+                and d_b >= 4.0 * ftiny_w
+                and tail_1mt * d_b + b <= 0.5 * fmax_w
+            )
+        safe_1mt = torch.where(is_tail, 0.0 if mask_tail else tail_1mt, one_minus_t)
+        if B == b:
+            T_w = safe_1mt * b
+            dT_w = torch.full_like(t_w, -b)
+        else:
             if tail_1mt < math.sqrt(float(torch.finfo(work_dt).max)):
                 # Unmasked (1 - t)^2 cannot overflow: keep the original evaluation order.
                 T_w = 0.5 * safe_1mt * safe_1mt * d_b + safe_1mt * b
             else:
                 T_w = safe_1mt * (0.5 * d_b * safe_1mt + b)
             dT_w = -safe_1mt * d_b - b
+        if not mask_tail:
+            alpha_w = torch.exp(-0.5 * T_w)
+            d_alpha_w = -0.5 * dT_w * alpha_w
+            variance = -torch.expm1(-T_w)
+            is_zero = variance == 0
+            safe_var = torch.where(is_zero, variance.new_ones(()), variance)
+            sqrt_var = torch.sqrt(safe_var)
+            sigma_w = torch.where(is_zero, sqrt_var.new_zeros(()), sqrt_var)
+            d_sigma_w = torch.where(
+                is_zero,
+                torch.copysign(sqrt_var.new_full((), float("inf")), dT_w),
+                0.5 * dT_w * (alpha_w * alpha_w) / sqrt_var,
+            )
+            return SchedulerOutput(
+                alpha_t=alpha_w.to(dtype=out_dtype),
+                sigma_t=sigma_w.to(dtype=out_dtype),
+                d_alpha_t=d_alpha_w.to(dtype=out_dtype),
+                d_sigma_t=d_sigma_w.to(dtype=out_dtype),
+            )
         safe_T_w = T_w
         safe_dT_w = torch.where(is_tail, dT_w.new_zeros(()), dT_w)
         alpha_fin = torch.exp(-0.5 * safe_T_w)

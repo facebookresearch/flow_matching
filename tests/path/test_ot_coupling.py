@@ -1695,6 +1695,95 @@ class TestMinibatchOTCoupling(unittest.TestCase):
         )
         torch.testing.assert_close(p_m19[0, 0].item(), 1.0 / 3.0, rtol=1e-5, atol=1e-5)
 
+    def test_normalized_tiny_reg_near_tie_precision_and_gradients(self) -> None:
+        """Verify normalized Euclidean/sq_euclidean tiny-reg near-ties match closed-form oracle and grads."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for cost in ("euclidean", "sq_euclidean"):
+                for bits in (12, 24):
+                    h = 2.0**-bits
+                    for n, z in ((0, 0), (10, 4), (128, 1)):
+                        with self.subTest(dev=dev, cost=cost, bits=bits, n=n, z=z):
+                            a = torch.zeros(
+                                (2, 2 + n + z), device=dev, dtype=torch.float32
+                            )
+                            a[0, 0], a[1, 0] = -1.0, 1.0
+
+                            def _f(p: torch.Tensor) -> torch.Tensor:
+                                b = torch.cat(
+                                    (
+                                        p.view(1),
+                                        p.new_ones(1),
+                                        p.new_full((n,), 2.0**-12),
+                                        p.new_zeros(z),
+                                    )
+                                )
+                                return sinkhorn_plan(
+                                    a,
+                                    torch.stack((-b, b)),
+                                    reg=h,
+                                    num_iters=3,
+                                    cost=cost,
+                                    normalize_cost=True,
+                                )[0, 0]
+
+                            def _ref(p_val: float) -> float:
+                                q = 2.0 + p_val * p_val + n * (2.0**-24)
+                                if cost == "euclidean":
+                                    d_sum = math.sqrt(q + 2.0 * p_val) + math.sqrt(
+                                        q - 2.0 * p_val
+                                    )
+                                    logit = (8.0 * p_val / h) / (d_sum * d_sum)
+                                else:
+                                    logit = (4.0 * p_val / h) / q
+                                return 0.5 / (1.0 + math.exp(-logit))
+
+                            t_p = torch.tensor(
+                                h, device=dev, dtype=torch.float32, requires_grad=True
+                            )
+                            v = _f(t_p)
+                            (g,) = torch.autograd.grad(v, (t_p,))
+                            delta = h * (2.0**-15)
+                            dg = (_ref(h + delta) - _ref(h - delta)) / (2.0 * delta)
+                            self.assertLess(abs(v.item() - _ref(h)), 1e-5)
+                            self.assertLess(abs((g.item() - dg) / dg), 1e-4)
+
+        # Zero-feature padding invariance across B*B*D = 16M boundary (B=128, D=976 vs 977)
+        h24 = 2.0**-24
+        for d_pad in (976, 977):
+            a_p = torch.zeros((128, d_pad), dtype=torch.float32)
+            a_p[:64, 0], a_p[64:, 0] = -1.0, 1.0
+            b_p = torch.zeros((128, d_pad), dtype=torch.float32)
+            b_p[:64, 0], b_p[:64, 1] = -h24, -1.0
+            b_p[64:, 0], b_p[64:, 1] = h24, 1.0
+            p_p = sinkhorn_plan(
+                a_p, b_p, reg=h24, num_iters=3, cost="euclidean", normalize_cost=True
+            )
+            self.assertAlmostEqual(p_p[:64, :64].sum().item(), 0.36552929, delta=1e-5)
+
+        # Dynamic fullgraph compile on tiny-reg normalized cost succeeds cleanly
+        try:
+            comp = torch.compile(
+                lambda x, y: sinkhorn_plan(
+                    x, y, reg=2.0**-12, num_iters=3, cost="euclidean"
+                ),
+                fullgraph=True,
+                dynamic=True,
+                backend="aot_eager",
+            )
+            a2 = torch.tensor([[-1.0, 0.0], [1.0, 0.0]], dtype=torch.float32)
+            b2 = torch.tensor(
+                [[-(2.0**-12), -1.0], [2.0**-12, 1.0]], dtype=torch.float32
+            )
+            torch.testing.assert_close(
+                comp(a2, b2),
+                sinkhorn_plan(a2, b2, reg=2.0**-12, num_iters=3, cost="euclidean"),
+                rtol=0.0,
+                atol=0.0,
+            )
+        finally:
+            torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()
