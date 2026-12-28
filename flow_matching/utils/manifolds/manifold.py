@@ -136,6 +136,18 @@ def _can_cpu_data_branch(x: Tensor, *others: Tensor) -> bool:
     return True
 
 
+def _all_finite_eager(u: Tensor) -> bool:
+    """Return True if every entry of the data-branch displacement ``u`` is finite.
+
+    A finite sum implies finite entries. Returns False when ``u`` is not a plain
+    tensor (for example under ``FakeTensorMode`` with real inputs).
+    """
+    if type(u) is not Tensor:
+        return False
+    with torch.no_grad():
+        return bool(torch.isfinite(u.sum()))
+
+
 def _promoted_geodesic_dtype(
     x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
 ) -> torch.dtype:
@@ -543,11 +555,14 @@ def _euclidean_interp_and_vel(
     x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
 ) -> Tuple[Tensor, Tensor]:
     """Compute Euclidean ``(x_t, dx_t)`` using direct ``u = x_1 - x_0`` on eager CPU when finite."""
-    if _can_cpu_data_branch(x_0, x_1, alpha_t, d_alpha_t):
+    # Recorded coefficients keep the halved form: its alpha/d_alpha VJPs have
+    # twice the overflow headroom of sum(grad * (x_1 - x_0)).
+    coeff_grad = alpha_t.requires_grad or d_alpha_t.requires_grad
+    if not (coeff_grad and torch.is_grad_enabled()) and _can_cpu_data_branch(
+        x_0, x_1, alpha_t, d_alpha_t
+    ):
         u = x_1 - x_0
-        with torch.no_grad():
-            u_fin = bool(torch.isfinite(u.sum()))
-        if u_fin:
+        if _all_finite_eager(u):
             a = alpha_t.to(dtype=u.dtype)
             da = d_alpha_t.to(dtype=u.dtype)
             near_end = a > 0.5

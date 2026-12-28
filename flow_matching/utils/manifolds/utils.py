@@ -11,6 +11,7 @@ from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
 from flow_matching.utils.manifolds.manifold import (
+    _all_finite_eager,
     _can_cpu_data_branch,
     _euclidean_half_disp,
     _euclidean_interp,
@@ -139,15 +140,14 @@ def geodesic(
             x0_e = start_point.to(dtype=acc_euc_dtype)
             x1_e = end_point.to(dtype=acc_euc_dtype)
             t_e = t.to(dtype=acc_euc_dtype)
-            if _can_cpu_data_branch(x0_e, x1_e, t_e):
+            t_grad = t_e.requires_grad and torch.is_grad_enabled()
+            if not t_grad and _can_cpu_data_branch(x0_e, x1_e, t_e):
                 u_e = (
                     deferred_disp.to(dtype=acc_euc_dtype)
                     if deferred_disp is not None
                     else (x1_e - x0_e)
                 )
-                with torch.no_grad():
-                    u_fin = bool(torch.isfinite(u_e.sum()))
-                if u_fin:
+                if _all_finite_eager(u_e):
                     if t.ndim == 0:
                         if bool((t_e > 0.5).item()):
                             out_e = x1_e + (t_e - 1.0) * u_e

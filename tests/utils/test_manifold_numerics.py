@@ -2615,6 +2615,137 @@ class TestManifoldNumerics(unittest.TestCase):
         finally:
             torch._dynamo.reset()
 
+    def test_euclidean_cpu_fast_path_guards_endpoints_and_coefficient_grads(
+        self,
+    ) -> None:
+        from flow_matching.utils.manifolds.manifold import (
+            _euclidean_half_disp,
+            _euclidean_interp,
+            _euclidean_vel,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        euc = Euclidean()
+        gen = torch.Generator().manual_seed(2911)
+        x0 = torch.randn(6, 5, generator=gen)
+        x1 = torch.randn(6, 5, generator=gen)
+        hu = _euclidean_half_disp(x0, x1)
+
+        # 1. Exact endpoints and bitwise half-displacement parity on both sides
+        #    of (and exactly at) 0.5 for 0-D, (B, 1), 1-D geodesic times, and
+        #    float64 coefficients with float32 points.
+        for a_val in (0.0, 0.3, 0.5, 0.75, 0.9, 1.0):
+            for c_dtype in (torch.float32, torch.float64):
+                a = torch.tensor(a_val, dtype=c_dtype)
+                d = torch.tensor(0.25, dtype=c_dtype)
+                x_t, dx_t = euc.geodesic_and_velocity(x0, x1, a, d)
+                self.assertTrue(torch.equal(x_t, _euclidean_interp(x0, x1, a, hu)))
+                self.assertTrue(torch.equal(dx_t, _euclidean_vel(x0, x1, d, hu)))
+                if c_dtype == torch.float32:
+                    self.assertTrue(torch.equal(geodesic(euc, x0, x1)(a), x_t))
+        one, zero = torch.tensor(1.0), torch.tensor(0.0)
+        self.assertTrue(torch.equal(euc.geodesic_and_velocity(x0, x1, one, one)[0], x1))
+        self.assertTrue(
+            torch.equal(euc.geodesic_and_velocity(x0, x1, zero, one)[0], x0)
+        )
+        a_col = torch.tensor([[0.0], [0.25], [0.5], [0.5000001], [0.75], [1.0]])
+        x_t, _ = euc.geodesic_and_velocity(x0, x1, a_col, torch.ones_like(a_col))
+        self.assertTrue(torch.equal(x_t, _euclidean_interp(x0, x1, a_col, hu)))
+        ts = torch.tensor([0.0, 0.25, 0.5, 0.75, 1.0])
+        self.assertTrue(
+            torch.equal(
+                geodesic(euc, x0, x1)(ts),
+                _euclidean_interp(
+                    x0.unsqueeze(-2),
+                    x1.unsqueeze(-2),
+                    ts.unsqueeze(-1),
+                    hu.unsqueeze(-2),
+                ),
+            )
+        )
+
+        # 2. The direct path is skipped whenever one argument is transformed
+        #    (vmap over only the coefficient, only x_0, or only t), under
+        #    FakeTensorMode with real inputs, and under torch.jit.trace.
+        alphas = torch.tensor([0.3, 0.8])
+        a_r, d_r = torch.tensor(0.8), torch.tensor(1.0)
+        big = 0.9 * torch.finfo(torch.float32).max
+        xb0, xb1 = torch.full((2, 3), -big), torch.full((2, 3), big)
+        try:
+            vm_x, _ = torch.vmap(
+                lambda a: euc.geodesic_and_velocity(x0, x1, a, torch.ones_like(a))
+            )(alphas)
+            vm_x0, _ = torch.vmap(
+                lambda p0: euc.geodesic_and_velocity(p0, x1[0], alphas[1], one)
+            )(x0)
+            vm_t = torch.vmap(lambda ti: geodesic(euc, x0, x1)(ti))(alphas)
+            with FakeTensorMode(allow_non_fake_inputs=True):
+                f_x, f_dx = euc.geodesic_and_velocity(x0, x1, a_r, d_r)
+                f_g = geodesic(euc, x0, x1)(a_r)
+        except Exception as exc:
+            self.fail(f"data-dependent read on a traced call: {exc!r}"[:300])
+        for i in range(2):
+            ref_i = euc.geodesic_and_velocity(x0, x1, alphas[i], one)[0]
+            self.assertTrue(torch.equal(vm_x[i], ref_i))
+            self.assertTrue(torch.equal(vm_t[i], ref_i))
+        self.assertTrue(
+            torch.equal(vm_x0, euc.geodesic_and_velocity(x0, x1[0], alphas[1], one)[0])
+        )
+        self.assertEqual((f_x.shape, f_dx.shape, f_g.shape), (x0.shape,) * 3)
+        jit_trace = getattr(torch.jit, "trace", None)
+        if jit_trace is not None:
+            traced = jit_trace(
+                lambda p0, p1, a: euc.geodesic_and_velocity(p0, p1, a, a)[0],
+                (x0, x1, torch.tensor(0.3)),
+                check_trace=False,
+            )
+            self.assertTrue(torch.equal(traced(x0, x1, one), x1))
+            self.assertTrue(torch.equal(traced(xb0, xb1, torch.tensor(0.5)), xb0 * 0))
+
+        # 3. Integer endpoints beyond 2**53 use the exact deferred displacement:
+        #    3 + 0.25 * (2**53 + 1 - 3) = 2**51 + 2.5 exactly (x_1 rounds to 2**53).
+        g_int = geodesic(euc, torch.tensor([3]), torch.tensor([2**53 + 1]))(
+            torch.tensor(0.25, dtype=torch.float64)
+        )
+        self.assertEqual(g_int.dtype, torch.float64)
+        self.assertEqual(g_int.item(), 2.0**51 + 2.5)
+
+        # 4. Coefficient VJPs keep the halved form: finite where a partial
+        #    product |grad * (x_1 - x_0)| exceeds finfo.max but the sum fits.
+        xl0 = torch.tensor([[-1.5e38, 1.5e38, -1.5e38]])
+        xl1 = -xl0
+        cot = torch.tensor([[2.0, 2.0, -1.0]])
+        exact = sum(
+            c * (q - p)
+            for c, p, q in zip((2.0, 2.0, -1.0), xl0[0].tolist(), xl1[0].tolist())
+        )
+        for c_shape in ((), (1, 1)):
+            for a_grad in (True, False):
+                a = torch.full(c_shape, 0.25, requires_grad=a_grad)
+                d = torch.full(c_shape, 0.25, requires_grad=True)
+                x_t, dx_t = euc.geodesic_and_velocity(xl0, xl1, a, d)
+                if a_grad:
+                    grads = torch.autograd.grad((x_t, dx_t), (a, d), (cot, cot))
+                else:
+                    grads = torch.autograd.grad(dx_t, d, cot)
+                for g in grads:
+                    torch.testing.assert_close(
+                        g.double().reshape(()),
+                        torch.tensor(exact, dtype=torch.float64),
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+            t_g = torch.full(c_shape, 0.25, requires_grad=True)
+            (g_t,) = torch.autograd.grad(
+                geodesic(euc, xl0, xl1)(t_g.reshape(())), t_g, cot
+            )
+            torch.testing.assert_close(
+                g_t.double().reshape(()),
+                torch.tensor(exact, dtype=torch.float64),
+                rtol=1e-6,
+                atol=0.0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
