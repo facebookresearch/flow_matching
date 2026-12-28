@@ -4,14 +4,41 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import sys
 from abc import ABC, abstractmethod
-from typing import Generic, TypeVar
+from typing import Any, Generic, Tuple, TypeVar
 
+import torch
 from torch import Tensor
 
 from flow_matching.path.path_sample import DiscretePathSample, PathSample
 
 PathSampleT = TypeVar("PathSampleT", PathSample, DiscretePathSample)
+
+_COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+
+
+def _is_compiling() -> bool:
+    """Return True when executing inside a ``torch.compile`` trace."""
+    if _COMPILER_IS_COMPILING is not None:
+        return bool(_COMPILER_IS_COMPILING())
+    if "torch._dynamo" not in sys.modules:
+        return False
+    return bool(torch._dynamo.is_compiling())
+
+
+def _guard_or_false(cond: Any) -> bool:
+    """Evaluate a boolean or backed SymBool via a branch (traceable on PyTorch 2.1+)."""
+    return True if cond else False
+
+
+def _align_sample_axes(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
+    """Align event axes of batched sample endpoints (both have verified batch axis 0)."""
+    while x.ndim < y.ndim:
+        x = x.unsqueeze(1)
+    while y.ndim < x.ndim:
+        y = y.unsqueeze(1)
+    return x, y
 
 
 class ProbPath(ABC, Generic[PathSampleT]):
@@ -35,7 +62,7 @@ class ProbPath(ABC, Generic[PathSampleT]):
             path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)
 
             # Optimizes the model. The loss function varies, depending on model and path.
-            loss(path_sample, my_model(path_sample.x_t, path_sample.t)).backward()
+            loss(my_model(path_sample.x_t, path_sample.t), path_sample).backward()
 
     """
 
@@ -77,5 +104,6 @@ class ProbPath(ABC, Generic[PathSampleT]):
             )
         if not (t.shape[0] == x_0.shape[0] == x_1.shape[0]):
             raise AssertionError(
-                f"Time t dimension must match the batch size [{x_1.shape[0]}]. Got {t.shape}"
+                f"Leading batch sizes of x_0, x_1, and t must match. "
+                f"Got x_0={x_0.shape[0]}, x_1={x_1.shape[0]}, t={t.shape[0]}."
             )

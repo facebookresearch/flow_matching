@@ -7,7 +7,7 @@
 import torch
 from torch import Tensor
 
-from flow_matching.path.path import ProbPath
+from flow_matching.path.path import _align_sample_axes, ProbPath
 
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler import CondOTScheduler, ConvexScheduler
@@ -57,7 +57,7 @@ class GeodesicProbPath(ProbPath[PathSample]):
             x_0 = manifold.projx(torch.randn_like(x_1))
 
             # Sets t to a random value in [0,1]
-            t = torch.rand(x_1.shape[0], device=x_1.device)
+            t = torch.rand(x_1.shape[0], device=x_1.device, dtype=x_1.dtype)
 
             # Samples the conditional path X_t ~ p_t(X_t | X_0, X_1)
             path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)
@@ -76,6 +76,11 @@ class GeodesicProbPath(ProbPath[PathSample]):
         self.scheduler = scheduler
         self.manifold = manifold
 
+    def __repr__(self) -> str:
+        sched = getattr(self, "scheduler", None)
+        man = getattr(self, "manifold", None)
+        return f"{type(self).__name__}(scheduler={sched!r}, manifold={man!r})"
+
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSample:
         r"""Sample from the Riemannian probability path with geodesic interpolation:
 
@@ -88,18 +93,14 @@ class GeodesicProbPath(ProbPath[PathSample]):
             t (Tensor): times in [0,1], shape (batch_size).
 
         Returns:
-            PathSample: A conditional sample at :math:`X_t \sim p_t`.
+            PathSample: A conditional sample at :math:`X_t \sim p_t` (with ``t`` stored as shape ``(batch_size, 1)``).
         """
         self.assert_sample_shape(x_0=x_0, x_1=x_1, t=t)
         # Keep sample.t in the autograd graph of x_t and dx_t, and insert any
         # missing singleton event axes right after batch axis 0 so mixed-rank
         # endpoints broadcast per example without mixing batch entries.
         t_sample = t.unsqueeze(-1).clone()
-        x_0_aligned, x_1_aligned = x_0, x_1
-        while x_0_aligned.ndim < x_1_aligned.ndim:
-            x_0_aligned = x_0_aligned.unsqueeze(1)
-        while x_1_aligned.ndim < x_0_aligned.ndim:
-            x_1_aligned = x_1_aligned.unsqueeze(1)
+        x_0_aligned, x_1_aligned = _align_sample_axes(x_0, x_1)
         scheduler_output = self.scheduler(t_sample.squeeze(-1))
         alpha_t = unsqueeze_to_match(scheduler_output.alpha_t, x_0_aligned)
         d_alpha_t = unsqueeze_to_match(scheduler_output.d_alpha_t, x_0_aligned)
