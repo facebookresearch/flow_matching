@@ -712,14 +712,17 @@ def sinkhorn_plan(
 
         # Pure reg-only geometric epsilon-scaling warm start when reg < 0.5
         # (independent of detached sa, sb so finite-iteration AD matches finite
-        # differences and reg >= 0.5 incurs zero annealing overhead). For reg < 1e-3,
-        # expand the annealing cap logarithmically (~4 steps per halving) so very
-        # small reg values converge to the true entropic log cross-ratio when
-        # num_iters allows, while keeping reg >= 1e-3 bitwise unchanged (cap 40).
+        # differences and reg >= 0.5 incurs zero annealing overhead). For float64
+        # inputs with reg < 0.5 / 2^10 (~4.88e-4), expand the annealing cap
+        # logarithmically (~4 steps per halving) so very small reg values converge
+        # to the true entropic log cross-ratio when num_iters allows. Float32
+        # iterations keep the 40-step cap: their log-kernels (up to max(cost) / reg)
+        # cannot resolve such reg, and the longer schedule makes unrolled gradients
+        # overflow.
         reg_init = max(reg_f, 0.5)
         max_anneal = (
             40
-            if reg_f >= 1e-3
+            if acc_dtype != torch.float64
             else max(40, int(math.ceil(4.0 * math.log2(reg_init / reg_f))))
         )
         n_anneal = (

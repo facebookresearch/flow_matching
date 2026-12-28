@@ -1902,9 +1902,9 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 score_to_velocity(-0.5 * x_ops, x_ops, t_ops, sched_ops)
             self.assertLessEqual(rec_ops.count, 14)
 
-        # Concise extra_repr() shows configured scheduler cleanly
-        self.assertIn("scheduler=", repr(solver_ss))
-        self.assertIn("scheduler=None", repr(SDESolver(lambda x, t: x)))
+        # Concise extra_repr() shows scheduler class name stably without calling user __repr__
+        self.assertEqual(repr(solver_ss), "SDESolver(scheduler=LinearVPScheduler)")
+        self.assertEqual(repr(SDESolver(lambda x, t: x)), "SDESolver(scheduler=None)")
 
 
 if __name__ == "__main__":

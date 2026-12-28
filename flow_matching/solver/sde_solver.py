@@ -1153,7 +1153,10 @@ class SDESolver(Solver):
 
     def extra_repr(self) -> str:
         """Return a concise parameter summary for ``repr(self)``."""
-        return f"scheduler={self.scheduler!r}"
+        sched = getattr(self, "scheduler", None)
+        if sched is None:
+            return "scheduler=None"
+        return f"scheduler={type(sched).__name__}"
 
     def _eval_diffusion_coeff(
         self,
