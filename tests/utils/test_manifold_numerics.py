@@ -6,6 +6,7 @@
 
 import math
 import unittest
+from typing import Literal, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -2599,6 +2600,64 @@ class TestManifoldNumerics(unittest.TestCase):
             torch.testing.assert_close(
                 gm_smp(x0_s, x1_s, t_s), ref_x, rtol=0.0, atol=0.0
             )
+
+        # make_fx(pre_dispatch=True): on PyTorch 2.1-2.4 its proxy mode is not on the
+        # regular mode stack, so the eager-only data branch must stay out of the graph.
+        x0_n = torch.tensor([[0.25, 0.0, 1.0], [0.5, 1.0, 2.0]])
+        x1_n = torch.tensor([[0.75, 0.0, 1.0], [1.5, 1.0, 0.0]])
+        # Row 0: x_1 - x_0 overflows float32 (exact midpoint 0). Row 1: x_t must equal
+        # x_1 exactly at alpha = 1.
+        x0_r = torch.tensor([[-3e38, 0.0, 1.0], [1.0, 0.0, 1.0]])
+        x1_r = torch.tensor([[3e38, 0.0, 1.0], [1e-8, 0.0, 1.0]])
+        t_r = torch.tensor([0.5, 1.0])
+        pd_modes: Tuple[Literal["real", "fake", "symbolic"], ...] = (
+            "real",
+            "fake",
+            "symbolic",
+        )
+        for pd_mode in pd_modes:
+            with torch.no_grad():
+                gm_gv_pd = make_fx(
+                    lambda p0, p1, ti: euc.geodesic_and_velocity(
+                        p0, p1, ti.view(-1, 1), torch.ones(2, 1)
+                    )[0],
+                    tracing_mode=pd_mode,
+                    pre_dispatch=True,
+                )(x0_n, x1_n, torch.tensor([0.3, 0.7]))
+                gm_smp_pd = make_fx(
+                    lambda p0, p1, ti: path.sample(x_0=p0, x_1=p1, t=ti).x_t,
+                    tracing_mode=pd_mode,
+                    pre_dispatch=True,
+                )(x0_n, x1_n, torch.tensor([0.3, 0.7]))
+            torch.testing.assert_close(
+                gm_gv_pd(x0_r, x1_r, t_r),
+                euc.geodesic_and_velocity(
+                    x0_r, x1_r, t_r.view(-1, 1), torch.ones(2, 1)
+                )[0],
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                gm_smp_pd(x0_r, x1_r, t_r),
+                path.sample(x_0=x0_r, x_1=x1_r, t=t_r).x_t,
+                rtol=0.0,
+                atol=0.0,
+            )
+            # 0-D time: the eager-only branch reads the value with .item().
+            with torch.no_grad():
+                gm_geo_pd = make_fx(
+                    lambda p0, p1, a0: geodesic(euc, p0, p1)(a0),
+                    tracing_mode=pd_mode,
+                    pre_dispatch=True,
+                )(x0_n[:1], x1_n[:1], torch.tensor(0.3))
+            for row, a_val in ((0, 0.5), (1, 1.0)):
+                p0, p1 = x0_r[row : row + 1], x1_r[row : row + 1]
+                torch.testing.assert_close(
+                    gm_geo_pd(p0, p1, torch.tensor(a_val)),
+                    geodesic(euc, p0, p1)(torch.tensor(a_val)),
+                    rtol=0.0,
+                    atol=0.0,
+                )
 
         try:
             torch._dynamo.reset()
