@@ -102,11 +102,30 @@ def _is_jit_tracing() -> bool:
     return bool(fn()) if callable(fn) else False
 
 
+def _is_proxy_tracing() -> bool:
+    """Return True inside ``make_fx`` proxy tracing (real, fake, or symbolic) without eager imports."""
+    pt = sys.modules.get("torch.fx.experimental.proxy_tensor")
+    if pt is not None:
+        get_mode = getattr(pt, "get_proxy_mode", None) or getattr(
+            pt, "get_innermost_proxy_mode", None
+        )
+        if callable(get_mode):
+            return get_mode() is not None
+    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
+    get_stack = (
+        getattr(pd, "_get_current_dispatch_mode_stack", None)
+        if pd is not None
+        else None
+    )
+    modes = get_stack() if callable(get_stack) else ()
+    return any("ProxyTorchDispatchMode" in type(m).__name__ for m in modes)
+
+
 def _can_cpu_data_branch(x: Tensor, *others: Tensor) -> bool:
-    """Return True only for plain eager CPU tensors outside compile/JIT/functorch."""
+    """Return True only for plain eager CPU tensors outside compile/JIT/proxy/functorch."""
     if _is_compiling() or x.device.type != "cpu" or type(x) is not Tensor:
         return False
-    if _is_jit_tracing():
+    if _is_jit_tracing() or _is_proxy_tracing():
         return False
     is_ft = torch._C._functorch.is_functorch_wrapped_tensor
     if is_ft(x):

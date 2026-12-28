@@ -2572,15 +2572,32 @@ class TestManifoldNumerics(unittest.TestCase):
             tang, (1.0 - t_s.view(-1, 1)).expand_as(x0_s), rtol=1e-6, atol=1e-6
         )
 
-        for mode in ("fake", "symbolic"):
-            gm = make_fx(
+        for mode in ("real", "fake", "symbolic"):
+            gm_gv = make_fx(
                 lambda p0, p1, ti: euc.geodesic_and_velocity(
                     p0, p1, ti, torch.ones_like(ti)
                 )[0],
                 tracing_mode=mode,
             )(x0_s, x1_s, t_s.view(-1, 1))
             torch.testing.assert_close(
-                gm(x0_s, x1_s, t_s.view(-1, 1)), ref_x, rtol=0.0, atol=0.0
+                gm_gv(x0_s, x1_s, t_s.view(-1, 1)), ref_x, rtol=0.0, atol=0.0
+            )
+            gm_geo = make_fx(
+                lambda p0, p1, a0: geodesic(euc, p0, p1)(a0),
+                tracing_mode=mode,
+            )(x0_s, x1_s, torch.tensor(0.25))
+            torch.testing.assert_close(
+                gm_geo(x0_s, x1_s, torch.tensor(0.25)),
+                geodesic(euc, x0_s, x1_s)(torch.tensor(0.25)),
+                rtol=0.0,
+                atol=0.0,
+            )
+            gm_smp = make_fx(
+                lambda p0, p1, ti: path.sample(x_0=p0, x_1=p1, t=ti).x_t,
+                tracing_mode=mode,
+            )(x0_s, x1_s, t_s)
+            torch.testing.assert_close(
+                gm_smp(x0_s, x1_s, t_s), ref_x, rtol=0.0, atol=0.0
             )
 
         try:
