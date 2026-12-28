@@ -1,6 +1,6 @@
 # Flow matching examples
 
-> **Prerequisites:** The 2D notebooks run on CPU or a single GPU with only the core `flow_matching` package (`torch >= 2.1.2`), `matplotlib`, and `scikit-learn` (for `make_moons` notebooks). The [image trainer](image/) requires `torch >= 2.5.0` plus `examples/image/requirements.txt` (auto-downloads CIFAR-10 on a single GPU). The [text trainer](text/) requires `torch >= 2.5.0` plus `examples/text/environment.yml` (runs on a single GPU with `data.train=wikitext103`).
+> **Prerequisites:** The 2D notebooks run on CPU or a single GPU with the core `flow_matching` package (`torch >= 2.1.2`), `matplotlib`, `tqdm` (progress bars in the discrete, multimodal, sphere, and flat-torus notebooks), and `scikit-learn` (for `make_moons` notebooks). The [image trainer](image/) requires `torch >= 2.5.0` plus `examples/image/requirements.txt` (auto-downloads CIFAR-10 on a single GPU). The [text trainer](text/) requires `torch >= 2.5.0` plus `examples/text/environment.yml`; its default config uses 8 GPUs and FineWeb-EDU, so for a single GPU pass `compute.ngpus=1 data.train=wikitext103` and a smaller `training.batch_size`.
 
 ## Image
 
