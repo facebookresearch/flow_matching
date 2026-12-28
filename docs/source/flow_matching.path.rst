@@ -7,6 +7,8 @@
 Probability Paths
 --------------------------------
 
+Conditional probability paths for Euclidean affine bridges (:class:`AffineProbPath` exposes a ``scheduler`` property whose setter refreshes closed-form fast paths), discrete mixtures, and Riemannian geodesics.
+
 .. autosummary::
    :toctree: generated
    :nosignatures:
@@ -42,7 +44,7 @@ Corresponds to an instance of a sample drawn from the probability path.
 Optimal Transport Coupling
 --------------------------------
 
-Entropic minibatch optimal transport plans and coupled sampling (multisample couplings, arXiv:2412.06264 §4.9.2).
+Pure-PyTorch log-domain entropic minibatch optimal transport plans and coupled sampling (multisample couplings, `arXiv:2412.06264 <https://arxiv.org/abs/2412.06264>`_ §4.9.2). Supports Euclidean and Riemannian manifold costs with ``torch.compile(fullgraph=True, dynamic=True)``; for high-dimensional inputs with ``normalize_cost=True`` (such as CIFAR-10 images), ``reg ≈ 0.002`` is a useful starting point to tune.
 
 .. autosummary::
    :toctree: generated
@@ -51,4 +53,3 @@ Entropic minibatch optimal transport plans and coupled sampling (multisample cou
 
    sinkhorn_plan
    sample_ot_coupling
-   

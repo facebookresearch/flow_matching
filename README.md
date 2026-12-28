@@ -13,13 +13,20 @@
 
 `flow_matching` is a PyTorch library for Flow Matching algorithms, featuring continuous, discrete, and Riemannian implementations along with image and text training examples. It accompanies [Flow Matching Guide and Code](https://arxiv.org/abs/2412.06264).
 
-Browse the full [API documentation and rendered notebooks](https://facebookresearch.github.io/flow_matching/).
+Browse the full documentation: [User Guide](https://facebookresearch.github.io/flow_matching/user_guide.html), [API Reference](https://facebookresearch.github.io/flow_matching/modules.html), [Numerics & Precision Guarantees](https://facebookresearch.github.io/flow_matching/numerics_and_dtypes.html), [Migration Guide (v1.x → v2.0)](https://facebookresearch.github.io/flow_matching/migration_v2.html), and [Rendered Notebooks](https://facebookresearch.github.io/flow_matching/notebooks.html).
 
 ![](https://raw.githubusercontent.com/facebookresearch/flow_matching/main/assets/teaser.png)
 
+## Highlights
+
+- **Continuous, Discrete, and Riemannian Flow Matching:** composable probability paths (`AffineProbPath`, `CondOTProbPath`, `MixtureDiscreteProbPath`, `GeodesicProbPath`), schedulers (`CondOT`, `PolynomialConvex`, `VP`, `LinearVP`, `Cosine`), and `ScheduleTransformedModel`.
+- **Losses & Coupling:** `ConditionalFlowMatchingLoss` (velocity/`x_1`/`x_0`, `uniform`/`velocity_equivalent`/`min_snr` weighting, masks, exact Riemannian metric norms), `MixturePathGeneralizedKL` (`>= float32` output), and pure-PyTorch minibatch OT coupling (`sinkhorn_plan`, `sample_ot_coupling`).
+- **Solvers, Guidance & Time Grids:** `ODESolver` (forward/backward exact & Hutchinson likelihoods, batched VJPs), `SDESolver` (with `velocity_to_score` / `score_to_velocity`), `MixtureDiscreteEulerSolver` (CTMC + divergence-free term), `RiemannianODESolver`, `CFGModelWrapper`, and logit-normal / U-shaped / EDM / log-SNR samplers and grids.
+- **Riemannian Manifolds:** `Euclidean`, `Sphere`, `FlatTorus`, `SO3`, `PoincareBall`, and `ProductManifold`, with closed-form `geodesic_and_velocity()`, gradient-safe `dist()`, and `torch.compile` / `vmap` / `jvp` support.
+
 ## Installation
 
-This repository requires Python 3.10 or later and PyTorch 2.1.2 or later (if using PyTorch 2.1.2–2.2.x, pin `numpy<2` for PyTorch NumPy interop and `scipy_solver`; PyTorch 2.3+ supports NumPy 2.x). To install the latest release from PyPI:
+This repository requires Python 3.10 or later, PyTorch 2.1.2 or later (if using PyTorch 2.1.2–2.2.x, pin `numpy<2` for PyTorch NumPy interop and `scipy_solver`; PyTorch 2.3+ supports NumPy 2.x), and `torchdiffeq>=0.2.4` (`tqdm` is optional unless `verbose=True`). To install the latest release from PyPI:
 
 ```bash
 pip install flow-matching
@@ -77,7 +84,7 @@ The repository is organized as follows:
 ```bash
 .
 ├── flow_matching                  # Core PyTorch library
-│   ├── loss                       # Discrete generalized KL loss
+│   ├── loss                       # Continuous/Riemannian CFM loss and discrete generalized KL loss
 │   ├── path                       # Affine, discrete mixture, Riemannian geodesic paths, and minibatch OT coupling
 │   │   └── scheduler              # Schedulers, schedule transformations, and time samplers/grids
 │   ├── solver                     # ODE, SDE, discrete Euler CTMC, and Riemannian ODE solvers
