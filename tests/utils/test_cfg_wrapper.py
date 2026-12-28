@@ -1679,27 +1679,31 @@ class TestCFGModelWrapper(unittest.TestCase):
                     (d_jv, d_jv),
                 )
                 self.assertTrue(torch.isfinite(jv_out[1]).all().item())
-        # Compiled outer no_grad + jvp keeps finite subnormal tangents!
-        try:
-            torch._dynamo.reset()
-            comp_jvp = torch.compile(
-                lambda cc, uu, dd: torch.func.jvp(
-                    lambda vv: _blend_cfg(cc, vv, 2.0, "log_prob"), (uu,), (dd,)
-                )[1],
-                backend="aot_eager",
-                fullgraph=True,
-            )
-            with torch.no_grad():
-                t_comp = comp_jvp(
-                    torch.tensor([[1e-20, 1.0]]),
-                    torch.tensor([[1e-40, 1.0]]),
-                    torch.tensor([[1.0, -1.0]]),
+        # Compiled outer no_grad + jvp keeps finite subnormal tangents (PyTorch >= 2.4;
+        # Dynamo 2.1-2.3 cannot trace torch.func.jvp inside torch.compile).
+        from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
+
+        if _TORCH_MAJOR_MINOR >= (2, 4):
+            try:
+                torch._dynamo.reset()
+                comp_jvp = torch.compile(
+                    lambda cc, uu, dd: torch.func.jvp(
+                        lambda vv: _blend_cfg(cc, vv, 2.0, "log_prob"), (uu,), (dd,)
+                    )[1],
+                    backend="aot_eager",
+                    fullgraph=True,
                 )
-            torch.testing.assert_close(
-                t_comp, torch.tensor([[-0.25, 0.25]]), rtol=1e-4, atol=1e-5
-            )
-        finally:
-            torch._dynamo.reset()
+                with torch.no_grad():
+                    t_comp = comp_jvp(
+                        torch.tensor([[1e-20, 1.0]]),
+                        torch.tensor([[1e-40, 1.0]]),
+                        torch.tensor([[1.0, -1.0]]),
+                    )
+                torch.testing.assert_close(
+                    t_comp, torch.tensor([[-0.25, 0.25]]), rtol=1e-4, atol=1e-5
+                )
+            finally:
+                torch._dynamo.reset()
 
         # 3. CPU torch.set_flush_denormal(True) in an isolated subprocess must
         #    never produce NaN from log(0) on exact-zero probabilities!
