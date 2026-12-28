@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import errno
 import hashlib
 import http.client
 import ipaddress
@@ -19,11 +20,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Optional, Tuple, Union
 from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse
-
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
 
 import torch
 
@@ -75,15 +71,17 @@ def _strip_scheme_userinfo(text: str) -> str:
     # (e.g. U+FF0F '／', U+FF1F '？', U+FF03 '＃') inside userinfo cannot mask `@`.
     stops = [i for i in (tail.find(ch) for ch in "/\\?#") if i != -1]
     stop = min(stops, default=len(tail))
-    at = tail.rfind("@", 0, stop)
-    if at != -1:
-        return text[:start] + tail[at + 1 :]
     auth_raw = tail[:stop]
+    at = auth_raw.rfind("@")
+    if at != -1:
+        auth_raw = auth_raw[at + 1 :]
     if not auth_raw.isascii():
         norm_auth = unicodedata.normalize("NFKC", auth_raw)
         norm_at = norm_auth.rfind("@")
         if norm_at != -1:
             return text[:start] + norm_auth[norm_at + 1 :] + tail[stop:]
+    if at != -1:
+        return text[:start] + auth_raw + tail[stop:]
     return text
 
 
@@ -123,7 +121,13 @@ def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
                 else raw_head[raw_auth_start:raw_path_start]
             )
             raw_rest = "" if raw_path_start == -1 else raw_head[raw_path_start:]
-            raw_pre = raw_head[:raw_auth_start] + raw_auth.rsplit("@", 1)[-1] + raw_rest
+            raw_host = raw_auth.rsplit("@", 1)[-1]
+            # The ASCII authority may still hold a look-alike `@` after look-alike
+            # delimiters (e.g. `//user:pw\uff0f\uff20host`): drop NFKC userinfo too.
+            nfkc_host = unicodedata.normalize("NFKC", raw_host)
+            if "@" in nfkc_host:
+                raw_host = nfkc_host.rsplit("@", 1)[-1]
+            raw_pre = raw_head[:raw_auth_start] + raw_host + raw_rest
 
             head = re.split(
                 r"[?#]", unicodedata.normalize("NFKC", raw_pre), maxsplit=1
@@ -371,10 +375,9 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         if new_req is not None:
             # Never forward Proxy-Authorization, Authorization, or Cookie across redirects
             # (prevents HTTPS_PROXY credentials leaking to a NO_PROXY origin server).
-            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
-                for key in list(hdr_dict.keys()):
-                    if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
-                        del hdr_dict[key]
+            for key in list(new_req.headers.keys()):
+                if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                    del new_req.headers[key]
             new_req._fm_redirect_count = redirect_count
         return new_req
 
@@ -411,7 +414,8 @@ def _sha256_stream(fp: BinaryIO) -> str:
     return digest.hexdigest()
 
 
-def _open_regular_file_readonly_nofollow(path: Path) -> BinaryIO:
+def open_regular_file_readonly_nofollow(path: Path) -> BinaryIO:
+    """Open a cached checkpoint without following leaf symlinks or blocking on FIFOs."""
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -422,20 +426,23 @@ def _open_regular_file_readonly_nofollow(path: Path) -> BinaryIO:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Cached checkpoint {path} must be a regular file.")
-        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
-            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-            if cur_flags & os.O_NONBLOCK:
-                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+            raise ValueError(
+                f"Refusing to load non-regular checkpoint file: {path.name!r}."
+            )
+        if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         return os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise
 
 
-def _sha256_file(path: Path) -> str:
-    with _open_regular_file_readonly_nofollow(path) as f:
-        return _sha256_stream(f)
+def _extract_hash_prefix(filename: str) -> Optional[str]:
+    """Return the lowercased SHA-256 prefix pinned in ``filename``, prioritizing ``-sha256-``."""
+    hash_matches = list(_HASH_REGEX.finditer(filename))
+    marked = [m for m in hash_matches if m.group(0)[:8].lower() == "-sha256-"]
+    hash_match = (marked or hash_matches)[0] if hash_matches else None
+    return hash_match.group(1).lower() if hash_match else None
 
 
 def _extract_safe_filename(url: str) -> str:
@@ -487,10 +494,7 @@ def download_https_checkpoint(
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached_file = cache_dir / filename
 
-    hash_matches = list(_HASH_REGEX.finditer(filename))
-    marked = [m for m in hash_matches if m.group(0)[:8].lower() == "-sha256-"]
-    hash_match = (marked or hash_matches)[0] if hash_matches else None
-    hash_prefix = hash_match.group(1).lower() if hash_match else None
+    hash_prefix = _extract_hash_prefix(filename)
 
     # Serve from cache only when the filename pins content with a SHA-256 prefix so
     # mutable URLs (such as .../checkpoint.pth) always fetch the latest checkpoint.
@@ -499,8 +503,19 @@ def download_https_checkpoint(
     if hash_prefix is not None:
         cached_fp: Optional[BinaryIO] = None
         try:
-            cached_fp = _open_regular_file_readonly_nofollow(cached_file)
+            cached_fp = open_regular_file_readonly_nofollow(cached_file)
         except FileNotFoundError:
+            cached_fp = None
+        except OSError as exc:
+            # A leaf symlink (dangling or valid) is never read or hashed: treat it as a
+            # cache miss so the verified download below atomically replaces the link itself.
+            nofollow_errnos = (
+                errno.ELOOP,
+                errno.EMLINK,
+                getattr(errno, "EFTYPE", -1),
+            )
+            if exc.errno not in nofollow_errnos or not os.path.islink(cached_file):
+                raise
             cached_fp = None
         if cached_fp is not None:
             with cached_fp:

@@ -19,7 +19,12 @@ from typing import Any, BinaryIO, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
 import torch
-from training.checkpoint_download import redact_checkpoint_url as _redact_checkpoint_url
+from training.checkpoint_download import (
+    _extract_hash_prefix,
+    _extract_safe_filename,
+    open_regular_file_readonly_nofollow as _open_regular_checkpoint_readonly,
+    redact_checkpoint_url as _redact_checkpoint_url,
+)
 from training.distributed_mode import is_main_process
 
 logger = logging.getLogger(__name__)
@@ -189,32 +194,8 @@ def _validate_download_hop(url: str) -> str:
     return _validate_checkpoint_url(url, allow_query=True)
 
 
-def _open_regular_checkpoint_readonly(path: Path) -> BinaryIO:
-    """Open a cached checkpoint without following leaf symlinks or blocking on FIFOs."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(os.fspath(path), flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(
-                f"Refusing to load non-regular checkpoint file: {path.name!r}."
-            )
-        if hasattr(os, "set_blocking"):
-            os.set_blocking(fd, True)
-        return os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
-
-
 def _expected_url_hash_prefix(url: str) -> Optional[str]:
-    from training.checkpoint_download import _extract_safe_filename, _HASH_REGEX
-
-    filename = _extract_safe_filename(url)
-    matches = list(_HASH_REGEX.finditer(filename))
-    marked = [m for m in matches if m.group(0)[:8].lower() == "-sha256-"]
-    match = (marked or matches)[0] if matches else None
-    return match.group(1).lower() if match else None
+    return _extract_hash_prefix(_extract_safe_filename(url))
 
 
 def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
