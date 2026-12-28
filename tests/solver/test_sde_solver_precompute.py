@@ -1872,7 +1872,222 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 atol=0.0,
             )
 
-        # Ordinary n take the scaled path: <= 14 full-size outputs (fallback gives 28)
+        # Regression subtests for extreme tiny n range/VJP/sibling-isolation/jvp/compile cases:
+        r_ext = 1.0 + 2.0**-24 + 2.0**-48
+        # 1. fp32 near-fmax forward with non-dyadic subnormal-scale n
+        t_r1 = torch.tensor([2.0**-127], dtype=torch.float32)
+        x_r1 = torch.tensor([[2.0**128 * (1.0 - 2.0**-23)]], dtype=torch.float32)
+        v_r1 = score_to_velocity(
+            torch.zeros_like(x_r1),
+            x_r1,
+            t_r1,
+            PolynomialConvexScheduler(n=2.0**-127 * r_ext),
+        )
+        torch.testing.assert_close(
+            v_r1,
+            torch.tensor(
+                [[float(torch.finfo(torch.float32).max)]], dtype=torch.float32
+            ),
+            rtol=1e-6,
+            atol=0.0,
+        )
+        # 2. fp32 near-fmax time VJP with non-dyadic subnormal-scale n
+        t_r2 = torch.tensor([2.0**-127], dtype=torch.float32, requires_grad=True)
+        x_r2 = torch.tensor([[4.0 * (1.0 - 2.0**-23)]], dtype=torch.float32)
+        v_r2 = score_to_velocity(
+            torch.zeros_like(x_r2),
+            x_r2,
+            t_r2,
+            PolynomialConvexScheduler(n=2.0**-128 * r_ext),
+        )
+        (gt_r2,) = torch.autograd.grad(v_r2.sum(), (t_r2,))
+        torch.testing.assert_close(
+            gt_r2,
+            torch.tensor([-float(torch.finfo(torch.float32).max)], dtype=torch.float32),
+            rtol=1e-6,
+            atol=0.0,
+        )
+        # 3. fp32 n = 2^-151: coordinate 0 recovers 2^95 AND unselected sibling grad(v[0,1], t) == 0
+        t_r3 = torch.tensor([2.0**-126], dtype=torch.float32, requires_grad=True)
+        x_r3 = torch.tensor([[2.0**120, 0.0]], dtype=torch.float32)
+        v_r3 = score_to_velocity(
+            torch.zeros_like(x_r3),
+            x_r3,
+            t_r3,
+            PolynomialConvexScheduler(n=2.0**-151),
+        )
+        torch.testing.assert_close(
+            v_r3.detach(),
+            torch.tensor([[2.0**95, 0.0]], dtype=torch.float32),
+            rtol=1e-6,
+            atol=0.0,
+        )
+        (gt_r3,) = torch.autograd.grad(v_r3[0, 1], (t_r3,))
+        self.assertEqual(gt_r3[0].item(), 0.0)
+        # Subnormal fp64 sibling isolation (bypasses t_safe.pow(n) backward overflow)
+        t_r3b = torch.tensor(
+            [
+                float(torch.finfo(torch.float64).tiny)
+                * float(torch.finfo(torch.float64).eps)
+                * 4
+            ],
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        x_r3b = torch.tensor([[1.0, 0.0]], dtype=torch.float64)
+        v_r3b = score_to_velocity(
+            torch.zeros_like(x_r3b),
+            x_r3b,
+            t_r3b,
+            PolynomialConvexScheduler(n=2.0**-600),
+        )
+        (gt_r3b,) = torch.autograd.grad(v_r3b[0, 1], (t_r3b,))
+        self.assertEqual(gt_r3b[0].item(), 0.0)
+        # 4. Scaled tiny cotangent time VJP in fp64 (n = g = 2^-1074) and fp32 (n = g = 2^-149)
+        for dt_g, n_g, t_gv, x_gv, exp_gt in (
+            (torch.float64, 2.0**-1074, 2.0**-538, 2.0**487, -(2.0**-585)),
+            (torch.float32, 2.0**-149, 2.0**-76, 2.0**53, -(2.0**-93)),
+        ):
+            t_g = torch.tensor([t_gv], dtype=dt_g, requires_grad=True)
+            x_g = torch.tensor([[x_gv]], dtype=dt_g)
+            v_g = score_to_velocity(
+                torch.zeros_like(x_g),
+                x_g,
+                t_g,
+                PolynomialConvexScheduler(n=n_g),
+            )
+            (gt_g,) = torch.autograd.grad(
+                v_g, (t_g,), grad_outputs=torch.full_like(v_g, n_g)
+            )
+            torch.testing.assert_close(
+                gt_g, torch.tensor([exp_gt], dtype=dt_g), rtol=1e-5, atol=0.0
+            )
+        # 5. Stationary Hessian, mixed jvp(grad), single/joint jvp, and compiled jvp/backward
+        for dt_h, n_h in ((torch.float32, 2.0**-100), (torch.float64, 2.0**-600)):
+            x_h = torch.tensor([[1.0]], dtype=dt_h, requires_grad=True)
+            t_h = torch.tensor([n_h], dtype=dt_h)
+            v_h = score_to_velocity(
+                torch.zeros_like(x_h), x_h, t_h, PolynomialConvexScheduler(n=n_h)
+            )
+            (g1_h,) = torch.autograd.grad(
+                ((v_h - 1.0) ** 2).sum(), (x_h,), create_graph=True
+            )
+            (g2_h,) = torch.autograd.grad(g1_h.sum(), (x_h,))
+            torch.testing.assert_close(
+                g2_h, torch.tensor([[2.0]], dtype=dt_h), rtol=1e-5, atol=0.0
+            )
+            # Batched VJP (is_grads_batched=True) and mixed d^2 v / (dx dt) = -n / t^2 at x = [0, 1]
+            x_bm = torch.tensor([[0.0, 1.0]], dtype=dt_h, requires_grad=True)
+            t_bm = torch.tensor([0.5], dtype=dt_h, requires_grad=True)
+            v_bm = score_to_velocity(
+                torch.zeros_like(x_bm), x_bm, t_bm, PolynomialConvexScheduler(n=n_h)
+            )
+            gx_b, gt_b = torch.autograd.grad(
+                v_bm,
+                (x_bm, t_bm),
+                grad_outputs=torch.eye(2, dtype=dt_h).view(2, 1, 2),
+                is_grads_batched=True,
+                retain_graph=True,
+            )
+            self.assertTrue(torch.isfinite(gx_b).all() and torch.isfinite(gt_b).all())
+            (gt_m,) = torch.autograd.grad(v_bm.sum(), (t_bm,), create_graph=True)
+            (gxt_m,) = torch.autograd.grad(gt_m.sum(), (x_bm,))
+            torch.testing.assert_close(
+                gxt_m,
+                torch.full_like(x_bm, -n_h / 0.25),
+                rtol=1e-5,
+                atol=0.0,
+            )
+        sched_ex = PolynomialConvexScheduler(n=2.0**-600)
+        x_ex = torch.tensor([[1.5]], dtype=torch.float64)
+        s_ex = torch.zeros_like(x_ex)
+        t_ex = torch.tensor([2.0**-600], dtype=torch.float64)
+        jvp_grad_ex = torch.func.jvp(
+            lambda tt: torch.func.grad(
+                lambda xx: score_to_velocity(
+                    torch.zeros_like(xx), xx, tt, sched_ex
+                ).sum()
+            )(torch.ones((1, 1), dtype=torch.float64)),
+            (t_ex,),
+            (t_ex,),
+        )[1]
+        torch.testing.assert_close(
+            jvp_grad_ex,
+            torch.tensor([[-1.0]], dtype=torch.float64),
+            rtol=1e-6,
+            atol=0.0,
+        )
+        jvp_x = torch.func.jvp(
+            lambda xx: score_to_velocity(s_ex, xx, t_ex, sched_ex),
+            (x_ex.clone().requires_grad_(True),),
+            (torch.ones_like(x_ex),),
+        )[1]
+        torch.testing.assert_close(
+            jvp_x, torch.tensor([[1.0]], dtype=torch.float64), rtol=1e-6, atol=0.0
+        )
+        jvp_t = torch.func.jvp(
+            lambda tt: score_to_velocity(s_ex, x_ex, tt, sched_ex),
+            (t_ex.clone().requires_grad_(True),),
+            (torch.full_like(t_ex, 2.0**-600),),
+        )[1]
+        torch.testing.assert_close(
+            jvp_t, torch.tensor([[-1.5]], dtype=torch.float64), rtol=1e-6, atol=0.0
+        )
+        try:
+            comp_jvp = torch.compile(
+                lambda xx, tt: torch.func.jvp(
+                    lambda a, b: score_to_velocity(torch.zeros_like(a), a, b, sched_ex),
+                    (xx, tt),
+                    (torch.ones_like(xx), tt),
+                )[1],
+                fullgraph=True,
+                backend="aot_eager",
+            )
+            torch.testing.assert_close(
+                comp_jvp(
+                    x_ex.clone().requires_grad_(True), t_ex.clone().requires_grad_(True)
+                ),
+                torch.tensor([[-0.5]], dtype=torch.float64),
+                rtol=1e-6,
+                atol=0.0,
+            )
+            for dt_c, n_c in ((torch.float32, 2.0**-100), (torch.float64, 2.0**-600)):
+                p_c = PolynomialConvexScheduler(n=n_c)
+                comp_c = torch.compile(
+                    lambda xx, tt, _p=p_c: score_to_velocity(
+                        torch.zeros_like(xx), xx, tt, _p
+                    ),
+                    fullgraph=True,
+                    backend="aot_eager",
+                )
+                x_c = torch.tensor([[0.0, 1.0]], dtype=dt_c, requires_grad=True)
+                t_c = torch.tensor([n_c], dtype=dt_c)
+                (gx_c,) = torch.autograd.grad(comp_c(x_c, t_c).sum(), (x_c,))
+                torch.testing.assert_close(
+                    gx_c, torch.ones_like(x_c), rtol=1e-6, atol=0.0
+                )
+            p_g64 = PolynomialConvexScheduler(n=2.0**-1074)
+            comp_g64 = torch.compile(
+                lambda xx, tt: score_to_velocity(torch.zeros_like(xx), xx, tt, p_g64),
+                fullgraph=True,
+                backend="aot_eager",
+            )
+            t_cg = torch.tensor([2.0**-538], dtype=torch.float64, requires_grad=True)
+            x_cg = torch.tensor([[2.0**487]], dtype=torch.float64)
+            v_cg = comp_g64(x_cg, t_cg)
+            (gt_cg,) = torch.autograd.grad(
+                v_cg, (t_cg,), grad_outputs=torch.full_like(v_cg, 2.0**-1074)
+            )
+            torch.testing.assert_close(
+                gt_cg,
+                torch.tensor([-(2.0**-585)], dtype=torch.float64),
+                rtol=1e-5,
+                atol=0.0,
+            )
+        finally:
+            torch._dynamo.reset()
+
+        # Ordinary n take the scaled path: <= 14 full-size outputs (fallback gives > 14)
         from torch.utils._python_dispatch import TorchDispatchMode
 
         class _FullSizeOps(TorchDispatchMode):

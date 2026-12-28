@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Any, Callable, List, Optional, Tuple, Union
+from typing import Any, Callable, cast, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -22,6 +22,117 @@ from flow_matching.path.scheduler import (
 from flow_matching.solver.solver import Solver
 from flow_matching.solver.utils import _is_compiling
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
+
+_TORCH_MM = tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
+
+
+def _mul_pow2(z: Tensor, exp: Tensor) -> Tensor:
+    """Multiply ``z`` by ``2**exp`` using detached split constant powers of two."""
+    e1 = torch.div(exp, 2, rounding_mode="trunc")
+    e2 = exp - e1
+    one = torch.ones(exp.shape, dtype=z.dtype, device=z.device)
+    s1 = torch.ldexp(one, e1.clamp(-10000, 10000).to(torch.int32))
+    s2 = torch.ldexp(one, e2.clamp(-10000, 10000).to(torch.int32))
+    return (z * s1) * s2
+
+
+def _extreme_poly_vel_pure(num: Tensor, t: Tensor, n: float) -> Tensor:
+    """Compute ``(n * num) / t`` via ``frexp``/``ldexp`` without intermediate overflow/underflow."""
+    m_n, e_n = math.frexp(n)
+    _, e_num = torch.frexp(num.detach())
+    _, e_t = torch.frexp(t.detach())
+    e_num64 = e_num.to(torch.int64)
+    e_t64 = e_t.to(torch.int64)
+    m_num = _mul_pow2(num, -e_num64)
+    m_t = _mul_pow2(t, -e_t64)
+    return _mul_pow2((m_n * m_num) / m_t, e_num64 + e_n - e_t64)
+
+
+class _ExtremePolyVelFn(torch.autograd.Function):
+    """Exact overflow/underflow-free ``(n * num) / t`` with sibling-isolated VJPs."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(num: Tensor, t: Tensor, n: float) -> Tensor:
+        return _extreme_poly_vel_pure(num, t, n)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
+        num, t, n = inputs
+        ctx.save_for_backward(num, t)
+        ctx.n = n
+
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: Tensor
+    ) -> Tuple[Optional[Tensor], Optional[Tensor], None]:
+        grad_out = grad_outputs[0]
+        num, t = ctx.saved_tensors
+        n: float = ctx.n
+        m_n, e_n = math.frexp(n)
+        _, e_g = torch.frexp(grad_out)
+        _, e_t = torch.frexp(t)
+        _, e_num = torch.frexp(num)
+        e_g64 = e_g.to(torch.int64)
+        e_t64 = e_t.to(torch.int64)
+        e_num64 = e_num.to(torch.int64)
+        m_g = _mul_pow2(grad_out, -e_g64)
+        m_t = _mul_pow2(t, -e_t64)
+        m_num = _mul_pow2(num, -e_num64)
+        g_zero = grad_out == 0
+
+        # Keep grad_out * safe_coeff when grad_out == 0 so stationary Hessians preserve
+        # d(grad_num)/d(grad_out) = n / t while preventing 0 * inf = NaN sibling poisoning.
+        coeff_num = _mul_pow2(m_n / m_t, e_n - e_t64)
+        safe_cnum = torch.where(g_zero & (~torch.isfinite(coeff_num)), 0.0, coeff_num)
+        grad_num = torch.where(
+            g_zero,
+            grad_out * safe_cnum,
+            _mul_pow2((m_g * m_n) / m_t, e_g64 + e_n - e_t64),
+        )
+
+        gt_e = e_g64 + e_n + e_num64 - 2 * e_t64
+        coeff_t = _mul_pow2(-(m_n * m_num) / (m_t * m_t), e_n + e_num64 - 2 * e_t64)
+        safe_ct = torch.where(g_zero & (~torch.isfinite(coeff_t)), 0.0, coeff_t)
+        # Only zero num == 0 when split powers in gt_e would overflow (0 * inf -> NaN),
+        # preserving mixed derivatives d^2 v / (dx dt) = -n / t^2 at x = 0.
+        max_split_exp = 2046 if num.dtype == torch.float64 else 254
+        zero_num = (num == 0) & torch.isfinite(t) & (gt_e > max_split_exp)
+        grad_t = torch.where(
+            zero_num,
+            0.0,
+            torch.where(
+                g_zero,
+                grad_out * safe_ct,
+                _mul_pow2(-((m_g * (m_n * m_num)) / (m_t * m_t)), gt_e),
+            ),
+        )
+        return grad_num, grad_t, None
+
+
+def _extreme_poly_vel(num: Tensor, t: Tensor, n: float) -> Tensor:
+    """Evaluate ``(n * num) / t`` for extreme tiny ``n`` (``n * scale < 1``)."""
+    orig_dtype = num.dtype
+    widen = orig_dtype == torch.float32 and num.device.type != "mps"
+    num_w = num.to(dtype=torch.float64) if widen else num
+    t_w = t.to(dtype=torch.float64) if widen else t
+    num_b, t_b = torch.broadcast_tensors(num_w, t_w)
+    compiling = _is_compiling()
+    needs_rev = torch.is_grad_enabled() and (num_b.requires_grad or t_b.requires_grad)
+    if torch.jit.is_tracing() or (compiling and _TORCH_MM < (2, 4)) or not needs_rev:
+        out_w = _extreme_poly_vel_pure(num_b, t_b, n)
+    else:
+        has_dual = (
+            (not compiling and torch._C._are_functorch_transforms_active())
+            or torch.autograd.forward_ad.unpack_dual(num_b).tangent is not None
+            or torch.autograd.forward_ad.unpack_dual(t_b).tangent is not None
+        )
+        if has_dual:
+            out_w = _extreme_poly_vel_pure(num_b, t_b, n)
+        else:
+            out_w = cast(Tensor, _ExtremePolyVelFn.apply(num_b, t_b, n))
+    return out_w.to(dtype=orig_dtype) if widen else out_w
 
 
 def _validate_real_tensor(tensor: Any, name: str) -> Tensor:
@@ -756,6 +867,19 @@ def score_to_velocity(
         n = n_poly
         is_zero = t_b.detach() == 0.0
         t_safe = torch.where(is_zero, t_b.new_full((), 0.5), t_b)
+        scale = 2.0 ** (63 if acc_dtype == torch.float32 else 510)
+        if n * scale < 1.0:
+            # For extreme tiny n (< 2^-63 in fp32 or < 2^-510 in fp64), t^n > 0.5 for
+            # every representable positive t in (0, 1]; bypass t_safe.pow(n) (whose
+            # backward n * t^(n-1) overflows at subnormal t) and factor exponents via
+            # frexp/ldexp so v, d/dx, d/ds, and d/dt stay exact without overflow,
+            # underflow, or unselected-sibling NaN poisoning.
+            one_minus_t_pow = -torch.expm1(n * torch.log(t_safe))
+            vel_poly = _extreme_poly_vel(x + one_minus_t_pow * s, t_safe, n)
+            vel_poly = torch.where(
+                is_zero, vel_poly.new_full((), float("nan")), vel_poly
+            )
+            return vel_poly.to(dtype=out_dtype)
         t_pow = t_safe.pow(n)
         one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
         small_pow = t_pow < 0.5
@@ -799,34 +923,17 @@ def score_to_velocity(
             numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
             # Use (n / t) * numer whenever n / t and its derivative n / t^2 are
             # finite (so Poly(0.5) at t = 0.25, x = 3 * 2^125 returns exact 6 * 2^125
-            # without numer / t overflowing). When n / t or n / t^2 overflows and
-            # n * scale >= 1 (all ordinary n >= 2^-63 / 2^-510), scale numer and t
-            # by the same power of two so (n * numer) / t stays in range with only
-            # t-shaped work (13 full-size ops). For extreme tiny n where n * scale < 1
-            # (e.g. Poly(2^-100) in fp32), avoid underflowing numer * (n * scale) by
-            # keeping n * (numer / t) except on rows where numer / t overflows.
+            # without numer / t overflowing). Otherwise (all ordinary n >= 2^-63 /
+            # 2^-510 reach here with n * scale >= 1), scale numer and t by the same
+            # power of two so (n * numer) / t stays in range with only t-shaped work
+            # (13 full-size ops).
             t_d = t_safe.detach()
             div_first = (~torch.isfinite(n / t_d)) | (~torch.isfinite(n / (t_d * t_d)))
             one_t = t_safe.new_ones(())
             zero_n = numer.new_zeros(())
             t_df = torch.where(div_first, t_safe, one_t)
             num_df = torch.where(div_first, numer, zero_n)
-            scale = 2.0 ** (63 if acc_dtype == torch.float32 else 510)
-            if n * scale >= 1.0:
-                vel_df = (num_df * (n * scale)) / (t_df * scale)
-            else:
-                q_ovf = ~torch.isfinite(num_df.detach() / t_df.detach())
-                num_q = torch.where(q_ovf, num_df, zero_n)
-                t_q = torch.where(q_ovf, t_df, one_t)
-                num_nq = torch.where(q_ovf, zero_n, num_df)
-                t_nq = torch.where(q_ovf, one_t, t_df)
-                # numer / t overflows here, so |numer| > fmax * t is normal and
-                # n * scale < 1 cannot overflow while t * scale keeps backward 1 / t finite.
-                vel_df = torch.where(
-                    q_ovf,
-                    (num_q * (n * scale)) / (t_q * scale),
-                    n * (num_nq / t_nq),
-                )
+            vel_df = (num_df * (n * scale)) / (t_df * scale)
             t_nf = torch.where(div_first, one_t, t_safe)
             num_nf = torch.where(div_first, zero_n, numer)
             vel_poly = torch.where(div_first, vel_df, (n / t_nf) * num_nf)
