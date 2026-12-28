@@ -1282,6 +1282,15 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                         )
                     for name in ("exp", "where", "lt"):
                         self.assertNotIn(name, rec.names)
+                    # Draws below neg_thresh are clamped to default eps=1e-5 on
+                    # either path, so wide std with default eps also skips it.
+                    gen_wide = torch.Generator(device=dev).manual_seed(5)
+                    with _OpNames() as rec_wide:
+                        sample_logit_normal(
+                            (1024,), std=3.0, device=dev, dtype=dt, generator=gen_wide
+                        )
+                    for name in ("exp", "where", "lt"):
+                        self.assertNotIn(name, rec_wide.names)
                     sub_mean = -720.0 if dt == torch.float64 else -95.0
                     gen_sub = torch.Generator(device=dev).manual_seed(5)
                     with _OpNames() as rec_sub:
