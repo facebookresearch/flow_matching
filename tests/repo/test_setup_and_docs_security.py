@@ -14,6 +14,7 @@ import pathlib
 import tempfile
 import threading
 import unittest
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -384,6 +385,48 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                 ):
                     mod._download("https://img.shields.io/static/v1?label=xss", dest)
                 self.assertFalse(dest.exists())
+
+            # Each encoding check fails for its own reason: a bare ValueError can also
+            # come from expat (invalid UTF-8 without a declaration) or from str.encode.
+            for label, payload, reason in (
+                (
+                    "utf16le_without_bom",
+                    '<svg xmlns="http://www.w3.org/2000/svg"/>'.encode("utf-16-le"),
+                    "must not contain NUL bytes",
+                ),
+                (
+                    "invalid_utf8_bytes",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><text>\xc0\xbc\xff</text></svg>',
+                    "must be valid UTF-8",
+                ),
+                (
+                    "latin1_declaration_invalid_utf8",
+                    b'<?xml version="1.0" encoding="ISO-8859-1"?>'
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><text>\xe9</text></svg>',
+                    "must be valid UTF-8",
+                ),
+            ):
+                with (
+                    self.subTest(svg_encoding=label),
+                    self.assertRaisesRegex(ValueError, reason),
+                ):
+                    mod._validate_safe_svg(payload)
+
+            # The cached-file read clears the O_NONBLOCK of its FIFO-safe open.
+            if hasattr(os, "O_NONBLOCK"):
+                plain_svg = pathlib.Path(tmpdir) / "plain.svg"
+                plain_svg.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg"/>')
+                blocking_seen: list[bool] = []
+                real_fdopen = os.fdopen
+
+                def _spy_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+                    blocking_seen.append(os.get_blocking(fd))
+                    return real_fdopen(fd, *args, **kwargs)
+
+                with patch.object(os, "fdopen", _spy_fdopen):
+                    cached = mod._read_regular_bytes_nofollow(plain_svg, max_bytes=1024)
+                self.assertEqual(cached, plain_svg.read_bytes())
+                self.assertEqual(blocking_seen, [True])
 
             # _fetch_image must validate cached files via O_NOFOLLOW (rejecting pre-existing
             # XSS payloads and symlinks) and write under Sphinx SOURCEDIR (`docs/source/gen_images`).

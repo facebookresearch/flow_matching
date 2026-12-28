@@ -13,11 +13,6 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 import torch
 from data import DataState
 from torch import nn
@@ -36,10 +31,8 @@ def _open_regular_checkpoint_readonly(path: Path) -> BinaryIO:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Checkpoint at {path} must be a regular file.")
-        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
-            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-            if cur_flags & os.O_NONBLOCK:
-                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+        if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         return os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
