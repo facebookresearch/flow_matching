@@ -12,7 +12,8 @@ Prerequisites & Packaging
 - **PyTorch ``>= 2.1.2``** (if using PyTorch ``2.1.2``–``2.2.x``, pin ``numpy<2`` for PyTorch NumPy interop and ``scipy_solver``; PyTorch ``2.3+`` supports NumPy ``2.x``).
 - **``torchdiffeq >= 0.2.4``** (required for ``"heun3"``).
 - **``tqdm``** is optional for installation and required only when ``verbose=True``.
-- Packaging now includes PEP 517 ``pyproject.toml`` build metadata (``setuptools>=66.1``), a PEP 561 ``py.typed`` marker, and ``packages`` restricted to ``flow_matching*``.
+- **Packaging & public exports:** PEP 517 ``pyproject.toml`` build metadata (``setuptools>=66.1``), a PEP 561 ``py.typed`` marker, and ``packages`` restricted to ``flow_matching*``. Top-level ``flow_matching`` exports ``__version__``; all public classes and functions live in the subpackages' ``__all__`` (``flow_matching.loss``, ``flow_matching.path``, ``flow_matching.path.scheduler``, ``flow_matching.solver``, ``flow_matching.utils``, ``flow_matching.utils.manifolds``).
+- **Preserved ``1.0.10`` constructor order:** existing positional argument order is preserved for compatibility (for example ``GeodesicProbPath(scheduler, manifold)`` vs. ``RiemannianODESolver(manifold, velocity_model)``); prefer keyword arguments when constructing both side by side.
 
 What's New
 ----------
@@ -130,7 +131,7 @@ returning the promoted snapshot dtype for ``return_intermediates=True`` whenever
 - **When to pass ``preserve_time_dtype=True``:** half precision can round interior stage times near
   endpoints (for example ``bfloat16(0.999) == 1.0``, causing ``1 / (1 - t)`` singularities) and can
   truncate or overflow gradients with respect to ``time_grid`` (or ``step_size`` in ``ODESolver``;
-  ``SDESolver`` detaches ``step_size`` via ``ceil``). Pass ``preserve_time_dtype=True`` whenever your
+  ``SDESolver`` detaches tensor ``step_size`` before ``ceil``). Pass ``preserve_time_dtype=True`` whenever your
   model needs ``float32``/``float64`` stage times or differentiable time grids.
 - **When to pass ``widen_model_input=False``:** if a half-precision model (such as ``nn.Linear(...).half()``)
   returns ``float32`` (for example, to avoid overflow in a steep ``ScheduleTransformedModel``) yet requires

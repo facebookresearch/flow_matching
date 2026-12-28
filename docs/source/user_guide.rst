@@ -28,6 +28,8 @@ Train on many batches of real data before you use the model to generate samples.
 3. **ModelWrapper** (:class:`~flow_matching.utils.model_wrapper.ModelWrapper`) adapts your PyTorch model to the ``forward(x, t, **extras)`` interface.
 4. **Solver** (:doc:`flow_matching.solver`) integrates the learned field or CTMC rates at inference time (paired with a loss such as :class:`~flow_matching.loss.ConditionalFlowMatchingLoss` or :class:`~flow_matching.loss.MixturePathGeneralizedKL`).
 
+Top-level ``flow_matching`` exports ``__version__``; import public classes and functions from the subpackages above. Note that existing positional constructor orders follow ``1.0.x`` (``GeodesicProbPath(scheduler, manifold)`` vs. ``RiemannianODESolver(manifold, velocity_model)``), so keyword arguments are recommended.
+
 .. list-table:: Choosing a Path, Loss, and Solver
    :header-rows: 1
 

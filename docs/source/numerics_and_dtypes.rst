@@ -49,7 +49,7 @@ with live ``x.dtype`` behavior:
    * - ``ODESolver.sample(..., log_p0=None)``
      - Matches live ``x.dtype`` for non-half states; for half states, ``x_init.dtype`` at Step 0 and ``float32`` after ``widen_model_input=True`` widens ``x``
      - Always casts ``t`` to ``x_init.dtype`` (even if live ``x`` widens)
-     - ``compute_dtype`` at Step 0 (``float32`` for half/``float32`` states, ``float64`` for ``float64`` states); if the model returns ``float64`` on a half/``float32`` state, ``torchdiffeq`` promotes subsequent stage ``x`` and ``t`` to ``float64``
+     - ``compute_dtype`` at Step 0 (``float32`` for half/``float32`` states, ``float64`` for ``float64`` states); if the model returns ``float64`` on a half/``float32`` state, ``torchdiffeq`` can promote subsequent stage ``x`` and ``t`` to ``float64``
    * - ``ODESolver.sample(..., log_p0=...)`` & ``ODESolver.compute_likelihood``
      - ``x`` and ``t`` both in ``state_dtype`` (no ``widen_model_input``)
      - ``x`` and ``t`` both in ``state_dtype``
@@ -67,7 +67,7 @@ with live ``x.dtype`` behavior:
 
 - Pass ``preserve_time_dtype=True`` when using half-precision states with models sensitive to time rounding
   near endpoints (e.g., ``bfloat16(0.999) == 1.0``) or when differentiating with respect to ``time_grid``
-  (or ``step_size`` in ``ODESolver``; ``SDESolver`` detaches ``step_size`` via ``ceil``).
+  (or ``step_size`` in ``ODESolver``; ``SDESolver`` detaches tensor ``step_size`` before ``ceil``).
 - For half-precision models (such as ``nn.Linear(...).half()``) that upcast their output to ``float32``
   (for example inside a steep ``ScheduleTransformedModel``), pass **both** ``preserve_time_dtype=True``
   and ``widen_model_input=False`` on plain ``ODESolver.sample`` / ``RiemannianODESolver.sample``.
