@@ -275,23 +275,139 @@ class TestScheduler(unittest.TestCase):
                         grad[tail], torch.zeros(5, dtype=dtype), rtol=0.0, atol=0.0
                     )
                     self.assertTrue(torch.isnan(grad[5]))
-        # Before the tail handling, both schedulers dispatched 29 ops;
-        # per-output tail masks raised this to 48 for VP(0.1, 20) and 41 for VP(1, 1).
-        for (beta_min, beta_max), limit in (((0.1, 20.0), 36), ((1.0, 1.0), 29)):
+        # Guard hot-path op counts against silent kernel-count regressions across
+        # VP, LinearVP, and sub-linear PolynomialConvexScheduler (both no_grad and grad).
+        for (beta_min, beta_max), lim_ng, lim_g in (
+            ((0.1, 20.0), 25, 36),
+            ((1.0, 1.0), 19, 29),
+        ):
             for dtype in (torch.float32, torch.float64):
                 with self.subTest(beta_min=beta_min, beta_max=beta_max, dtype=dtype):
                     scheduler = VPScheduler(beta_min, beta_max)
-                    t = torch.linspace(0.0, 1.0, 8, dtype=dtype)
-                    with _CountOps() as counter:
-                        scheduler(t)
-                    self.assertLessEqual(counter.count, limit)
+                    t_ng = torch.linspace(0.0, 1.0, 8, dtype=dtype)
+                    with _CountOps() as c_ng:
+                        out_ng = scheduler(t_ng)
+                    self.assertLessEqual(c_ng.count, lim_ng)
+                    t_rg = t_ng.clone().requires_grad_(True)
+                    with _CountOps() as c_rg:
+                        out_rg = scheduler(t_rg)
+                    self.assertLessEqual(c_rg.count, lim_g)
+                    for f_ng, f_rg in (
+                        (out_ng.alpha_t, out_rg.alpha_t),
+                        (out_ng.sigma_t, out_rg.sigma_t),
+                        (out_ng.d_alpha_t, out_rg.d_alpha_t),
+                        (out_ng.d_sigma_t, out_rg.d_sigma_t),
+                    ):
+                        self.assertTrue(torch.equal(f_ng, f_rg.detach()))
 
-        # Extreme huge-beta and subnormal-beta schedules keep exact tail limits via mask_tail=True.
+        for dtype in (torch.float32, torch.float64):
+            with self.subTest(sched="LinearVP", dtype=dtype):
+                lvp = LinearVPScheduler()
+                t_ng = torch.linspace(-1.0, 1.0, 9, dtype=dtype)
+                with _CountOps() as c_lvp:
+                    out_l_ng = lvp(t_ng)
+                self.assertLessEqual(c_lvp.count, 14)
+                out_l_rg = lvp(t_ng.clone().requires_grad_(True))
+                for f_ng, f_rg in (
+                    (out_l_ng.alpha_t, out_l_rg.alpha_t),
+                    (out_l_ng.sigma_t, out_l_rg.sigma_t),
+                    (out_l_ng.d_alpha_t, out_l_rg.d_alpha_t),
+                    (out_l_ng.d_sigma_t, out_l_rg.d_sigma_t),
+                ):
+                    self.assertTrue(torch.equal(f_ng, f_rg.detach()))
+
+        for n_sub in (0.5, 0.25):
+            with self.subTest(sched="Poly", n=n_sub):
+                p_sub = PolynomialConvexScheduler(n=n_sub)
+                t_p = torch.tensor(
+                    [0.0, 1e-44, 0.5, 1.0 - 2.0**-24, 1.0], dtype=torch.float32
+                )
+                with _CountOps() as c_p:
+                    out_p = p_sub(t_p)
+                self.assertLessEqual(c_p.count, 19)
+                # Near t = 1 (1 - 2^-24), float64 single-pass sigma_t stays within 1 ULP of exact n * 2^-24
+                self.assertAlmostEqual(
+                    out_p.sigma_t[3].item(),
+                    1.0 - (1.0 - 2.0**-24) ** n_sub,
+                    delta=1e-12,
+                )
+                self.assertEqual(out_p.sigma_t[4].item(), 0.0)
+                self.assertTrue(torch.isposinf(out_p.d_alpha_t[0]))
+                # Sibling gradient at t = 0 stays isolated
+                t_pg = t_p.clone().requires_grad_(True)
+                out_pg = p_sub(t_pg)
+                (gp_sig,) = torch.autograd.grad(
+                    out_pg.sigma_t[2:].sum(), (t_pg,), retain_graph=True
+                )
+                self.assertTrue(torch.isfinite(gp_sig).all())
+                self.assertEqual(gp_sig[0].item(), 0.0)
+        # Tiny n (< 1/16) keeps the full -expm1(n * log(t)) path so sigma_t at t = 1 - 2^-24 stays <= 1e-6 rel
+        t_near1 = torch.tensor([1.0 - 2.0**-24], dtype=torch.float32)
+        sig_tiny_n = PolynomialConvexScheduler(n=1e-5)(t_near1).sigma_t.item()
+        ref_tiny_n = -math.expm1(1e-5 * math.log1p(-(2.0**-24)))
+        self.assertLess(abs(sig_tiny_n - ref_tiny_n) / ref_tiny_n, 1e-6)
+
+        # make_fx (real/fake/symbolic) traced without requires_grad still keeps endpoint
+        # gradient isolation when replayed with requires_grad=True at t = [0.2, 1.0].
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        for sched_fx, exp_g in (
+            (VPScheduler(0.1, 20.0), -0.012695456),
+            (LinearVPScheduler(), -0.20412414),
+        ):
+            for mode_fx in ("real", "fake", "symbolic"):
+                with self.subTest(sched=type(sched_fx).__name__, mode=mode_fx):
+                    gm_fx = make_fx(
+                        lambda tt: sched_fx(tt).sigma_t, tracing_mode=mode_fx
+                    )(torch.tensor([0.2, 0.5]))
+                    z_fx = torch.tensor(0.0, requires_grad=True)
+                    (g_fx,) = torch.autograd.grad(
+                        gm_fx(torch.tensor([0.2, 1.0]) + z_fx)[0], (z_fx,)
+                    )
+                    torch.testing.assert_close(
+                        g_fx, torch.tensor(exp_g), rtol=1e-5, atol=1e-6
+                    )
+
+        # Subnormal beta_min keeps d_sigma_t(1.0) == -inf (never 0 / 0 = NaN) without grad
+        for dtype in (torch.float32, torch.float64):
+            fi_sb = torch.finfo(dtype)
+            q_sb = float(fi_sb.tiny) * float(fi_sb.eps)
+            ds1 = VPScheduler(q_sb, 1.0)(torch.tensor([1.0], dtype=dtype)).d_sigma_t
+            self.assertTrue(torch.isneginf(ds1).all())
+
+        # Compiled VPScheduler with non-grad sample still keeps endpoint gradient isolation
+        try:
+            vp_c = VPScheduler(0.1, 20.0)
+            c_vp = torch.compile(
+                lambda tt: vp_c(tt).sigma_t, fullgraph=True, backend="aot_eager"
+            )
+            t_c = torch.tensor([0.2, 1.0], requires_grad=True)
+            (g_c,) = torch.autograd.grad(c_vp(t_c)[0], (t_c,))
+            self.assertEqual(g_c[1].item(), 0.0)
+        finally:
+            torch._dynamo.reset()
+
+        # Concise __repr__ for all five built-in schedulers
+        self.assertEqual(repr(CondOTScheduler()), "CondOTScheduler()")
+        self.assertEqual(
+            repr(PolynomialConvexScheduler(n=2.0)), "PolynomialConvexScheduler(n=2.0)"
+        )
+        self.assertEqual(
+            repr(VPScheduler(beta_min=0.1, beta_max=20.0)),
+            "VPScheduler(beta_min=0.1, beta_max=20.0)",
+        )
+        self.assertEqual(repr(LinearVPScheduler()), "LinearVPScheduler()")
+        self.assertEqual(repr(CosineScheduler()), "CosineScheduler()")
+
+        # Extreme huge-beta, subnormal-beta, and near-overflow B==b schedules keep exact tail limits.
         for dtype in (torch.float32, torch.float64):
             finfo = torch.finfo(dtype)
             m_max = float(finfo.max)
             q_sub = float(finfo.tiny) * float(finfo.eps)
-            for b_min, b_max in ((0.5 * m_max, 0.75 * m_max), (q_sub, 2.0 * q_sub)):
+            ext_pairs = [(0.5 * m_max, 0.75 * m_max), (q_sub, 2.0 * q_sub)]
+            if dtype == torch.float32:
+                ext_pairs.append((1e-37, 1e-37))
+            for b_min, b_max in ext_pairs:
                 with self.subTest(dtype=dtype, b_min=b_min, b_max=b_max):
                     t_ext = torch.tensor([float("-inf"), 0.5], dtype=dtype)
                     out_ext = VPScheduler(b_min, b_max)(t_ext)
