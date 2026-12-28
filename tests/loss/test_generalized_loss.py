@@ -703,6 +703,106 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
             g_m.sum(), torch.tensor(0.0, dtype=torch.float32), rtol=0.0, atol=1e-35
         )
 
+    def test_hot_path_op_count_budget_and_scale_mul_parity(self) -> None:
+        """Verify MixturePathGeneralizedKL stays within deterministic op-count budgets and matches t-grad/jvp/vmap."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _OpCounter(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.count = 0
+
+            def __torch_dispatch__(
+                self,
+                func: object,
+                types: object,
+                args: tuple = (),
+                kwargs: object = None,
+            ) -> object:
+                self.count += 1
+                kw = kwargs if isinstance(kwargs, dict) else {}
+                return func(*args, **kw)  # type: ignore[operator]
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(7)
+            lg_base = torch.randn(4, 32, 16, dtype=torch.float32)
+            x1 = torch.randint(0, 16, (4, 32), dtype=torch.long)
+            xt = torch.randint(0, 16, (4, 32), dtype=torch.long)
+            t = torch.tensor([0.1, 0.4, 0.7, 0.9], dtype=torch.float32)
+
+        for sched, max_total in (
+            (CondOTScheduler(), 145),
+            (PolynomialConvexScheduler(n=2.0), 198),
+        ):
+            with self.subTest(sched=type(sched).__name__):
+                kl = MixturePathGeneralizedKL(MixtureDiscreteProbPath(sched))
+                lg = lg_base.clone().requires_grad_(True)
+                with _OpCounter() as c_fwd:
+                    loss = kl(lg, x1, xt, t)
+                with _OpCounter() as c_bwd:
+                    loss.backward()
+                self.assertLessEqual(c_fwd.count + c_bwd.count, max_total)
+
+                # Fast non-differentiated-t scale path matches t.requires_grad=True bitwise
+                lg2 = lg_base.clone().requires_grad_(True)
+                t_rg = t.clone().requires_grad_(True)
+                loss2 = kl(lg2, x1, xt, t_rg)
+                (g_lg2,) = torch.autograd.grad(loss2, (lg2,))
+                self.assertTrue(torch.equal(loss.detach(), loss2.detach()))
+                self.assertTrue(torch.equal(lg.grad, g_lg2))  # type: ignore[arg-type]
+
+                # Unselected singular t=1 row stays isolated under fast scale path (t.requires_grad=False)
+                kl_none = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(sched), reduction="none"
+                )
+                lg_iso = lg_base[:2].clone().requires_grad_(True)
+                t_iso = torch.tensor([1.0, 0.5], dtype=torch.float32)
+                out_iso = kl_none(lg_iso, x1[:2], xt[:2], t_iso)
+                (g_iso,) = torch.autograd.grad(out_iso[1].sum(), (lg_iso,))
+                self.assertTrue(torch.isfinite(g_iso).all())
+                self.assertTrue(torch.equal(g_iso[0], torch.zeros_like(g_iso[0])))
+
+                # Non-uniform tangent jvp, nested jvp(jvp(grad)), and dual_level + grad_and_value(t_dual)
+                v_lg = torch.linspace(
+                    -1.0, 1.0, lg_base.numel(), dtype=lg_base.dtype
+                ).reshape_as(lg_base)
+                jvp_out = torch.func.jvp(
+                    lambda z: kl(z, x1, xt, t), (lg_base,), (v_lg,)
+                )
+                torch.testing.assert_close(
+                    jvp_out[1], (g_lg2 * v_lg).sum(), rtol=1e-5, atol=1e-5
+                )
+                grad_fn = torch.func.grad(lambda z: kl(z, x1, xt, t))
+                nested_jvp = torch.func.jvp(
+                    lambda z: torch.func.jvp(grad_fn, (z,), (v_lg,))[1],
+                    (lg_base,),
+                    (v_lg,),
+                )
+                self.assertTrue(torch.isfinite(nested_jvp[1]).all())
+                self.assertGreater(nested_jvp[1].abs().max().item(), 0.0)
+                with torch.autograd.forward_ad.dual_level():
+                    t_dual = torch.autograd.forward_ad.make_dual(
+                        t.double(), torch.ones_like(t, dtype=torch.float64)
+                    )
+                    _, val_dual = torch.func.grad_and_value(
+                        lambda z: kl(z, x1, xt, t_dual)
+                    )(lg_base.double())
+                    _, tang_t = torch.autograd.forward_ad.unpack_dual(val_dual)
+                t_fd = t.double().requires_grad_(True)
+                (gt_ref,) = torch.autograd.grad(
+                    kl(lg_base.double(), x1, xt, t_fd), (t_fd,)
+                )
+                torch.testing.assert_close(tang_t, gt_ref.sum(), rtol=1e-5, atol=1e-5)
+
+        # Concise extra_repr() displays reduction and scheduler (even if path is None)
+        kl_repr = MixturePathGeneralizedKL(MixtureDiscreteProbPath(CondOTScheduler()))
+        self.assertIn(
+            "MixturePathGeneralizedKL(reduction='mean', path=MixtureDiscreteProbPath(scheduler=",
+            repr(kl_repr),
+        )
+        kl_uninit = object.__new__(MixturePathGeneralizedKL)
+        self.assertEqual(kl_uninit.extra_repr(), "reduction=None, path=None")
+
 
 if __name__ == "__main__":
     unittest.main()
