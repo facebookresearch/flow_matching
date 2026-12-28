@@ -1893,6 +1893,101 @@ class TestCFGModelWrapper(unittest.TestCase):
         if platform.machine().lower() in ("x86_64", "amd64"):
             self.assertIn("ftz True", res.stdout)
 
+    def test_log_prob_make_fx_trace_keeps_zero_gradient_rule_and_ftz_placeholder(
+        self,
+    ) -> None:
+        import platform
+        import subprocess
+        import sys
+
+        from torch.autograd import forward_ad
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        class _Passthrough(nn.Module):
+            def forward(
+                self, x: Tensor, t: Tensor, y: Optional[Tensor] = None
+            ) -> Tensor:
+                return x if y is None else y
+
+        cfg = CFGModelWrapper(
+            _Passthrough(),
+            {"y": None},
+            guidance_scale=2.0,
+            mode="log_prob",
+            batched=False,
+        )
+
+        def f(c: Tensor, u: Tensor) -> Tensor:
+            out: Tensor = cfg(u, u.new_zeros(()), y=c)
+            return out
+
+        # The graph is traced under no_grad at ordinary probabilities and replayed
+        # with u[0] = 2**-144 (subnormal float32). Both guided logits are 0, so
+        # out = [0.5, 0.5]; the zero-gradient rule gives d out[0, 1] / d u = [0, -0.25]
+        # and the JVP along du = [1, -1] is [-0.25, 0.25] (hand-computed).
+        c0 = torch.tensor([[0.25, 0.75]])
+        u0 = torch.tensor([[0.375, 0.625]])
+        c2 = torch.tensor([[2.0**-72, 1.0]])
+        u2 = torch.tensor([[2.0**-144, 1.0]])
+        du = torch.tensor([[1.0, -1.0]])
+        for mode in ("real", "fake", "symbolic"):
+            with self.subTest(tracing_mode=mode):
+                # pre_dispatch keeps aten.detach in the graph (PyTorch 2.16 turns it
+                # into aten.alias otherwise, also on main).
+                with torch.no_grad():
+                    gm = make_fx(f, tracing_mode=mode, pre_dispatch=True)(c0, u0)
+                u_g = u2.clone().requires_grad_()
+                (g,) = torch.autograd.grad(gm(c2, u_g)[0, 1], u_g)
+                torch.testing.assert_close(
+                    g, torch.tensor([[0.0, -0.25]]), rtol=1e-6, atol=0.0
+                )
+                with forward_ad.dual_level():
+                    out_d = gm(c2, forward_ad.make_dual(u2, du))
+                    tan = forward_ad.unpack_dual(out_d).tangent
+                self.assertIsNotNone(tan)
+                torch.testing.assert_close(
+                    tan, torch.tensor([[-0.25, 0.25]]), rtol=1e-6, atol=0.0
+                )
+
+        # Flush-to-zero replay (isolated subprocess) of graphs traced with it off, with
+        # and without pre_dispatch. An exact zero takes the placeholder log(2**-149), so
+        # c = [2**-75, 1], u = [0, 1] give logits [-log 2, 0] and out = [1/3, 2/3].
+        ftz_script = (
+            "import torch\n"
+            "from torch.fx.experimental.proxy_tensor import make_fx\n"
+            "from flow_matching.utils import CFGModelWrapper\n"
+            "class P(torch.nn.Module):\n"
+            "    def forward(self, x, t, y=None):\n"
+            "        return x if y is None else y\n"
+            "cfg = CFGModelWrapper(P(), {'y': None}, guidance_scale=2.0,\n"
+            "                      mode='log_prob', batched=False)\n"
+            "f = lambda c, u: cfg(u, u.new_zeros(()), y=c)\n"
+            "c0 = torch.tensor([[0.25, 0.75]]); u0 = torch.tensor([[0.375, 0.625]])\n"
+            "graphs = []\n"
+            "for pre in (False, True):\n"
+            "    for mode in ('real', 'fake', 'symbolic'):\n"
+            "        with torch.no_grad():\n"
+            "            graphs.append(make_fx(f, tracing_mode=mode, pre_dispatch=pre)(c0, u0))\n"
+            "ok = torch.set_flush_denormal(True)\n"
+            "print('ftz', ok)\n"
+            "if ok:\n"
+            "    c1 = torch.tensor([[2.0**-75, 1.0]]); u1 = torch.tensor([[0.0, 1.0]])\n"
+            "    exp = torch.tensor([[1.0 / 3.0, 2.0 / 3.0]])\n"
+            "    for out in [f(c1, u1)] + [gm(c1, u1) for gm in graphs]:\n"
+            "        torch.testing.assert_close(out, exp, rtol=1e-6, atol=0.0)\n"
+            "    torch.set_flush_denormal(False)\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", ftz_script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            self.assertIn("ftz True", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

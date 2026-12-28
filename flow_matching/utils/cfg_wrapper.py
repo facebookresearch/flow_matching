@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Sequence, 
 
 import torch
 from torch import nn, Tensor
+from torch.fx.experimental import proxy_tensor as _proxy_tensor
 
 from flow_matching.utils.manifolds.manifold import _is_compiling
 from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
@@ -21,6 +22,9 @@ _IS_BATCHED_TENSOR = getattr(
     getattr(torch._C, "_functorch", None), "is_batchedtensor", None
 )
 _JIT_IS_TRACING: Optional[Callable[[], bool]] = getattr(torch.jit, "is_tracing", None)
+_GET_PROXY_MODE: Optional[Callable[[], Any]] = getattr(
+    _proxy_tensor, "get_proxy_mode", None
+) or getattr(_proxy_tensor, "get_innermost_proxy_mode", None)
 
 
 def _is_finite_real(val: float) -> bool:
@@ -76,13 +80,32 @@ def _log_prob_floor(
     return floor, math.log(float(finfo.tiny)) + math.log(float(finfo.eps))
 
 
+def _is_traced_for_replay() -> bool:
+    """Return True when this call is recorded into a graph that is replayed later.
+
+    ``torch.compile``, ``torch.jit.trace`` and ``make_fx`` (real, fake or symbolic,
+    with or without ``pre_dispatch``) record the branch taken here, so the recorded
+    graph must not depend on eager-only state: autograd flags, forward-AD tangents
+    or the CPU flush-to-zero mode.
+    """
+    if _is_compiling() or (_JIT_IS_TRACING is not None and _JIT_IS_TRACING()):
+        return True
+    if _GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None:
+        return True
+    # Pre-dispatch make_fx tracing on PyTorch 2.1-2.4 keeps its proxy mode off the
+    # regular mode stack; its dispatch key is in the thread-local include set.
+    return torch._C._dispatch_tls_is_dispatch_key_included(
+        torch._C.DispatchKey.PreDispatch
+    )
+
+
 def _needs_log_prob_subnormal_detach(uc: Tensor, uu: Tensor) -> bool:
     """Return True when reverse- or forward-mode AD may differentiate through ``log``."""
     if uc.requires_grad or uu.requires_grad:
         return True
-    if _is_compiling() or (_JIT_IS_TRACING is not None and _JIT_IS_TRACING()):
-        # Compiled and traced graphs are replayed later, possibly under autograd or
-        # forward AD (also inside torch.no_grad()): keep the detach (Inductor fuses it).
+    if _is_traced_for_replay():
+        # Recorded graphs are replayed later, possibly under autograd or forward AD
+        # (also inside torch.no_grad()): keep the detach (Inductor fuses it).
         return True
     # Check functorch wrappers BEFORE unpack_dual: jvp(vmap(...)) passes a
     # BatchedTensor for which aten::_unpack_dual has no batching rule.
@@ -147,12 +170,10 @@ def _blend_cfg(
         # on its own after a forward-AD graph break and reuse it for dual inputs.
         floor_c, log_floor_c = _log_prob_floor(u_cond.dtype, acc_dtype)
         floor_u, log_floor_u = _log_prob_floor(u_uncond.dtype, acc_dtype)
-        # CPU flush-to-zero turns a subnormal floor into 0.0; compiled and traced
-        # graphs may be replayed in that mode, so they use the log-space placeholder.
+        # CPU flush-to-zero turns a subnormal floor into 0.0; recorded graphs may be
+        # replayed in that mode, so they use the log-space placeholder.
         ftz_safe = uc.device.type == "cpu" and (
-            _is_compiling()
-            or (_JIT_IS_TRACING is not None and _JIT_IS_TRACING())
-            or _cpu_flushes_denormals()
+            _is_traced_for_replay() or _cpu_flushes_denormals()
         )
         if ftz_safe and floor_c < tiny:
             zc = uc <= 0.0
