@@ -325,6 +325,17 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     "manifold=PoincareBall",
                     repr(ConditionalFlowMatchingLoss(manifold=pb1)),
                 )
+                rep_snr = repr(
+                    ConditionalFlowMatchingLoss(
+                        prediction_type="x_1",
+                        path=CondOTProbPath(),
+                        loss_weight="min_snr",
+                        min_snr_gamma=3.0,
+                        eps=1e-4,
+                    )
+                )
+                self.assertIn("min_snr_gamma=3.0", rep_snr)
+                self.assertIn("eps=0.0001", rep_snr)
 
                 # 2. Near-boundary FP32 PoincareBall(c=1.0) exact FP64 conformal norm:
                 #    x=[0.6, 0.7999999523162842], residual=[1e-7, 0] -> ~17.59219 (NOT 2.81475!).

@@ -10,6 +10,11 @@ import torch
 from torch import Tensor
 
 
+def _is_jit_tracing() -> bool:
+    fn = getattr(torch.jit, "is_tracing", None)
+    return bool(fn()) if callable(fn) else False
+
+
 def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> Tensor:
     """
     Unsqueeze the source tensor to match the dimensionality of the target tensor.
@@ -80,7 +85,7 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
     # subsequent in-place mutations to input_tensor and can save inference-mode
     # time grids for backward. Under no_grad / inference_mode, return a true
     # zero-copy broadcast view.
-    if torch.is_grad_enabled() or torch.jit.is_tracing():
+    if torch.is_grad_enabled() or _is_jit_tracing():
         input_tensor = input_tensor.clone()
     return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
         expand_to
