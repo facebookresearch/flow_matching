@@ -1903,3 +1903,49 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 )
                 self.assertGreater(calls["n"], 0)
                 self.assertTrue(torch.isfinite(out).all())
+
+    def test_custom_zero_slope_endpoint_stays_nan(self) -> None:
+        """A custom zero-slope endpoint gives NaN, not a value sampled near it."""
+
+        class _PowerMix(ConvexScheduler):
+            """kappa = w r^2 + (1 - w) r^p: zero slope at r = 0."""
+
+            def __init__(self, w: float, p: float) -> None:
+                self.w = w
+                self.p = p
+
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                a = self.w * t * t + (1.0 - self.w) * t**self.p
+                da = 2.0 * self.w * t + self.p * (1.0 - self.w) * t ** (self.p - 1.0)
+                return SchedulerOutput(
+                    alpha_t=a, sigma_t=1.0 - a, d_alpha_t=da, d_sigma_t=-da
+                )
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                raise NotImplementedError
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for case, orig, new in (
+                # Infinite limit: the output grows without bound below r ~ 1e-10
+                # (1.05 at r = 1e-10, 3.1 at 1e-12, 14 at 1e-14), so samples near
+                # r ~ 1e-8 look flat at 1.0.
+                (
+                    "poly3_hidden_r2_infinite_limit",
+                    PolynomialConvexScheduler(3.0),
+                    _PowerMix(1e-10, 3.0),
+                ),
+                # Finite limit sqrt(w) = 3.29e-5, where sampled estimates agree
+                # on a wrong value (3.17e-5).
+                (
+                    "curvature_crossing_finite_limit",
+                    PolynomialConvexScheduler(2.0),
+                    _PowerMix(1.083e-9, 3.25),
+                ),
+            ):
+                with self.subTest(device=dev, case=case):
+                    st = ScheduleTransformedModel(_R4ConstModel(), orig, new)
+                    r = torch.tensor([0.0, 1e-6], dtype=torch.float64, device=dev)
+                    out = st(x=torch.ones((2, 1), dtype=torch.float64, device=dev), t=r)
+                    self.assertTrue(torch.isnan(out[0]).all())
+                    self.assertTrue(torch.isfinite(out[1]).all())
