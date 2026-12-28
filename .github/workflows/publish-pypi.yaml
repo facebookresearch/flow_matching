@@ -13,12 +13,17 @@ concurrency:
 
 jobs:
   build-and-verify:
+    if: github.event.release.draft == false && github.event.release.prerelease == false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify release commit is an ancestor of origin/main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -77,8 +82,9 @@ jobs:
       - name: Build sdist and wheel and run strict metadata checks
         env:
           RELEASE_REF: ${{ github.ref }}
+          PIP_CONSTRAINT: .github/release-constraints.txt
         run: |
-          python -m pip install --upgrade pip build twine
+          python -m pip install -c .github/release-constraints.txt pip build twine
           python -m build
           twine check --strict dist/*
           python - <<'EOF'
@@ -94,7 +100,11 @@ jobs:
           from packaging.version import Version
 
           tag_version = os.environ["RELEASE_REF"].removeprefix("refs/tags/v")
-          assert str(Version(tag_version)) == tag_version, f"Non-canonical PEP 440 version: {tag_version!r}"
+          parsed_version = Version(tag_version)
+          assert str(parsed_version) == tag_version, f"Non-canonical PEP 440 version: {tag_version!r}"
+          assert not parsed_version.is_prerelease and not parsed_version.is_devrelease, (
+              f"Refusing to publish prerelease/dev version to production PyPI: {tag_version!r}"
+          )
 
           sdists = glob.glob("dist/*.tar.gz")
           assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
@@ -236,11 +246,11 @@ jobs:
           name: pypi-dist
           path: dist/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   publish-pypi:
     needs: [build-and-verify]
-    if: github.event_name == 'release' && github.event.action == 'published'
+    if: github.event_name == 'release' && github.event.action == 'published' && github.event.release.draft == false && github.event.release.prerelease == false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:

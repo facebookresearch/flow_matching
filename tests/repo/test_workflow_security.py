@@ -1793,9 +1793,72 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"    steps:\n"
                 f"      - uses: pypa/gh-action-pypi-publish@{sha}\n"
             ),
+            "release_published_oidc_flow_mapping_job": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  build:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  publish: {{ runs-on: ubuntu-24.04, "
+                f"if: \"github.event_name == 'release' && github.event.action == 'published'\", "
+                f"environment: pypi, permissions: {{ id-token: write }}, "
+                f"steps: [{{ uses: pypa/gh-action-pypi-publish@{sha} }}] }}\n"
+            ),
         }
 
+        release_oidc_job = (
+            f"name: Ex\non:\n  release:\n    types: [published]\n"
+            f"permissions:\n  contents: read\n"
+            f"jobs:\n"
+            f"  publish:\n    runs-on: ubuntu-24.04\n"
+            f"    if: {{guard}}\n"
+            f"    environment: pypi\n"
+            f"    permissions:\n      id-token: write\n"
+            f"    steps:\n"
+            f"      - uses: actions/checkout@{sha}\n"
+            f"        with:\n          persist-credentials: false\n"
+        )
         invalid_cases = {
+            "oidc_release_event_only_guard_rejected": release_oidc_job.format(
+                guard="github.event_name == 'release'"
+            ),
+            "oidc_release_action_only_guard_rejected": release_oidc_job.format(
+                guard="github.event.action == 'published'"
+            ),
+            "oidc_release_guard_mixed_template_rejected": release_oidc_job.format(
+                guard="${{ github.event_name == 'release' }} && "
+                "github.event.action == 'published'"
+            ),
+            "oidc_release_guard_other_action_rejected": release_oidc_job.format(
+                guard="github.event_name == 'release' && github.event.action == 'created'"
+            ),
+            "oidc_non_release_event_guard_rejected": release_oidc_job.format(
+                guard="github.event_name == 'push' && github.event.action == 'published'"
+            ),
+            "flow_oidc_job_dynamic_environment_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish: {{ runs-on: ubuntu-24.04, "
+                f"if: \"github.event_name == 'release' && github.event.action == 'published'\", "
+                f"environment: '${{{{ github.ref_name }}}}', permissions: {{ id-token: write }}, "
+                f"steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
+            "flow_job_permissions_alias_value_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"env:\n  W: &wr write\n"
+                f"jobs:\n"
+                f"  pwn: {{ runs-on: ubuntu-24.04, permissions: {{ contents: *wr }}, "
+                f"steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
+            "flow_job_permissions_merge_key_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"env:\n  M: &wmap {{ contents: write }}\n"
+                f"jobs:\n"
+                f"  pwn: {{ runs-on: ubuntu-24.04, permissions: {{ <<: *wmap }}, "
+                f"steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
             "persist_credentials_under_env": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
                 f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
@@ -2855,6 +2918,34 @@ class TestWorkflowSecurity(unittest.TestCase):
                 "flow_steps_apostrophe_unpinned",
             }
         )
+        # These cases must fail on the permission rule itself, not because no
+        # step was found or for an unrelated reason.
+        cases_needing_write_guard_error = frozenset(
+            {
+                "anchored_flow_job_write_rejected",
+                "tagged_flow_job_write_rejected",
+                "flow_job_merge_key_write",
+                "flow_job_permissions_alias_write",
+                "flow_job_permissions_alias_value_write",
+                "flow_job_permissions_merge_key_write",
+                "perm_block_merge_key_oidc_rejected",
+                "perm_flow_merge_key_oidc_rejected",
+                "perm_block_alias_value_rejected",
+                "oidc_release_event_only_guard_rejected",
+                "oidc_release_action_only_guard_rejected",
+                "oidc_release_guard_mixed_template_rejected",
+                "oidc_release_guard_other_action_rejected",
+                "oidc_non_release_event_guard_rejected",
+                "oidc_multiline_if_or_true_rejected",
+            }
+        )
+        cases_needing_environment_error = frozenset(
+            {name for name in invalid_cases if name.startswith("oidc_env_")}
+            | {
+                "oidc_id_token_write_missing_environment",
+                "flow_oidc_job_dynamic_environment_rejected",
+            }
+        )
 
         for vname, validator in validators:
             for case_name, content in valid_cases.items():
@@ -2875,6 +2966,19 @@ class TestWorkflowSecurity(unittest.TestCase):
                             any("uses unpinned action" in e for e in errs),
                             f"{vname} rejected {case_name} for another reason: {errs}",
                         )
+                    if case_name in cases_needing_write_guard_error:
+                        self.assertTrue(
+                            any("without a main-branch push guard" in e for e in errs),
+                            f"{vname} rejected {case_name} for another reason: {errs}",
+                        )
+                    if case_name in cases_needing_environment_error:
+                        self.assertTrue(
+                            any(
+                                "without declaring a protected environment" in e
+                                for e in errs
+                            ),
+                            f"{vname} rejected {case_name} for another reason: {errs}",
+                        )
 
         # Direct fallback check: a job whose body is a YAML alias (`b: *base`) fails closed.
         alias_meta = _extract_job_metadata_fallback(
@@ -2888,6 +2992,89 @@ class TestWorkflowSecurity(unittest.TestCase):
         alias_by_name = {row[0]: row for row in alias_meta}
         self.assertTrue(alias_by_name["b"][2])
         self.assertFalse(alias_by_name["b"][3])
+
+    @unittest.skipUnless(
+        (_WORKFLOWS_DIR / "publish-pypi.yaml").is_file(),
+        "publish-pypi.yaml is not present in this distribution",
+    )
+    def test_publish_workflow_keeps_oidc_out_of_the_build_job(self) -> None:
+        text = (_WORKFLOWS_DIR / "publish-pypi.yaml").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        job_lines: dict[str, List[str]] = {}
+        current: Optional[str] = None
+        for line in lines[lines.index("jobs:") + 1 :]:
+            match = re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)
+            if match:
+                current = match.group(1)
+                job_lines[current] = []
+            elif current is not None:
+                job_lines[current].append(line)
+        self.assertEqual(set(job_lines), {"build-and-verify", "publish-pypi"})
+        build = job_lines["build-and-verify"]
+        publish = job_lines["publish-pypi"]
+
+        # The job that checks out, builds and installs code gets no OIDC token
+        # and no deployment environment, checks main ancestry, pins build tools,
+        # and rejects draft/prerelease releases.
+        build_keys = [ln.split(":", 1)[0].strip() for ln in build if ln[4:5].isalpha()]
+        self.assertNotIn("permissions", build_keys)
+        self.assertNotIn("environment", build_keys)
+        self.assertFalse(any("id-token" in ln for ln in build))
+        for expected_build in (
+            "    if: github.event.release.draft == false && github.event.release.prerelease == false",
+            "          fetch-depth: 0",
+            '        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main',
+            "          PIP_CONSTRAINT: .github/release-constraints.txt",
+            "          path: dist/",
+            "          retention-days: 7",
+        ):
+            self.assertIn(expected_build, build)
+
+        # Verify release-constraints.txt exists and pins exact toolchain versions.
+        rel_constraints = _REPO_ROOT / ".github" / "release-constraints.txt"
+        self.assertTrue(rel_constraints.is_file())
+        pin_lines = [
+            ln.strip()
+            for ln in rel_constraints.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        pinned_pkgs = {
+            ln.split("==", 1)[0].strip().lower(): ln.split("==", 1)[1].strip()
+            for ln in pin_lines
+            if "==" in ln
+        }
+        self.assertEqual(len(pinned_pkgs), len(pin_lines))
+        for pkg in ("pip", "build", "twine", "setuptools"):
+            self.assertIn(pkg, pinned_pkgs)
+            self.assertRegex(pinned_pkgs[pkg], r"^\d+(?:\.\d+)+$")
+
+        # The publish job only downloads the verified dists and uploads them.
+        for expected in (
+            "    needs: [build-and-verify]",
+            "    if: github.event_name == 'release' && github.event.action == 'published' "
+            "&& github.event.release.draft == false && github.event.release.prerelease == false",
+            "    environment:",
+            "      name: pypi",
+            "    permissions:",
+            "      id-token: write",
+            "          attestations: true",
+        ):
+            self.assertIn(expected, publish)
+        publish_steps = [
+            _parse_step_fields(item_lines, item_indent)
+            for _, item_indent, item_lines in _split_step_blocks(publish)
+        ]
+        self.assertEqual(
+            [uses.rsplit("@", 1)[0] if uses else None for uses, _, _ in publish_steps],
+            ["actions/download-artifact", "pypa/gh-action-pypi-publish"],
+        )
+        self.assertEqual([run for _, _, runs in publish_steps for run in runs], [])
+
+        # Tag names are release-controlled: they reach scripts only through env.
+        for _, item_indent, item_lines in _split_step_blocks(lines):
+            for run_text in _parse_step_fields(item_lines, item_indent)[2]:
+                self.assertNotIn("${{", run_text)
+        self.assertIn("  cancel-in-progress: false", lines)
 
 
 if __name__ == "__main__":
