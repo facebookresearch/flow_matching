@@ -323,7 +323,8 @@ class ConditionalFlowMatchingLoss(_Loss):
             )
 
         if (
-            resolved_weight == "velocity_equivalent"
+            isinstance(resolved_weight, str)
+            and resolved_weight == "velocity_equivalent"
             and prediction_type != "velocity"
             and path is None
         ):
@@ -331,7 +332,11 @@ class ConditionalFlowMatchingLoss(_Loss):
                 "loss_weight='velocity_equivalent' with prediction_type="
                 f"{prediction_type!r} requires an AffineProbPath instance."
             )
-        if resolved_weight == "min_snr" and path is None:
+        if (
+            isinstance(resolved_weight, str)
+            and resolved_weight == "min_snr"
+            and path is None
+        ):
             raise ValueError(
                 "loss_weight='min_snr' requires an AffineProbPath instance."
             )
