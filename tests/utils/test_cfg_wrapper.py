@@ -1610,6 +1610,11 @@ class TestCFGModelWrapper(unittest.TestCase):
             "batched_extras=('aux',)",
         ):
             self.assertIn(frag, rep)
+        rep_default = repr(
+            CFGModelWrapper(_CountingConditionalModel(dim=2), uncond_kwargs={"y": None})
+        )
+        self.assertNotIn("guidance_interval", rep_default)
+        self.assertNotIn("batched", rep_default)
 
     def test_log_prob_forward_ad_ddp_buffer_order_and_flush_denormal_safety(
         self,
@@ -1728,6 +1733,165 @@ class TestCFGModelWrapper(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
+
+    def test_log_prob_zero_placeholder_ftz_compile_trace_and_uncond_only_grad(
+        self,
+    ) -> None:
+        import platform
+        import subprocess
+        import sys
+
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+        from torch.autograd import forward_ad
+
+        # Oracle: an exact float32 zero takes the placeholder log(2**-149), so with
+        # u = [0, 1], c = [c0, 1] and w = 1.5 token 0 gets
+        # sigmoid(-0.5 * log(2**-149) + 1.5 * log(c0)) (about 0.46 for c0 = 1e-15).
+        pc = torch.tensor([[1e-15, 1.0]])
+        pu = torch.tensor([[0.0, 1.0]])
+        g0 = -0.5 * math.log(2.0**-149) + 1.5 * math.log(float(pc[0, 0]))
+        p0 = 1.0 / (1.0 + math.exp(-g0))
+        expected = torch.tensor([[p0, 1.0 - p0]])
+        torch.testing.assert_close(
+            _blend_cfg(pc, pu, 1.5, "log_prob"), expected, rtol=1e-5, atol=0.0
+        )
+
+        # Compiled CPU graphs take the flush-to-zero-safe branch: same values, and
+        # finite gradients at the exact zero.
+        try:
+            torch._dynamo.reset()
+            comp = torch.compile(
+                lambda cc, uu: _blend_cfg(cc, uu, 1.5, "log_prob"),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            torch.testing.assert_close(comp(pc, pu), expected, rtol=1e-5, atol=0.0)
+            # Exact zeros on both sides (row 1 has a masked cond zero).
+            pc2 = torch.tensor([[1e-15, 1.0], [0.0, 1.0]])
+            pu2 = torch.tensor([[0.0, 1.0], [0.5, 0.5]])
+            sel = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+            a_c, b_c = pc2.clone().requires_grad_(), pu2.clone().requires_grad_()
+            a_e, b_e = pc2.clone().requires_grad_(), pu2.clone().requires_grad_()
+            grads_c = torch.autograd.grad((comp(a_c, b_c) * sel).sum(), (a_c, b_c))
+            grads_e = torch.autograd.grad(
+                (_blend_cfg(a_e, b_e, 1.5, "log_prob") * sel).sum(), (a_e, b_e)
+            )
+            for g_c, g_e in zip(grads_c, grads_e):
+                self.assertTrue(torch.isfinite(g_c).all().item())
+                torch.testing.assert_close(g_c, g_e, rtol=1e-5, atol=1e-12)
+        finally:
+            torch._dynamo.reset()
+
+        # Only the uncond probabilities require grad: the subnormal entry still gets
+        # no gradient (hand-computed: [0, -0.25]).
+        c_s = torch.tensor([[1e-20, 1.0]])
+        u_s = torch.tensor([[1e-40, 1.0]], requires_grad=True)
+        (g_u,) = torch.autograd.grad(_blend_cfg(c_s, u_s, 2.0, "log_prob")[0, 1], u_s)
+        torch.testing.assert_close(
+            g_u, torch.tensor([[0.0, -0.25]]), rtol=1e-5, atol=0.0
+        )
+
+        # A torch.jit.trace recorded under no_grad keeps the zero-gradient rule.
+        jit_trace = getattr(torch.jit, "trace", None)
+        if callable(jit_trace):
+
+            class _Blend(nn.Module):
+                def forward(self, cc: Tensor, uu: Tensor) -> Tensor:
+                    return _blend_cfg(cc, uu, 2.0, "log_prob")
+
+            with torch.no_grad():
+                traced = jit_trace(_Blend(), (c_s, u_s.detach()), check_trace=False)
+            u_t = u_s.detach().clone().requires_grad_()
+            (g_t,) = torch.autograd.grad(traced(c_s, u_t)[0, 1], u_t)
+            torch.testing.assert_close(
+                g_t, torch.tensor([[0.0, -0.25]]), rtol=1e-5, atol=0.0
+            )
+
+        # torch.compile falls back to eager for forward-AD dual inputs on PyTorch
+        # versions that refuse them; no separately compiled helper may drop the
+        # tangent of a dual uncond input that follows a plain cond input.
+        calls = []
+
+        def _primal_only(gm: Any, example_inputs: Any) -> Any:
+            calls.append(1)
+
+            def run(*args: Any) -> Any:
+                return gm(
+                    *(
+                        forward_ad.unpack_dual(a).primal if isinstance(a, Tensor) else a
+                        for a in args
+                    )
+                )
+
+            return run
+
+        try:
+            torch._dynamo.reset()
+            with forward_ad.dual_level():
+                probe = torch.compile(lambda v: v * 2.0, backend=_primal_only)
+                probe(forward_ad.make_dual(torch.ones(2), torch.ones(2)))
+                refuses_duals = not calls
+                if refuses_duals:
+                    torch._dynamo.reset()
+                    comp_d = torch.compile(
+                        lambda cc, uu: _blend_cfg(cc, uu, 2.0, "log_prob"),
+                        backend=_primal_only,
+                    )
+                    d_u = torch.tensor([[1.0, -1.0]])
+                    u_o = torch.tensor([[0.3, 0.7]])
+                    c_o = torch.tensor([[0.2, 0.8]])
+                    out_d = comp_d(c_o, forward_ad.make_dual(u_o, d_u))
+                    tan_c = forward_ad.unpack_dual(out_d).tangent
+                    out_e = _blend_cfg(
+                        c_o, forward_ad.make_dual(u_o, d_u), 2.0, "log_prob"
+                    )
+                    tan_e = forward_ad.unpack_dual(out_e).tangent
+                    self.assertIsNotNone(tan_c)
+                    torch.testing.assert_close(tan_c, tan_e, rtol=1e-6, atol=1e-7)
+        finally:
+            torch._dynamo.reset()
+
+        # Flush-to-zero (isolated subprocess): eager, a compiled graph warmed up without
+        # it, and a jit.trace recorded without it all keep the placeholder value.
+        ftz_script = (
+            "import math, torch\n"
+            "from flow_matching.utils.cfg_wrapper import _blend_cfg\n"
+            "pc = torch.tensor([[1e-15, 1.0]]); pu = torch.tensor([[0.0, 1.0]])\n"
+            "g0 = -0.5 * math.log(2.0**-149) + 1.5 * math.log(float(pc[0, 0]))\n"
+            "p0 = 1.0 / (1.0 + math.exp(-g0))\n"
+            "exp = torch.tensor([[p0, 1.0 - p0]])\n"
+            "f = lambda c, u: _blend_cfg(c, u, 1.5, 'log_prob')\n"
+            "comp = torch.compile(f, backend='aot_eager', fullgraph=True)\n"
+            "comp(pc, pu)\n"
+            "traced = None\n"
+            "if hasattr(torch.jit, 'trace'):\n"
+            "    class B(torch.nn.Module):\n"
+            "        def forward(self, c, u):\n"
+            "            return f(c, u)\n"
+            "    traced = torch.jit.trace(B(), (pc, pu), check_trace=False)\n"
+            "ok = torch.set_flush_denormal(True)\n"
+            "print('ftz', ok)\n"
+            "if ok:\n"
+            "    outs = [f(pc, pu), comp(pc, pu)] + ([traced(pc, pu)] if traced else [])\n"
+            "    for out in outs:\n"
+            "        torch.testing.assert_close(out, exp, rtol=1e-5, atol=0.0)\n"
+            "    pc2 = torch.tensor([[1e-15, 1.0], [0.0, 1.0]])\n"
+            "    pu2 = torch.tensor([[0.0, 1.0], [0.5, 0.5]])\n"
+            "    a = pc2.clone().requires_grad_(); b = pu2.clone().requires_grad_()\n"
+            "    grads = torch.autograd.grad(f(a, b)[:, 0].sum(), (a, b))\n"
+            "    assert all(torch.isfinite(g).all() for g in grads), grads\n"
+            "    torch.set_flush_denormal(False)\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", ftz_script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            self.assertIn("ftz True", res.stdout)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 
 import torch
 from torch import nn, Tensor
@@ -20,6 +20,7 @@ _RESERVED_CFG_KEYS = frozenset(("x", "t", "guidance_scale"))
 _IS_BATCHED_TENSOR = getattr(
     getattr(torch._C, "_functorch", None), "is_batchedtensor", None
 )
+_JIT_IS_TRACING: Optional[Callable[[], bool]] = getattr(torch.jit, "is_tracing", None)
 
 
 def _is_finite_real(val: float) -> bool:
@@ -62,38 +63,26 @@ def _cpu_flushes_denormals() -> bool:
     return (2.0**-1022) * 0.5 == 0.0
 
 
-def _log_prob_entry(
-    u_acc: Tensor, in_dtype: torch.dtype, acc_dtype: torch.dtype, tiny: float
-) -> Tensor:
-    """Compute ``log(u_acc)`` clamping exact zeros to ``in_dtype``'s underflow floor.
+def _log_prob_floor(
+    in_dtype: torch.dtype, acc_dtype: torch.dtype
+) -> Tuple[float, float]:
+    """Return the smallest positive value of ``in_dtype`` and its natural log.
 
-    Under IEEE-754 arithmetic, ``u_acc.clamp_min(floor)`` preserves exact logs for
-    all positive (including subnormal) probabilities in 2 ATen ops. When CPU
-    flush-to-zero (``torch.set_flush_denormal(True)``) would flush a subnormal
-    ``floor < tiny`` to ``0.0``, substitutes the finite log placeholder
-    ``log(tiny) + log(eps)`` on ``u_acc <= 0.0`` with a normal log operand.
+    Non-floating ``in_dtype`` uses ``acc_dtype``. The log is computed in Python, so
+    it stays finite when CPU flush-to-zero would turn the subnormal value into 0.
     """
-    eff_dtype = in_dtype if in_dtype.is_floating_point else acc_dtype
-    finfo = torch.finfo(eff_dtype)
+    finfo = torch.finfo(in_dtype if in_dtype.is_floating_point else acc_dtype)
     floor = float(finfo.tiny) * float(finfo.eps)
-    if (
-        floor < tiny
-        and u_acc.device.type == "cpu"
-        and (_is_compiling() or _cpu_flushes_denormals())
-    ):
-        log_floor = math.log(float(finfo.tiny)) + math.log(float(finfo.eps))
-        safe = torch.where(u_acc <= 0.0, u_acc.new_ones(()), u_acc)
-        return torch.where(u_acc <= 0.0, u_acc.new_full((), log_floor), torch.log(safe))
-    return torch.log(u_acc.clamp_min(floor))
+    return floor, math.log(float(finfo.tiny)) + math.log(float(finfo.eps))
 
 
 def _needs_log_prob_subnormal_detach(uc: Tensor, uu: Tensor) -> bool:
     """Return True when reverse- or forward-mode AD may differentiate through ``log``."""
     if uc.requires_grad or uu.requires_grad:
         return True
-    if _is_compiling():
-        # Always preserve detach in compiled graphs (fused by Inductor; also
-        # protects compiled forward-mode AD run inside torch.no_grad()).
+    if _is_compiling() or (_JIT_IS_TRACING is not None and _JIT_IS_TRACING()):
+        # Compiled and traced graphs are replayed later, possibly under autograd or
+        # forward AD (also inside torch.no_grad()): keep the detach (Inductor fuses it).
         return True
     # Check functorch wrappers BEFORE unpack_dual: jvp(vmap(...)) passes a
     # BatchedTensor for which aten::_unpack_dual has no batching rule.
@@ -154,8 +143,35 @@ def _blend_cfg(
         # (including subnormal) probability keeps its exact log, NaNs propagate,
         # and an exact zero (an underflowed value, e.g. float16 softmax < 2^-25)
         # never ranks above a positive entry or hijacks guided mass (FTZ-safe).
-        log_c = _log_prob_entry(uc, u_cond.dtype, acc_dtype, tiny)
-        log_u = _log_prob_entry(uu, u_uncond.dtype, acc_dtype, tiny)
+        # The tensor ops stay in this frame: torch.compile would compile a helper
+        # on its own after a forward-AD graph break and reuse it for dual inputs.
+        floor_c, log_floor_c = _log_prob_floor(u_cond.dtype, acc_dtype)
+        floor_u, log_floor_u = _log_prob_floor(u_uncond.dtype, acc_dtype)
+        # CPU flush-to-zero turns a subnormal floor into 0.0; compiled and traced
+        # graphs may be replayed in that mode, so they use the log-space placeholder.
+        ftz_safe = uc.device.type == "cpu" and (
+            _is_compiling()
+            or (_JIT_IS_TRACING is not None and _JIT_IS_TRACING())
+            or _cpu_flushes_denormals()
+        )
+        if ftz_safe and floor_c < tiny:
+            zc = uc <= 0.0
+            log_c = torch.where(
+                zc,
+                uc.new_full((), log_floor_c),
+                torch.log(torch.where(zc, uc.new_ones(()), uc)),
+            )
+        else:
+            log_c = torch.log(uc.clamp_min(floor_c))
+        if ftz_safe and floor_u < tiny:
+            zu = uu <= 0.0
+            log_u = torch.where(
+                zu,
+                uu.new_full((), log_floor_u),
+                torch.log(torch.where(zu, uu.new_ones(()), uu)),
+            )
+        else:
+            log_u = torch.log(uu.clamp_min(floor_u))
         if _needs_log_prob_subnormal_detach(uc, uu):
             # 1 / p overflows float32 backward/forward AD below finfo.tiny.
             log_c = torch.where(uc >= tiny, log_c, log_c.detach())
