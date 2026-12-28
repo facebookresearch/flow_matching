@@ -2201,7 +2201,7 @@ class TestManifoldNumerics(unittest.TestCase):
     def test_sphere_projx_int_complex_logmap_empty_gv_precision_overrides_and_nonfinite_isolation(
         self,
     ) -> None:
-        """Verify Sphere projx int/complex, logmap broadcast empty dim, half-endpoint gv accuracy, 2nd-order Taylor, overrides, and sibling grad isolation."""
+        """Verify Sphere projx int/complex, logmap broadcast empty dim, half-endpoint gv accuracy, 2nd-order AD, overrides, and sibling grad isolation."""
         sp = Sphere()
         # 1. projx promotes integers (incl. D=0) and rejects complex tensors
         torch.testing.assert_close(
@@ -2240,7 +2240,7 @@ class TestManifoldNumerics(unittest.TestCase):
             torch.testing.assert_close(xt_got, xt_ref.float(), rtol=0.0, atol=1e-5)
             torch.testing.assert_close(dxt_got, dxt_ref.float(), rtol=0.0, atol=1e-5)
 
-        # 4. fp32 2nd-order geodesic derivative near theta=2e-4 avoids 1/theta^3 cancellation
+        # 4. Regression check for fp32 2nd-order geodesic derivative near theta=2e-4
         x0_s = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
         x1_s = torch.tensor(
             [[math.cos(2e-4), math.sin(2e-4), 0.0]], dtype=torch.float32

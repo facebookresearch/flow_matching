@@ -31,6 +31,7 @@ class FlatTorus(Manifold):
 
     _has_instance_expmap: bool = False
     _has_instance_logmap: bool = False
+    _has_instance_dist: bool = False
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
@@ -38,6 +39,8 @@ class FlatTorus(Manifold):
             object.__setattr__(self, "_has_instance_expmap", True)
         elif name == "logmap":
             object.__setattr__(self, "_has_instance_logmap", True)
+        elif name == "dist":
+            object.__setattr__(self, "_has_instance_dist", True)
 
     def __delattr__(self, name: str) -> None:
         super().__delattr__(name)
@@ -45,6 +48,8 @@ class FlatTorus(Manifold):
             object.__delattr__(self, "_has_instance_expmap")
         elif name == "logmap" and "_has_instance_logmap" in self.__dict__:
             object.__delattr__(self, "_has_instance_logmap")
+        elif name == "dist" and "_has_instance_dist" in self.__dict__:
+            object.__delattr__(self, "_has_instance_dist")
 
     @staticmethod
     @_mark_dynamo_constant
@@ -61,7 +66,7 @@ class FlatTorus(Manifold):
         two_pi = 2.0 * math.pi
         v_det = v.detach()
         is_fin = torch.isfinite(v_det)
-        is_big = is_fin & (v_det.abs() > 1e3)
+        is_big = is_fin & (v_det.abs() > 4.0 * math.pi)
         safe_big = torch.where(is_big, v, v.new_zeros(()))
         ang = torch.atan2(torch.sin(safe_big), torch.cos(safe_big))
         rem_big = torch.where(ang < 0.0, ang + two_pi, ang)
@@ -76,7 +81,7 @@ class FlatTorus(Manifold):
     def _wrap_int_exact_f64(val: Tensor) -> Tensor:
         two_pi = 2.0 * math.pi
         hi, lo = _split_int_exact(val)
-        return (FlatTorus._wrap_f64_exact(hi) + (lo % two_pi)) % two_pi
+        return (FlatTorus._wrap_f64_exact(hi) + FlatTorus._wrap_f64_exact(lo)) % two_pi
 
     @staticmethod
     def _wrap_to_half_open(val: Tensor) -> Tensor:
@@ -118,11 +123,9 @@ class FlatTorus(Manifold):
                     x.to(dtype=torch.float32) + u.to(dtype=torch.float32)
                 )
                 return self._wrap_to_half_open(wrapped.to(dtype=out_dtype))
-            # Split integer operands into exact (hi, lo) float64 parts before
-            # adding so 64-bit integer low bits are preserved across expmap.
-            # When hi parts cancel (Sterbenz-exact, e.g. int64(2**50) + (-2**50)),
-            # add hi first before wrapping; otherwise reduce both sides with the
-            # same exact Payne-Hanek helper so large angles never mismatch on 2*pi.
+            # Split integer operands into exact (hi, lo) float64 parts and reduce
+            # each part with the same exact helper before adding, so 64-bit integer
+            # low bits are kept and large angles never mismatch on 2*pi.
             two_pi = 2.0 * math.pi
             x_hi, x_lo = (
                 _split_int_exact(x)
@@ -134,18 +137,12 @@ class FlatTorus(Manifold):
                 if not u.is_floating_point()
                 else (u.to(dtype=torch.float64), u.new_zeros((), dtype=torch.float64))
             )
-            hi_sum = x_hi + u_hi
-            can_cancel = torch.isfinite(hi_sum.detach()) & (
-                hi_sum.detach().abs()
-                <= 0.5 * torch.maximum(x_hi.detach().abs(), u_hi.detach().abs())
+            r = (
+                self._wrap_f64_exact(x_hi)
+                + self._wrap_f64_exact(u_hi)
+                + self._wrap_f64_exact(x_lo + u_lo)
             )
-            r_cancel = self._wrap_f64_exact(hi_sum) + x_lo + u_lo
-            r_sep = (
-                self._wrap_f64_exact(x_hi) + self._wrap_f64_exact(u_hi) + x_lo + u_lo
-            )
-            wrapped = self._wrap_to_half_open(
-                torch.where(can_cancel, r_cancel, r_sep) % two_pi
-            )
+            wrapped = self._wrap_to_half_open(r % two_pi)
             return (
                 wrapped
                 if out_dtype == torch.float64

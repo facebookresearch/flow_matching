@@ -104,6 +104,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
     _has_instance_eps: bool = False
     _has_instance_expmap: bool = False
     _has_instance_logmap: bool = False
+    _has_instance_dist: bool = False
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
@@ -111,6 +112,8 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             object.__setattr__(self, "_has_instance_expmap", True)
         elif name == "logmap":
             object.__setattr__(self, "_has_instance_logmap", True)
+        elif name == "dist":
+            object.__setattr__(self, "_has_instance_dist", True)
 
     def __delattr__(self, name: str) -> None:
         super().__delattr__(name)
@@ -118,6 +121,8 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             object.__delattr__(self, "_has_instance_expmap")
         elif name == "logmap" and "_has_instance_logmap" in self.__dict__:
             object.__delattr__(self, "_has_instance_logmap")
+        elif name == "dist" and "_has_instance_dist" in self.__dict__:
+            object.__delattr__(self, "_has_instance_dist")
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -399,8 +404,9 @@ class Sphere(_TrackedOverrideMixin, Manifold):
                 )
             dot32 = (x32 * u32).sum(dim=-1, keepdim=True)
             # Propagate any non-finite dot (+inf/-inf/NaN) to all-NaN across the row
-            # without full-size masks so eager no_grad matches grad/compile/vmap/make_fx.
-            dot32 = dot32 + (dot32 - dot32)
+            # in a single fused kernel (inf + 0 * inf = NaN) without full-size masks
+            # so eager no_grad matches grad/compile/vmap/make_fx.
+            dot32 = torch.add(dot32, dot32, alpha=0.0)
             return (u32 - dot32 * x32).to(dtype=torch.float16)
         if x.device.type != "mps" and out_dtype in (torch.bfloat16, torch.float32):
             x32 = x if x.dtype == torch.float32 else x.to(dtype=torch.float32)
@@ -417,7 +423,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
                     dtype=out_dtype
                 )
             dot64 = (x32 * u32).sum(dim=-1, keepdim=True, dtype=torch.float64)
-            dot64 = dot64 + (dot64 - dot64)
+            dot64 = torch.add(dot64, dot64, alpha=0.0)
             if (
                 x32.device.type == "cuda"
                 and not _is_compiling()
@@ -445,7 +451,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
                 res = su - safe_dot * sx
                 return torch.where(bad_dot, res.new_full((), float("nan")), res)
             dot64 = (x64 * u64).sum(dim=-1, keepdim=True)
-            dot64 = dot64 + (dot64 - dot64)
+            dot64 = torch.add(dot64, dot64, alpha=0.0)
             return u64 - dot64 * x64
         # MPS bfloat16/float32 fallback (MPS has no float64): power-of-2 scaling on overflowing rows.
         x_acc = x.to(dtype=out_dtype)
@@ -471,7 +477,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         safe_su = torch.where(need_scale, pow2_d, u_acc.new_ones(()))
         u_s = u_acc / safe_su
         dot_s = (x_acc * u_s).sum(dim=-1, keepdim=True)
-        dot_s = dot_s + (dot_s - dot_s)
+        dot_s = torch.add(dot_s, dot_s, alpha=0.0)
         return (u_s - dot_s * x_acc) * safe_su
 
     @staticmethod

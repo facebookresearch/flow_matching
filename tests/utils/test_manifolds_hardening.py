@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import types
 import unittest
 
 import torch
@@ -215,6 +216,7 @@ class TestManifoldsHardening(unittest.TestCase):
             finally:
                 torch._dynamo.reset()
             del factor.dist
+            self.assertFalse(ProductManifold._uses_custom_dist(factor))
             torch.testing.assert_close(
                 pm.dist(x, x), torch.tensor([0.0]), rtol=1e-6, atol=1e-6
             )
@@ -328,6 +330,66 @@ class TestManifoldsHardening(unittest.TestCase):
         )
         self.assertEqual(xt0.dtype, torch.float64)
         self.assertEqual(dxt0.dtype, torch.float64)
+
+    def test_flat_torus_integer_and_mixed_wrap_match_exact_values(self) -> None:
+        """Integer and mixed int64/float64 FlatTorus wraps match exact (x + u) mod 2*pi."""
+        m = FlatTorus()
+        # Expected: exact rational x + u reduced mod 2*pi with 80-digit arithmetic.
+        cases = [
+            (2**53 - 1, -(2.0**54), 1.1276428765770465),
+            (2**60 + 1, 0.25, 5.37186531403986),
+            (2**62 - 7, 1.0, 4.204275948979851),
+            (-(2**61) - 5, 2.0**40 + 0.375, 3.2569826825372523),
+            # A plain % two_pi reduction of parts in (4 * pi, 1e3] is off by up to 54 eps * 2 * pi.
+            (-1547787449115620435, 1000.0, 0.48719099140158123),
+            # An unreduced low-part sum is off by up to 220 eps * 2 * pi.
+            (2**56 - 1, 1e-08, 0.8284129189223878),
+        ]
+        x = torch.tensor([c[0] for c in cases], dtype=torch.int64)
+        u = torch.tensor([c[1] for c in cases], dtype=torch.float64)
+        expected = torch.tensor([c[2] for c in cases], dtype=torch.float64)
+        # 5e-15 is about 3.6 eps * 2 * pi; the exact reduction stays within 1.8 eps * 2 * pi.
+        torch.testing.assert_close(m.expmap(x, u), expected, rtol=0.0, atol=5e-15)
+        torch.testing.assert_close(m.expmap(u, x), expected, rtol=0.0, atol=5e-15)
+        p = m.projx(torch.tensor([2**62 + 3, -(2**61) - 5], dtype=torch.int64))
+        expected_p = torch.tensor(
+            [0.6379053346206781, 5.6058252934590405], dtype=p.dtype
+        )
+        torch.testing.assert_close(p, expected_p, rtol=0.0, atol=1e-6)
+
+    def test_product_manifold_methodtype_dist_override_eager_and_compiled(self) -> None:
+        """A types.MethodType instance dist override on a factor is used in eager and compiled mode."""
+
+        def _const(
+            self_m: object, x: torch.Tensor, y: torch.Tensor, *, keepdim: bool = False
+        ) -> torch.Tensor:
+            shape = (*x.shape[:-1], 1) if keepdim else x.shape[:-1]
+            return torch.full(shape, 7.0, dtype=x.dtype, device=x.device)
+
+        torch_mm = tuple(int(v) for v in torch.__version__.split("+")[0].split(".")[:2])
+        for factor in (Sphere(), Euclidean(), FlatTorus()):
+            factor.dist = types.MethodType(_const, factor)  # type: ignore[method-assign]
+            pm = ProductManifold((factor, 3), (Euclidean(), 2))
+            x = torch.zeros(2, 5)
+            x[:, 0] = 1.0
+            expected = torch.full((2,), 7.0)
+            torch.testing.assert_close(pm.dist(x, x), expected, rtol=0.0, atol=0.0)
+            if not isinstance(factor, Euclidean) or torch_mm >= (2, 4):
+                torch._dynamo.reset()
+                try:
+                    compiled = torch.compile(
+                        lambda a, b: pm.dist(a, b), fullgraph=True, backend="aot_eager"
+                    )
+                    torch.testing.assert_close(
+                        compiled(x, x), expected, rtol=0.0, atol=0.0
+                    )
+                finally:
+                    torch._dynamo.reset()
+            del factor.dist
+            self.assertFalse(ProductManifold._uses_custom_dist(factor))
+            torch.testing.assert_close(
+                pm.dist(x, x), torch.zeros(2), rtol=0.0, atol=0.0
+            )
 
 
 if __name__ == "__main__":
