@@ -66,6 +66,7 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             proxy_auth_val = "Basic " + base64.b64encode(
                 b"proxy-user:proxy-pass"
             ).decode("ascii")
+            unred_proxy_val = "Basic " + base64.b64encode(b"unred:pass").decode("ascii")
             req = urllib.request.Request(
                 "https://hub.example.org/ckpt.pth",
                 headers={
@@ -76,6 +77,7 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
                 },
             )
             req.timeout = 5  # type: ignore[attr-defined]
+            req.add_unredirected_header("Proxy-Authorization", unred_proxy_val)
             fp, read_calls = _make_redirect_response(
                 req.full_url,
                 302,
@@ -96,7 +98,7 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             self.assertEqual(read_calls, [])
             self.assertEqual(len(captured), 1)
             next_req = captured[0]
-            all_hdr_keys = {k.lower() for k in next_req.headers}
+            all_hdr_keys = {k.lower() for k, _ in next_req.header_items()}
             self.assertNotIn("proxy-authorization", all_hdr_keys)
             self.assertNotIn("authorization", all_hdr_keys)
             self.assertNotIn("cookie", all_hdr_keys)
