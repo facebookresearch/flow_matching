@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Any, Callable, cast, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -23,115 +23,91 @@ from flow_matching.solver.solver import Solver
 from flow_matching.solver.utils import _is_compiling
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
-_TORCH_MM = tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
+
+def _binary_exponent(z: Tensor) -> Tensor:
+    """Return integer binary exponent matching ``frexp(z)[1]`` with FakeTensor/Meta support on PyTorch 2.1.2+."""
+    a = z.detach().abs()
+    fin_pos = (a > 0.0) & torch.isfinite(a)
+    safe_a = torch.where(fin_pos, a, a.new_ones(()))
+    exp = torch.floor(torch.log2(safe_a)).to(dtype=torch.int64) + 1
+    max_e = 1024 if z.dtype == torch.float64 else 128
+    return torch.where(fin_pos, exp.clamp(max=max_e), torch.zeros_like(exp))
 
 
 def _mul_pow2(z: Tensor, exp: Tensor) -> Tensor:
-    """Multiply ``z`` by ``2**exp`` using detached split constant powers of two."""
-    e1 = torch.div(exp, 2, rounding_mode="trunc")
-    e2 = exp - e1
-    one = torch.ones(exp.shape, dtype=z.dtype, device=z.device)
-    s1 = torch.ldexp(one, e1.clamp(-10000, 10000).to(torch.int32))
-    s2 = torch.ldexp(one, e2.clamp(-10000, 10000).to(torch.int32))
-    return (z * s1) * s2
+    """Multiply ``z`` by ``2**exp`` via detached split powers of two (portable to PyTorch 2.1.2)."""
+    lim = 1020 if z.dtype == torch.float64 else 124
+    e1 = exp.clamp(-lim, lim)
+    rem = exp - e1
+    e2 = rem.clamp(-lim, lim)
+    e3 = (rem - e2).clamp(-lim, lim)
+    two = z.new_full((), 2.0)
+    return (
+        (z * torch.pow(two, e1.to(dtype=z.dtype)))
+        * torch.pow(two, e2.to(dtype=z.dtype))
+    ) * torch.pow(two, e3.to(dtype=z.dtype))
 
 
-def _extreme_poly_vel_pure(num: Tensor, t: Tensor, n: float) -> Tensor:
-    """Compute ``(n * num) / t`` via ``frexp``/``ldexp`` without intermediate overflow/underflow."""
-    m_n, e_n = math.frexp(n)
-    _, e_num = torch.frexp(num.detach())
-    _, e_t = torch.frexp(t.detach())
-    e_num64 = e_num.to(torch.int64)
-    e_t64 = e_t.to(torch.int64)
-    m_num = _mul_pow2(num, -e_num64)
-    m_t = _mul_pow2(t, -e_t64)
-    return _mul_pow2((m_n * m_num) / m_t, e_num64 + e_n - e_t64)
+def _extreme_poly_vel(x: Tensor, s: Tensor, t: Tensor, n: float) -> Tensor:
+    """Evaluate ``(n * (x + (1 - t**n) * s)) / t`` for extreme tiny ``n`` using plain ops.
 
-
-class _ExtremePolyVelFn(torch.autograd.Function):
-    """Exact overflow/underflow-free ``(n * num) / t`` with sibling-isolated VJPs."""
-
-    generate_vmap_rule = True
-
-    @staticmethod
-    def forward(num: Tensor, t: Tensor, n: float) -> Tensor:
-        return _extreme_poly_vel_pure(num, t, n)
-
-    @staticmethod
-    def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
-        num, t, n = inputs
-        ctx.save_for_backward(num, t)
-        ctx.n = n
-
-    @staticmethod
-    def backward(
-        ctx: Any, *grad_outputs: Tensor
-    ) -> Tuple[Optional[Tensor], Optional[Tensor], None]:
-        grad_out = grad_outputs[0]
-        num, t = ctx.saved_tensors
-        n: float = ctx.n
-        m_n, e_n = math.frexp(n)
-        _, e_g = torch.frexp(grad_out)
-        _, e_t = torch.frexp(t)
-        _, e_num = torch.frexp(num)
-        e_g64 = e_g.to(torch.int64)
-        e_t64 = e_t.to(torch.int64)
-        e_num64 = e_num.to(torch.int64)
-        m_g = _mul_pow2(grad_out, -e_g64)
-        m_t = _mul_pow2(t, -e_t64)
-        m_num = _mul_pow2(num, -e_num64)
-        g_zero = grad_out == 0
-
-        # Keep grad_out * safe_coeff when grad_out == 0 so stationary Hessians preserve
-        # d(grad_num)/d(grad_out) = n / t while preventing 0 * inf = NaN sibling poisoning.
-        coeff_num = _mul_pow2(m_n / m_t, e_n - e_t64)
-        safe_cnum = torch.where(g_zero & (~torch.isfinite(coeff_num)), 0.0, coeff_num)
-        grad_num = torch.where(
-            g_zero,
-            grad_out * safe_cnum,
-            _mul_pow2((m_g * m_n) / m_t, e_g64 + e_n - e_t64),
-        )
-
-        gt_e = e_g64 + e_n + e_num64 - 2 * e_t64
-        coeff_t = _mul_pow2(-(m_n * m_num) / (m_t * m_t), e_n + e_num64 - 2 * e_t64)
-        safe_ct = torch.where(g_zero & (~torch.isfinite(coeff_t)), 0.0, coeff_t)
-        # Only zero num == 0 when split powers in gt_e would overflow (0 * inf -> NaN),
-        # preserving mixed derivatives d^2 v / (dx dt) = -n / t^2 at x = 0.
-        max_split_exp = 2046 if num.dtype == torch.float64 else 254
-        zero_num = (num == 0) & torch.isfinite(t) & (gt_e > max_split_exp)
-        grad_t = torch.where(
-            zero_num,
-            0.0,
-            torch.where(
-                g_zero,
-                grad_out * safe_ct,
-                _mul_pow2(-((m_g * (m_n * m_num)) / (m_t * m_t)), gt_e),
-            ),
-        )
-        return grad_num, grad_t, None
-
-
-def _extreme_poly_vel(num: Tensor, t: Tensor, n: float) -> Tensor:
-    """Evaluate ``(n * num) / t`` for extreme tiny ``n`` (``n * scale < 1``)."""
-    orig_dtype = num.dtype
-    widen = orig_dtype == torch.float32 and num.device.type != "mps"
-    num_w = num.to(dtype=torch.float64) if widen else num
+    Splits extreme-``n`` rows into three exponent-scaled plain-op regimes (middle
+    scaled quotient, tiny-``t`` deferred-``n`` quotient, and overflow/low-``v``
+    pre-ratio) with no custom ``autograd.Function`` or ``torch.ldexp``, so eager
+    autograd, functorch (``grad``, ``jacrev``, ``vjp``, ``jvp``, ``vmap``),
+    ``make_fx``, ``jit.trace``, and ``torch.compile`` share one identical path
+    across PyTorch ``2.1.2–2.16``.
+    """
+    orig_dtype = x.dtype
+    widen = orig_dtype == torch.float32 and x.device.type != "mps"
+    x_w = x.to(dtype=torch.float64) if widen else x
+    s_w = s.to(dtype=torch.float64) if widen else s
     t_w = t.to(dtype=torch.float64) if widen else t
-    num_b, t_b = torch.broadcast_tensors(num_w, t_w)
-    compiling = _is_compiling()
-    needs_rev = torch.is_grad_enabled() and (num_b.requires_grad or t_b.requires_grad)
-    if torch.jit.is_tracing() or (compiling and _TORCH_MM < (2, 4)) or not needs_rev:
-        out_w = _extreme_poly_vel_pure(num_b, t_b, n)
-    else:
-        has_dual = (
-            (not compiling and torch._C._are_functorch_transforms_active())
-            or torch.autograd.forward_ad.unpack_dual(num_b).tangent is not None
-            or torch.autograd.forward_ad.unpack_dual(t_b).tangent is not None
-        )
-        if has_dual:
-            out_w = _extreme_poly_vel_pure(num_b, t_b, n)
-        else:
-            out_w = cast(Tensor, _ExtremePolyVelFn.apply(num_b, t_b, n))
+    one_minus_t_pow = -torch.expm1(n * torch.log(t_w))
+    num, time = torch.broadcast_tensors(x_w + one_minus_t_pow * s_w, t_w)
+    m_n, e_n = math.frexp(n)
+    ex = _binary_exponent(num)
+    et = _binary_exponent(time)
+    ev = ex + e_n - et
+
+    is_f64 = num.dtype == torch.float64
+    ev_low = -768 if is_f64 else -96
+    et_tiny = -511 if is_f64 else -63
+    ev_hi = 1023 if is_f64 else 127
+    mid_cap = 500 if is_f64 else 60
+    floor_lim = 1020 if is_f64 else 124
+    tiny_lim = 996 if is_f64 else 120
+    ratio_lim = 447 if is_f64 else 55
+
+    zero_i = torch.zeros_like(ev)
+    zero_f = num.new_zeros(())
+    one_f = time.new_ones(())
+    n_m = torch.full_like(time, m_n)
+
+    low = (ev < ev_low) & (num != 0)
+    tiny = low & (et <= et_tiny)
+    ratio = (ev >= ev_hi) | (low & (~tiny))
+    mid = ~(tiny | ratio)
+
+    goal = (ev - mid_cap).clamp(-mid_cap, 0).maximum(-floor_lim - ev)
+    goal = torch.where(num == 0, zero_i, goal)
+    b = torch.where(mid, goal - et, zero_i)
+    num_m = _mul_pow2(torch.where(mid, num, zero_f), e_n + b) * m_n
+    den_m = _mul_pow2(torch.where(mid, time, one_f), b)
+    val_m = num_m / den_m
+
+    k = torch.div(ex - 2 * et - tiny_lim, 2, rounding_mode="floor").clamp_min(0)
+    k = torch.where(tiny, k, zero_i)
+    q = torch.where(tiny, num, zero_f) / _mul_pow2(torch.where(tiny, time, one_f), k)
+    val_t = q * _mul_pow2(n_m, e_n + k)
+
+    c = torch.where(low & (~tiny), zero_i, (-et - ratio_lim).clamp_min(0))
+    c = torch.where(ratio, c, zero_i)
+    time_r = torch.where(ratio, time, one_f)
+    coeff = _mul_pow2(n_m, e_n + c) / _mul_pow2(time_r, c)
+    val_r = coeff * torch.where(ratio, num, zero_f)
+
+    out_w = torch.where(ratio, val_r, torch.where(tiny, val_t, val_m))
     return out_w.to(dtype=orig_dtype) if widen else out_w
 
 
@@ -871,11 +847,9 @@ def score_to_velocity(
         if n * scale < 1.0:
             # For extreme tiny n (< 2^-63 in fp32 or < 2^-510 in fp64), t^n > 0.5 for
             # every representable positive t in (0, 1]; bypass t_safe.pow(n) (whose
-            # backward n * t^(n-1) overflows at subnormal t) and factor exponents via
-            # frexp/ldexp so v, d/dx, d/ds, and d/dt stay exact without overflow,
-            # underflow, or unselected-sibling NaN poisoning.
-            one_minus_t_pow = -torch.expm1(n * torch.log(t_safe))
-            vel_poly = _extreme_poly_vel(x + one_minus_t_pow * s, t_safe, n)
+            # backward n * t^(n-1) overflows at subnormal t) and factor n via plain
+            # power-of-two scaling on numerator and denominator.
+            vel_poly = _extreme_poly_vel(x, s, t_safe, n)
             vel_poly = torch.where(
                 is_zero, vel_poly.new_full((), float("nan")), vel_poly
             )

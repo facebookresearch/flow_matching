@@ -1998,10 +1998,120 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 rtol=1e-5,
                 atol=0.0,
             )
+        # Nonzero-score fp32 tiny-n preserves (1 - t^n) * s after widening to float64
+        v_nzs = score_to_velocity(
+            torch.tensor([[2.0**120]], dtype=torch.float32),
+            torch.zeros((1, 1), dtype=torch.float32),
+            torch.tensor([2.0**-126], dtype=torch.float32),
+            PolynomialConvexScheduler(n=2.0**-151),
+        )
+        torch.testing.assert_close(
+            v_nzs,
+            torch.tensor([[1.2120381e-15]], dtype=torch.float32),
+            rtol=1e-4,
+            atol=0.0,
+        )
         sched_ex = PolynomialConvexScheduler(n=2.0**-600)
+        sched_g64 = PolynomialConvexScheduler(n=2.0**-1074)
         x_ex = torch.tensor([[1.5]], dtype=torch.float64)
         s_ex = torch.zeros_like(x_ex)
         t_ex = torch.tensor([2.0**-600], dtype=torch.float64)
+        # func.grad / jacrev / vjp(2^100) at x = 2^1023, jvp at x = 2^-1074, vjp at n = g = 2^-1074
+        x_big = torch.tensor([[2.0**1023]], dtype=torch.float64)
+        dx_fg = torch.func.grad(
+            lambda xx: score_to_velocity(torch.zeros_like(xx), xx, t_ex, sched_ex).sum()
+        )(x_big)
+        dx_jr = torch.func.jacrev(
+            lambda xx: score_to_velocity(torch.zeros_like(xx), xx, t_ex, sched_ex).sum()
+        )(x_big)
+        torch.testing.assert_close(dx_fg, torch.ones_like(x_big), rtol=1e-6, atol=0.0)
+        torch.testing.assert_close(dx_jr, torch.ones_like(x_big), rtol=1e-6, atol=0.0)
+        vjp_big = torch.func.vjp(
+            lambda xx: score_to_velocity(torch.zeros_like(xx), xx, t_ex, sched_ex),
+            x_big,
+        )[1]
+        torch.testing.assert_close(
+            vjp_big(torch.full_like(x_big, 2.0**100))[0],
+            torch.full_like(x_big, 2.0**100),
+            rtol=1e-6,
+            atol=0.0,
+        )
+        x_min = torch.tensor([[2.0**-1074]], dtype=torch.float64)
+        jvp_min = torch.func.jvp(
+            lambda xx: score_to_velocity(torch.zeros_like(xx), xx, t_ex, sched_ex),
+            (x_min,),
+            (torch.ones_like(x_min),),
+        )[1]
+        torch.testing.assert_close(jvp_min, torch.ones_like(x_min), rtol=1e-6, atol=0.0)
+        vjp_t2 = torch.func.vjp(
+            lambda tt: score_to_velocity(
+                torch.zeros((1, 1), dtype=torch.float64),
+                torch.tensor([[2.0**487]], dtype=torch.float64),
+                tt,
+                sched_g64,
+            ),
+            torch.tensor([2.0**-538], dtype=torch.float64),
+        )[1]
+        torch.testing.assert_close(
+            vjp_t2(torch.full((1, 1), 2.0**-1074, dtype=torch.float64))[0],
+            torch.tensor([-(2.0**-585)], dtype=torch.float64),
+            rtol=1e-5,
+            atol=0.0,
+        )
+        # make_fx (real/fake/symbolic) traced under no_grad replayed with grad on both cases
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        for mode_fx in ("real", "fake", "symbolic"):
+            with torch.no_grad():
+                gm1 = make_fx(
+                    lambda xx, tt: score_to_velocity(
+                        torch.zeros_like(xx), xx, tt, sched_ex
+                    ),
+                    tracing_mode=mode_fx,
+                )(
+                    torch.ones((1, 1), dtype=torch.float64),
+                    torch.tensor([0.5], dtype=torch.float64),
+                )
+                gm2 = make_fx(
+                    lambda xx, tt: score_to_velocity(
+                        torch.zeros_like(xx), xx, tt, sched_g64
+                    ),
+                    tracing_mode=mode_fx,
+                )(
+                    torch.ones((1, 1), dtype=torch.float64),
+                    torch.tensor([0.5], dtype=torch.float64),
+                )
+            x1_r = x_big.clone().requires_grad_(True)
+            (gx1_r,) = torch.autograd.grad(gm1(x1_r, t_ex).sum(), (x1_r,))
+            torch.testing.assert_close(
+                gx1_r, torch.ones_like(x1_r), rtol=1e-6, atol=0.0
+            )
+            t2_r = torch.tensor([2.0**-538], dtype=torch.float64, requires_grad=True)
+            v2_r = gm2(torch.tensor([[2.0**487]], dtype=torch.float64), t2_r)
+            (gt2_r,) = torch.autograd.grad(
+                v2_r, (t2_r,), grad_outputs=torch.full_like(v2_r, 2.0**-1074)
+            )
+            torch.testing.assert_close(
+                gt2_r,
+                torch.tensor([-(2.0**-585)], dtype=torch.float64),
+                rtol=1e-5,
+                atol=0.0,
+            )
+        if hasattr(torch.jit, "trace"):
+            tr_ex = torch.jit.trace(
+                lambda xx, tt: score_to_velocity(
+                    torch.zeros_like(xx), xx, tt, sched_ex
+                ),
+                (
+                    torch.ones((1, 1), dtype=torch.float64),
+                    torch.tensor([0.5], dtype=torch.float64),
+                ),
+            )
+            x1_tr = x_big.clone().requires_grad_(True)
+            (gx1_tr,) = torch.autograd.grad(tr_ex(x1_tr, t_ex).sum(), (x1_tr,))
+            torch.testing.assert_close(
+                gx1_tr, torch.ones_like(x1_tr), rtol=1e-6, atol=0.0
+            )
         jvp_grad_ex = torch.func.jvp(
             lambda tt: torch.func.grad(
                 lambda xx: score_to_velocity(
@@ -2034,23 +2144,30 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
             jvp_t, torch.tensor([[-1.5]], dtype=torch.float64), rtol=1e-6, atol=0.0
         )
         try:
-            comp_jvp = torch.compile(
-                lambda xx, tt: torch.func.jvp(
-                    lambda a, b: score_to_velocity(torch.zeros_like(a), a, b, sched_ex),
-                    (xx, tt),
-                    (torch.ones_like(xx), tt),
-                )[1],
-                fullgraph=True,
-                backend="aot_eager",
+            torch_mm = tuple(
+                int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
             )
-            torch.testing.assert_close(
-                comp_jvp(
-                    x_ex.clone().requires_grad_(True), t_ex.clone().requires_grad_(True)
-                ),
-                torch.tensor([[-0.5]], dtype=torch.float64),
-                rtol=1e-6,
-                atol=0.0,
-            )
+            if torch_mm >= (2, 4):
+                comp_jvp = torch.compile(
+                    lambda xx, tt: torch.func.jvp(
+                        lambda a, b: score_to_velocity(
+                            torch.zeros_like(a), a, b, sched_ex
+                        ),
+                        (xx, tt),
+                        (torch.ones_like(xx), tt),
+                    )[1],
+                    fullgraph=True,
+                    backend="aot_eager",
+                )
+                torch.testing.assert_close(
+                    comp_jvp(
+                        x_ex.clone().requires_grad_(True),
+                        t_ex.clone().requires_grad_(True),
+                    ),
+                    torch.tensor([[-0.5]], dtype=torch.float64),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
             for dt_c, n_c in ((torch.float32, 2.0**-100), (torch.float64, 2.0**-600)):
                 p_c = PolynomialConvexScheduler(n=n_c)
                 comp_c = torch.compile(
@@ -2066,9 +2183,10 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 torch.testing.assert_close(
                     gx_c, torch.ones_like(x_c), rtol=1e-6, atol=0.0
                 )
-            p_g64 = PolynomialConvexScheduler(n=2.0**-1074)
             comp_g64 = torch.compile(
-                lambda xx, tt: score_to_velocity(torch.zeros_like(xx), xx, tt, p_g64),
+                lambda xx, tt: score_to_velocity(
+                    torch.zeros_like(xx), xx, tt, sched_g64
+                ),
                 fullgraph=True,
                 backend="aot_eager",
             )
