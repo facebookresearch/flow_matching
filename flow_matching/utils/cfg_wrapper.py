@@ -56,6 +56,12 @@ def _promote_cfg_dtype(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
     return torch.float32
 
 
+def _smallest_positive(dtype: torch.dtype, fallback: torch.dtype) -> float:
+    """Return the smallest positive (subnormal) value of a floating-point ``dtype``."""
+    finfo = torch.finfo(dtype if dtype.is_floating_point else fallback)
+    return float(finfo.tiny) * float(finfo.eps)
+
+
 def _blend_cfg(
     u_cond: Tensor,
     u_uncond: Tensor,
@@ -97,16 +103,16 @@ def _blend_cfg(
         pref_has_pos = (~pref_zero).any(dim=-1, keepdim=True)
         mask_zero = torch.where(pref_has_pos, pref_zero, both_zero & union_has_pos)
         tiny = float(torch.finfo(acc_dtype).tiny)
-        tiny_t = uc.new_full((), tiny)
-        # (u <= 0.0) is False for NaN so NaNs propagate; valid positive subnormals
-        # keep exact log values while exact zeros keep a bounded finite placeholder
-        # so float32 softmax underflowed tail tokens never hijack guided mass.
-        log_c = torch.log(torch.where(uc <= 0.0, tiny_t, uc))
-        log_u = torch.log(torch.where(uu <= 0.0, tiny_t, uu))
-        # Detach subnormal log entries (< finfo.tiny) so 1/p does not overflow fp32
-        # backward into NaN while keeping forward outputs bitwise identical.
-        log_c = torch.where(uc >= tiny, log_c, log_c.detach())
-        log_u = torch.where(uu >= tiny, log_u, log_u.detach())
+        # Clamp at the smallest positive value of each input dtype: every positive
+        # (including subnormal) probability keeps its exact log, NaNs propagate,
+        # and an exact zero (an underflowed value, e.g. float16 softmax < 2^-25)
+        # never ranks above a positive entry or hijacks guided mass.
+        log_c = torch.log(uc.clamp_min(_smallest_positive(u_cond.dtype, acc_dtype)))
+        log_u = torch.log(uu.clamp_min(_smallest_positive(u_uncond.dtype, acc_dtype)))
+        if uc.requires_grad or uu.requires_grad:
+            # 1 / p overflows float32 backward below finfo.tiny: zero gradient there.
+            log_c = torch.where(uc >= tiny, log_c, log_c.detach())
+            log_u = torch.where(uu >= tiny, log_u, log_u.detach())
         guided_logits = log_u + scale * (log_c - log_u)
         guided_logits = torch.where(
             mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
@@ -269,12 +275,14 @@ class CFGModelWrapper(ModelWrapper):
             Defaults to ``True``.
         mode (str): Guidance combination mode: ``"linear"`` (for continuous
             velocities or logits) or ``"log_prob"`` (for discrete probability
-            posteriors on the simplex). For ``"log_prob"`` on subnormal
-            ``float32`` probabilities (e.g. ``softmax(-100)``), intermediate
-            probability derivatives ``1 / p`` exceed ``float32`` range; callers
-            needing gradients in that regime should return ``float64``
-            probabilities from the model or apply ``"linear"`` guidance directly
-            to logits. Defaults to ``"linear"``.
+            posteriors on the simplex). For ``"log_prob"``, pass probabilities
+            in the dtype they were computed in so exact zeros clamp at that
+            dtype's underflow floor; probabilities below
+            ``torch.finfo(torch.float32).tiny`` (for example ``softmax(-100)``)
+            contribute no gradient because ``1 / p`` overflows ``float32``—
+            return ``float64`` probabilities from the model or apply
+            ``"linear"`` guidance to logits when those gradients matter.
+            Defaults to ``"linear"``.
         batched_extras (Optional[Sequence[str]]): Optional names of unreplaced
             non-scalar tensor extras whose leading dimension ``0`` is batch-aligned
             and safe to concatenate along dimension ``0`` when ``batched=True``.
@@ -392,13 +400,7 @@ class CFGModelWrapper(ModelWrapper):
                 self.register_buffer(bname, node.detach().clone(), persistent=False)
                 return _BufferRef(bname)
             if isinstance(node, dict):
-                # Register leaf buffers in canonical sorted-key order so
-                # state_dict() / load_state_dict() stay insertion-order
-                # independent, then rebuild the template in caller order.
-                refs: Dict[Any, Any] = {}
-                for dk in sorted(node.keys(), key=lambda x: (type(x).__name__, str(x))):
-                    refs[dk] = _reg_leaf(node[dk])
-                return {dk: refs[dk] for dk in node}
+                return {dk: _reg_leaf(dv) for dk, dv in node.items()}
             if isinstance(node, list):
                 return [_reg_leaf(v) for v in node]
             if isinstance(node, tuple):
@@ -426,6 +428,21 @@ class CFGModelWrapper(ModelWrapper):
                     self._uncond_nested_templates[key] = self._register_nested_uncond(
                         key, val
                     )
+
+    def extra_repr(self) -> str:
+        """Return a concise summary of the CFG wrapper configuration."""
+        parts = [
+            f"guidance_scale={self.guidance_scale}",
+            f"mode={self.mode!r}",
+        ]
+        if self.guidance_interval != (0.0, 1.0):
+            parts.append(f"guidance_interval={self.guidance_interval}")
+        if not self.batched:
+            parts.append("batched=False")
+        parts.append(f"uncond_keys={tuple(self.uncond_kwargs.keys())}")
+        if self._batched_extras:
+            parts.append(f"batched_extras={tuple(sorted(self._batched_extras))}")
+        return ", ".join(parts)
 
     @property
     def uncond_kwargs(self) -> Dict[str, Any]:

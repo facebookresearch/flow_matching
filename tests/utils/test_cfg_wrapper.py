@@ -1185,8 +1185,16 @@ class TestCFGModelWrapper(unittest.TestCase):
                     torch.tensor([0.5], device=dev),
                     y=torch.tensor([1], device=dev),
                 )
+                self.assertTrue(out_sub_g.requires_grad)
                 (g_sub,) = torch.autograd.grad(out_sub_g[0, 1], (logits_sub,))
-                self.assertTrue(torch.isfinite(g_sub).all().item())
+                # Uncond row: its only non-negligible path is the subnormal entry, which
+                # has no gradient (float64 gives +/-3.35e-4). Cond row: normal entries.
+                torch.testing.assert_close(
+                    g_sub,
+                    torch.tensor([[0.0, 0.0], [-6.819e-4, 6.819e-4]], device=dev),
+                    rtol=1e-3,
+                    atol=1e-9,
+                )
                 g_eq = torch.Generator(device=dev).manual_seed(77)
                 y_eq = torch.randn(1024, 4, device=dev, generator=g_eq)
                 cfg_eq = CFGModelWrapper(
@@ -1535,6 +1543,73 @@ class TestCFGModelWrapper(unittest.TestCase):
         grad = restored.model.null.grad
         self.assertIsNotNone(grad)
         torch.testing.assert_close(grad, torch.full((3, 2), -1.0), rtol=0.0, atol=0.0)
+
+    def test_log_prob_float16_underflowed_zeros_match_float64_logit_oracle(
+        self,
+    ) -> None:
+        # float16 softmax rounds tokens below 2**-25 to 0; clamping at float16's
+        # smallest positive value prevents underflowed zeros from hijacking mass.
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+
+        g = torch.Generator().manual_seed(2611)
+        lu = torch.randn(256, 1024, generator=g, dtype=torch.float64) * 4.0
+        lc = lu + torch.randn(256, 1024, generator=g, dtype=torch.float64)
+        for dev in self._devices():
+            for w in (1.5, 3.0, -0.5):
+                with self.subTest(device=dev, w=w):
+                    pu = torch.softmax(lu, -1).half().to(dev)
+                    pc = torch.softmax(lc, -1).half().to(dev)
+                    zeros = (pu == 0) & (pc > 0) if w > 1.0 else (pc == 0) & (pu > 0)
+                    self.assertTrue(bool(zeros.any()))
+                    ideal = torch.softmax(
+                        (1.0 - w) * torch.log_softmax(lu, -1)
+                        + w * torch.log_softmax(lc, -1),
+                        -1,
+                    )
+                    out = _blend_cfg(pc, pu, w, "log_prob").double().cpu()
+                    tv = 0.5 * (out - ideal).abs().sum(-1)
+                    self.assertLess(float(tv.max()), 1e-2)
+
+    def test_log_prob_no_grad_skips_detach_ops_and_extra_repr_shows_config(
+        self,
+    ) -> None:
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _OpCounter(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.names: list[str] = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                self.names.append(func.overloadpacket.__name__)
+                return func(*args, **(kwargs or {}))
+
+        p = torch.tensor([[0.25, 0.75], [0.0, 1.0]])
+        with torch.no_grad(), _OpCounter() as rec:
+            _blend_cfg(p, p, 2.0, "log_prob")
+        self.assertNotIn("detach", rec.names)
+        self.assertLessEqual(len(rec.names), 26)
+
+        cfg_r = CFGModelWrapper(
+            _CountingConditionalModel(dim=2),
+            uncond_kwargs={"y": None},
+            guidance_scale=2.5,
+            guidance_interval=(0.1, 0.9),
+            batched=False,
+            mode="log_prob",
+            batched_extras=("aux",),
+        )
+        rep = repr(cfg_r)
+        for frag in (
+            "guidance_scale=2.5",
+            "mode='log_prob'",
+            "guidance_interval=(0.1, 0.9)",
+            "batched=False",
+            "uncond_keys=('y',)",
+            "batched_extras=('aux',)",
+        ):
+            self.assertIn(frag, rep)
 
 
 if __name__ == "__main__":
