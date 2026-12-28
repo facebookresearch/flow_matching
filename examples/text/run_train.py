@@ -583,6 +583,10 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                 if hydra_config_path.parent.is_dir():
                     _write_text_atomic(hydra_config_path, original_yaml)
                 base_cfg = OmegaConf.load(saved_run_cfg_path)
+                # The saved run decides whether W&B is on, and the composed cfg still
+                # holds the raw CLI overrides: validate both before the overrides are
+                # read from hydra_cfg.overrides.task (reading resolves them).
+                _validate_cfg_if_wandb_enabled(base_cfg, extra_cfg=cfg)
                 cfg, cli_optim_overrides = _apply_resume_overrides(
                     base_cfg,
                     task_overrides=hydra_cfg.overrides.task,
@@ -592,6 +596,7 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                 cli_mode and hydra_config_path.is_file() and hasattr(OmegaConf, "load")
             ):
                 base_cfg = OmegaConf.load(hydra_config_path)
+                _validate_cfg_if_wandb_enabled(base_cfg, extra_cfg=cfg)
                 cfg, cli_optim_overrides = _apply_resume_overrides(
                     base_cfg,
                     task_overrides=hydra_cfg.overrides.task,
