@@ -232,6 +232,10 @@ class MixtureDiscreteEulerSolver(Solver):
 
         self.register_buffer("source_distribution_p", source_distribution_p)
 
+    def extra_repr(self) -> str:
+        """Return concise module attributes for ``repr(self)``."""
+        return f"vocabulary_size={getattr(self, 'vocabulary_size', None)}"
+
     def _sync_path_scheduler(self) -> None:
         modules = self.__dict__.get("_modules")
         path_obj = self.__dict__.get("path")
@@ -440,7 +444,7 @@ class MixtureDiscreteEulerSolver(Solver):
             ],
         ] = 0.0,
         dtype_categorical: torch.dtype = torch.float32,
-        time_grid: Tensor = torch.tensor([0.0, 1.0]),
+        time_grid: Optional[Tensor] = None,
         return_intermediates: bool = False,
         verbose: bool = False,
         **model_extras,
@@ -481,7 +485,7 @@ class MixtureDiscreteEulerSolver(Solver):
             step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): If float then time discretization is uniform with the given step size. If None then time discretization is set to be time_grid.
             div_free (Union[float, np.floating, np.integer, np.ndarray, Tensor, Callable[[Tensor], Union[float, np.floating, np.integer, np.ndarray, Tensor]]]): The coefficient of the divergence-free term in the probability velocity. Can be either a float or a time dependent function receiving a 1-element time tensor. Defaults to 0.0.
             dtype_categorical (torch.dtype): Precision to use for categorical sampler. Defaults to torch.float32.
-            time_grid (Tensor): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).
+            time_grid (Optional[Tensor]): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which creates ``torch.tensor([0.0, 1.0])`` in ``float32``.
             return_intermediates (bool): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool): Whether to print progress bars. Defaults to False.
             **model_extras: Additional input for the model.
@@ -517,8 +521,8 @@ class MixtureDiscreteEulerSolver(Solver):
             AssertionError: If ``div_free`` is positive without ``source_distribution_p``
                 or if ``step_size`` is not smaller than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
-            TypeError: If ``return_intermediates`` or ``verbose`` is not a ``bool``,
-                ``time_grid`` is not a real numeric ``Tensor``, ``step_size`` is a
+            TypeError: If ``x_init`` is not a ``Tensor``, ``return_intermediates`` or ``verbose`` is not a ``bool``,
+                ``time_grid`` is neither ``None`` nor a real numeric ``Tensor``, ``step_size`` is a
                 boolean, non-real value, or empty/multi-element tensor or array, or
                 ``dtype_categorical`` is not a floating-point ``torch.dtype``, or
                 ``div_free`` (or a value returned by a ``div_free`` callable) is a
@@ -532,6 +536,8 @@ class MixtureDiscreteEulerSolver(Solver):
                 model output shape does not match ``(*x_t.shape, vocabulary_size)``,
                 or ``source_distribution_p`` is invalid when ``div_free > 0``.
         """
+        if not isinstance(x_init, Tensor):
+            raise TypeError(f"x_init must be a Tensor, got {type(x_init).__name__}.")
         if type(return_intermediates) is not bool:
             raise TypeError(
                 f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
@@ -545,9 +551,11 @@ class MixtureDiscreteEulerSolver(Solver):
             raise TypeError(
                 f"dtype_categorical must be a floating-point torch.dtype, got {dtype_categorical!r}."
             )
-        if not isinstance(time_grid, Tensor):
+        if time_grid is None:
+            time_grid = torch.tensor([0.0, 1.0], dtype=torch.float32, device="cpu")
+        elif not isinstance(time_grid, Tensor):
             raise TypeError(
-                f"time_grid must be a Tensor, got {type(time_grid).__name__}."
+                f"time_grid must be a Tensor or None, got {type(time_grid).__name__}."
             )
         if time_grid.dtype == torch.bool or time_grid.dtype.is_complex:
             raise TypeError(

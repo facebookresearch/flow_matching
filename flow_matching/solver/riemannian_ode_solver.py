@@ -112,7 +112,7 @@ class RiemannianODESolver(Solver):
         projx: bool = True,
         proju: bool = True,
         method: str = "euler",
-        time_grid: Tensor = torch.tensor([0.0, 1.0]),
+        time_grid: Optional[Tensor] = None,
         return_intermediates: bool = False,
         verbose: bool = False,
         enable_grad: bool = False,
@@ -128,7 +128,7 @@ class RiemannianODESolver(Solver):
             projx (bool): Whether to project the point onto the manifold at each step. Defaults to True.
             proju (bool): Whether to project the vector field onto the tangent plane at each step. Defaults to True.
             method (str): One of ["euler", "midpoint", "rk4"]. Defaults to "euler".
-            time_grid (Tensor, optional): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).
+            time_grid (Optional[Tensor], optional): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which creates ``torch.tensor([0.0, 1.0])`` in ``float32``.
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool, optional): Whether to print progress bars. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
@@ -152,7 +152,7 @@ class RiemannianODESolver(Solver):
             ImportError: To run in verbose mode, tqdm must be installed.
             TypeError: If ``x_init`` is not a real numeric ``Tensor``, any boolean
                 flag is not a ``bool``, ``preserve_time_dtype`` is neither ``bool``
-                nor ``None``, ``time_grid`` has a boolean or complex dtype, or
+                nor ``None``, ``time_grid`` is neither ``None`` nor a real numeric ``Tensor``, or
                 ``step_size`` is a boolean or not a real number.
             ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing
                 dimensions, or contains non-finite values where finite bounds are
@@ -239,6 +239,12 @@ class RiemannianODESolver(Solver):
                 return self.velocity_model(x=x, t=t, **model_extras)
 
         # --- Factor this out.
+        if time_grid is None:
+            time_grid = torch.tensor([0.0, 1.0], dtype=torch.float32, device="cpu")
+        elif not isinstance(time_grid, Tensor):
+            raise TypeError(
+                f"time_grid must be a Tensor or None, got {type(time_grid).__name__}."
+            )
         if time_grid.dtype == torch.bool or time_grid.dtype.is_complex:
             raise TypeError(
                 f"time_grid must have a real numeric dtype, got {time_grid.dtype}."

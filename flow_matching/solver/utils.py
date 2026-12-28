@@ -24,7 +24,7 @@ _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", 
 
 def _is_compiling() -> bool:
     if _TORCH_IS_COMPILING is not None:
-        return _TORCH_IS_COMPILING()
+        return bool(_TORCH_IS_COMPILING())
     # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
     return "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
 
@@ -40,25 +40,53 @@ def _has_active_proxy_mode() -> bool:
     fx_mod = getattr(torch, "fx", None)
     exp_mod = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
     pt_mod = getattr(exp_mod, "proxy_tensor", None) if exp_mod is not None else None
-    if pt_mod is None:
-        return False
-    for getter_name in ("get_proxy_mode", "get_innermost_proxy_mode"):
-        getter = getattr(pt_mod, getter_name, None)
-        if getter is not None and getter() is not None:
-            return True
+    if pt_mod is not None:
+        # On PyTorch >= 2.5, get_proxy_mode() covers both regular and pre-dispatch
+        # PROXY infra modes and respects disable_proxy_modes_tracing().
+        get_proxy_mode = getattr(pt_mod, "get_proxy_mode", None)
+        if get_proxy_mode is not None:
+            return bool(get_proxy_mode() is not None)
+    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
+    get_stack = (
+        getattr(pd, "_get_current_dispatch_mode_stack", None)
+        if pd is not None
+        else None
+    )
+    modes = get_stack() if get_stack is not None else ()
+    if any(
+        "ProxyTorchDispatchMode" in type(m).__name__
+        and getattr(m, "enable_tracing", True)
+        for m in modes
+    ):
+        return True
+    if pt_mod is not None:
+        pre_cls = getattr(pt_mod, "PreDispatchTorchFunctionMode", None)
+        if pre_cls is not None:
+            ov = getattr(torch, "overrides", None)
+            len_tf = getattr(ov, "_len_torch_function_stack", None)
+            get_tf = getattr(ov, "_get_current_function_mode_stack", None)
+            if (
+                len_tf is not None
+                and get_tf is not None
+                and len_tf() > 0
+                and any(isinstance(m, pre_cls) for m in get_tf())
+            ):
+                return True
     return False
 
 
-def _is_in_transform(tensor: Tensor) -> bool:
-    if _is_compiling() or _has_active_proxy_mode():
+def _is_in_transform(*tensors: Tensor) -> bool:
+    if _is_compiling() or _has_active_proxy_mode() or torch.jit.is_tracing():
         return True
-    return (
-        tensor.is_meta
-        or _is_fake_tensor(tensor)
-        or torch.jit.is_tracing()
-        or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
-        or (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
-    )
+    for tensor in tensors:
+        if (
+            tensor.is_meta
+            or _is_fake_tensor(tensor)
+            or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
+            or (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            return True
+    return False
 
 
 def _exact_abs_diff_f64(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:

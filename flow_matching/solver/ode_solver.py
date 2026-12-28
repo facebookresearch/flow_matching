@@ -671,7 +671,7 @@ class ODESolver(Solver):
         method: str = "euler",
         atol: _Tolerance = 1e-5,
         rtol: _Tolerance = 1e-5,
-        time_grid: Tensor = ...,
+        time_grid: Optional[Tensor] = ...,
         return_intermediates: bool = False,
         enable_grad: bool = False,
         log_p0: None = None,
@@ -691,7 +691,7 @@ class ODESolver(Solver):
         method: str = "euler",
         atol: _Tolerance = 1e-5,
         rtol: _Tolerance = 1e-5,
-        time_grid: Tensor = ...,
+        time_grid: Optional[Tensor] = ...,
         return_intermediates: bool = False,
         enable_grad: bool = False,
         *,
@@ -712,7 +712,7 @@ class ODESolver(Solver):
         method: str,
         atol: _Tolerance,
         rtol: _Tolerance,
-        time_grid: Tensor,
+        time_grid: Optional[Tensor],
         return_intermediates: bool,
         enable_grad: bool,
         log_p0: Callable[[Tensor], Tensor],
@@ -732,7 +732,7 @@ class ODESolver(Solver):
         method: str = "euler",
         atol: _Tolerance = 1e-5,
         rtol: _Tolerance = 1e-5,
-        time_grid: Tensor = ...,
+        time_grid: Optional[Tensor] = ...,
         return_intermediates: bool = False,
         enable_grad: bool = False,
         log_p0: Optional[Callable[[Tensor], Tensor]] = None,
@@ -751,7 +751,7 @@ class ODESolver(Solver):
         method: str = "euler",
         atol: _Tolerance = 1e-5,
         rtol: _Tolerance = 1e-5,
-        time_grid: Tensor = torch.tensor([0.0, 1.0]),
+        time_grid: Optional[Tensor] = None,
         return_intermediates: bool = False,
         enable_grad: bool = False,
         log_p0: Optional[Callable[[Tensor], Tensor]] = None,
@@ -793,7 +793,7 @@ class ODESolver(Solver):
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". Fixed-step Adams methods (``"explicit_adams"``, ``"implicit_adams"``, ``"fixed_adams"``) assume uniform step spacing evenly dividing the integration interval; nonuniform explicit grids or shortened final steps may lose order of accuracy under ``torchdiffeq``'s equal-step coefficients. For a complete list, see torchdiffeq.
             atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. When ``log_p0`` is None, a tuple of scalars becomes a 1-D tensor of shape ``(N,)`` that broadcasts against the last axis of ``x_init``, except that a tuple of same-shape 1-element arrays keeps the 1.0.10 conversion (shape ``(N, 1)`` for ``(1,)``-shaped arrays, one tolerance per batch row). When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
             rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. Tuples follow the same rules as ``atol``. When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
-            time_grid (Tensor): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).
+            time_grid (Optional[Tensor]): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to ``None``, which creates ``torch.tensor([0.0, 1.0])`` in ``float32``.
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
             log_p0 (Optional[Callable[[Tensor], Tensor]]): Optional log probability function of the source distribution at :math:`t=0`. When provided, returns ``(samples, log_likelihood)``. Defaults to None.
@@ -809,14 +809,14 @@ class ODESolver(Solver):
             ``torch.compile(..., mode="reduce-overhead")``), return a fresh
             tensor from each call (such as ``out.clone()``) when using
             multi-stage methods that hold earlier stage outputs across calls
-            (for example ``"rk4"`` and ``"dopri5"``). Under ``python -O``, adaptive RK methods raise ``FloatingPointError`` on concrete eager calls if the step size underflows or the state becomes non-finite (the guard is disabled under ``torch.compile`` and functorch transforms).
+            (for example ``"rk4"`` and ``"dopri5"``). Under ``python -O``, adaptive RK methods raise ``FloatingPointError`` on concrete eager calls if the step size underflows or the state becomes non-finite (the guard is disabled under ``torch.compile`` and functorch transforms). When ``enable_grad=True`` or ``log_p0`` is provided, do not call ``sample`` inside ``torch.inference_mode()``, as inference mode disables autograd overrides.
 
         Raises:
             TypeError: If ``x_init`` is not a floating-point or complex ``Tensor`` (or is complex when ``log_p0`` is provided),
                 ``return_intermediates``, ``enable_grad``, ``exact_divergence``,
                 ``allow_unused_x``, ``batched_divergence``, or ``widen_model_input`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,
                 ``step_size`` is a ``bool``, non-real value, or empty/multi-element
-                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
+                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` is neither ``None`` nor a floating-point ``Tensor``.
             ValueError: If ``step_size`` is non-positive or non-finite, ``atol``
                 or ``rtol`` (for adaptive or implicit-Adams methods) is empty, negative, non-finite, or both are zero,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
@@ -879,16 +879,32 @@ class ODESolver(Solver):
             atol, rtol = 1e-5, 1e-5
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_init.device)
-        if time_grid.ndim != 1 or time_grid.numel() == 0:
-            raise ValueError(
-                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+        if time_grid is None:
+            time_grid = torch.cat(
+                (
+                    torch.zeros((1,), dtype=torch.float32, device=x_init.device),
+                    torch.ones((1,), dtype=torch.float32, device=x_init.device),
+                )
             )
-        _validate_time_grid_values(time_grid)
+            default_time_grid = True
+        else:
+            if not isinstance(time_grid, Tensor):
+                raise TypeError(
+                    f"time_grid must be a Tensor or None, got {type(time_grid).__name__}."
+                )
+            if time_grid.ndim != 1 or time_grid.numel() == 0:
+                raise ValueError(
+                    f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+                )
+            _validate_time_grid_values(time_grid)
+            default_time_grid = False
         if log_p0 is not None:
             # Skip the data-dependent endpoint check only for empty states under
-            # transforms (no integration runs); keep it under torch.compile otherwise.
-            if not (_is_in_transform(time_grid) and x_init.numel() == 0) and not (
-                time_grid[0] == 0.0 and time_grid[-1] == 1.0
+            # transforms (no integration runs) or default [0.0, 1.0]; keep it under torch.compile otherwise.
+            if (
+                not default_time_grid
+                and not (_is_in_transform(time_grid) and x_init.numel() == 0)
+                and not (time_grid[0] == 0.0 and time_grid[-1] == 1.0)
             ):
                 msg = (
                     "Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling."
@@ -1047,7 +1063,7 @@ class ODESolver(Solver):
         method: str = "euler",
         atol: _Tolerance = 1e-5,
         rtol: _Tolerance = 1e-5,
-        time_grid: Tensor = torch.tensor([1.0, 0.0]),
+        time_grid: Optional[Tensor] = None,
         return_intermediates: bool = False,
         exact_divergence: bool = False,
         enable_grad: bool = False,
@@ -1068,7 +1084,7 @@ class ODESolver(Solver):
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". Fixed-step Adams methods (``"explicit_adams"``, ``"implicit_adams"``, ``"fixed_adams"``) assume uniform step spacing evenly dividing the integration interval; nonuniform explicit grids or shortened final steps may lose order of accuracy under ``torchdiffeq``'s equal-step coefficients. For a complete list, see torchdiffeq.
             atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
             rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
-            time_grid (Tensor): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).
+            time_grid (Optional[Tensor]): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to ``None``, which creates ``torch.tensor([1.0, 0.0])`` in ``float32``.
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
             enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.
@@ -1082,7 +1098,7 @@ class ODESolver(Solver):
                 ``return_intermediates``, ``enable_grad``, ``exact_divergence``,
                 ``allow_unused_x``, or ``batched_divergence`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,
                 ``step_size`` is a ``bool``, non-real value, or empty/multi-element
-                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
+                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` is neither ``None`` nor a floating-point ``Tensor``.
             ValueError: If ``step_size`` is non-positive or non-finite, ``atol``
                 or ``rtol`` (for adaptive or implicit-Adams methods) is empty, negative, non-finite, or both are zero,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
@@ -1130,13 +1146,29 @@ class ODESolver(Solver):
             atol, rtol = 1e-5, 1e-5
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_1.device)
-        if time_grid.ndim != 1 or time_grid.numel() == 0:
-            raise ValueError(
-                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+        if time_grid is None:
+            time_grid = torch.cat(
+                (
+                    torch.ones((1,), dtype=torch.float32, device=x_1.device),
+                    torch.zeros((1,), dtype=torch.float32, device=x_1.device),
+                )
             )
-        _validate_time_grid_values(time_grid)
-        if not (_is_in_transform(time_grid) and x_1.numel() == 0) and not (
-            time_grid[0] == 1.0 and time_grid[-1] == 0.0
+            default_time_grid = True
+        else:
+            if not isinstance(time_grid, Tensor):
+                raise TypeError(
+                    f"time_grid must be a Tensor or None, got {type(time_grid).__name__}."
+                )
+            if time_grid.ndim != 1 or time_grid.numel() == 0:
+                raise ValueError(
+                    f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+                )
+            _validate_time_grid_values(time_grid)
+            default_time_grid = False
+        if (
+            not default_time_grid
+            and not (_is_in_transform(time_grid) and x_1.numel() == 0)
+            and not (time_grid[0] == 1.0 and time_grid[-1] == 0.0)
         ):
             msg = (
                 "Time grid must start at 1.0 and end at 0.0."
