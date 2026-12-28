@@ -598,7 +598,8 @@ def velocity_to_score(
     non-singular schedules (including ``CondOTScheduler``, ``LinearVPScheduler``,
     ``PolynomialConvexScheduler(n >= 1)``). For variance-preserving schedulers
     with non-vanishing terminal derivative (``LinearVPScheduler`` and
-    ``VPScheduler`` with ``beta_min > 0``), remains finite at :math:`t = 1`.
+    ``VPScheduler`` with ``beta_min > 0`` and ``beta_max > 0``), remains finite
+    at :math:`t = 1`.
     At singular terminal endpoints where the denominator vanishes (for example
     :math:`t = 1` on non-VP schedulers), returns ``NaN`` on the affected rows
     while isolating gradients of finite sibling rows. ``LinearVPScheduler``
@@ -819,7 +820,13 @@ def score_to_velocity(
                 t_q = torch.where(q_ovf, t_df, one_t)
                 num_nq = torch.where(q_ovf, zero_n, num_df)
                 t_nq = torch.where(q_ovf, one_t, t_df)
-                vel_df = torch.where(q_ovf, (n * num_q) / t_q, n * (num_nq / t_nq))
+                # numer / t overflows here, so |numer| > fmax * t is normal and
+                # n * scale < 1 cannot overflow while t * scale keeps backward 1 / t finite.
+                vel_df = torch.where(
+                    q_ovf,
+                    (num_q * (n * scale)) / (t_q * scale),
+                    n * (num_nq / t_nq),
+                )
             t_nf = torch.where(div_first, one_t, t_safe)
             num_nf = torch.where(div_first, zero_n, numer)
             vel_poly = torch.where(div_first, vel_df, (n / t_nf) * num_nf)
@@ -1103,7 +1110,7 @@ class SDESolver(Solver):
         scheduler is rejected loudly because runtime grid endpoints cannot be
         checked without a graph break; use a vanishing callable ``g(t)``,
         supply an explicit ``score_model``, or use ``LinearVPScheduler`` /
-        ``VPScheduler(beta_min > 0)``.
+        ``VPScheduler(beta_min > 0, beta_max > 0)``.
 
     Args:
         velocity_model (Union[ModelWrapper, Callable[..., Tensor]]): Velocity
@@ -1143,6 +1150,10 @@ class SDESolver(Solver):
         self.velocity_model = velocity_model
         self.scheduler = scheduler
         self.score_model = score_model
+
+    def extra_repr(self) -> str:
+        """Return a concise parameter summary for ``repr(self)``."""
+        return f"scheduler={self.scheduler!r}"
 
     def _eval_diffusion_coeff(
         self,
@@ -1393,7 +1404,7 @@ class SDESolver(Solver):
                 "Under torch.compile, constant non-zero diffusion_coeff with a terminal-singular "
                 "scheduler cannot verify that time_grid avoids singular endpoints without a graph break. "
                 "Use a vanishing diffusion_coeff(t) schedule, provide an explicit score_model, or use "
-                "LinearVPScheduler / VPScheduler(beta_min > 0)."
+                "LinearVPScheduler / VPScheduler(beta_min > 0, beta_max > 0)."
             )
 
         if generator is not None:

@@ -1748,7 +1748,7 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                             self.assertLess(abs(v.item() - _ref(h)), 1e-5)
                             self.assertLess(abs((g.item() - dg) / dg), 1e-4)
 
-        # Zero-feature padding invariance across B*B*D = 16M boundary (B=128, D=976 vs 977)
+        # Zero-feature padding invariance at larger batch/feature shapes (B=128, D=976 vs 977)
         h24 = 2.0**-24
         for d_pad in (976, 977):
             a_p = torch.zeros((128, d_pad), dtype=torch.float32)
@@ -1760,6 +1760,37 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 a_p, b_p, reg=h24, num_iters=3, cost="euclidean", normalize_cost=True
             )
             self.assertAlmostEqual(p_p[:64, :64].sum().item(), 0.36552929, delta=1e-5)
+
+        # Entropic-OT optimality (log cross-ratio, not only marginals) & gradient at tiny reg:
+        # for x = [0, h, 1], y = [0, 1, 1] with reg = h = 2^-20 / 2^-24 / 2^-28, normalized
+        # squared mean m = (5 - 4h + 3h^2)/9, optimal positive plan satisfies
+        # log(P00 * P11 / (P10 * P01)) == 2 / m and P00 == (1/3) / (1 + exp(-1/m)).
+        for bits_opt in (20, 24, 28):
+            h_opt = 2.0**-bits_opt
+            m_opt = (5.0 - 4.0 * h_opt + 3.0 * h_opt * h_opt) / 9.0
+            x_opt = torch.tensor(
+                [[0.0], [h_opt], [1.0]], dtype=torch.float64, requires_grad=True
+            )
+            y_opt = torch.tensor([[0.0], [1.0], [1.0]], dtype=torch.float64)
+            p_opt = sinkhorn_plan(
+                x_opt,
+                y_opt,
+                reg=h_opt,
+                num_iters=400,
+                cost="sq_euclidean",
+                normalize_cost=True,
+            )
+            log_cr = torch.log(
+                (p_opt[0, 0] * p_opt[1, 1]) / (p_opt[1, 0] * p_opt[0, 1])
+            )
+            self.assertAlmostEqual(log_cr.item(), 2.0 / m_opt, delta=1e-3)
+            self.assertAlmostEqual(
+                p_opt[0, 0].item(),
+                (1.0 / 3.0) / (1.0 + math.exp(-1.0 / m_opt)),
+                delta=1e-4,
+            )
+            (gx_opt,) = torch.autograd.grad(p_opt[0, 0], (x_opt,))
+            self.assertTrue(torch.isfinite(gx_opt).all())
 
         # Dynamic fullgraph compile on tiny-reg normalized cost succeeds cleanly
         try:

@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
 from typing import Optional
 
@@ -1829,6 +1830,81 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 rtol=1e-5,
                 atol=0.0,
             )
+            # Rows where numer / t overflows (subnormal t): d/dx = n / t stays finite
+            t_sub = float(torch.finfo(dt_tn).tiny) * float(torch.finfo(dt_tn).eps) * 4
+            x_q = torch.ones((1, 1), dtype=dt_tn, requires_grad=True)
+            v_q = score_to_velocity(
+                torch.zeros_like(x_q),
+                x_q,
+                torch.tensor([t_sub], dtype=dt_tn),
+                PolynomialConvexScheduler(n=n_tn),
+            )
+            (gx_q,) = torch.autograd.grad(v_q.sum(), (x_q,))
+            exp_q = torch.tensor([[n_tn / t_sub]], dtype=dt_tn)
+            torch.testing.assert_close(v_q.detach(), exp_q, rtol=1e-5, atol=0.0)
+            torch.testing.assert_close(gx_q, exp_q, rtol=1e-5, atol=0.0)
+        # Reusing scale on q_ovf rows keeps large |numer| near fmax finite (even just above 2^-600)
+        n_next = math.nextafter(2.0**-600, 1.0)
+        v_nx = score_to_velocity(
+            torch.zeros((1, 1), dtype=torch.float64),
+            torch.full(
+                (1, 1), float(torch.finfo(torch.float64).max), dtype=torch.float64
+            ),
+            torch.tensor([2.0**-550], dtype=torch.float64),
+            PolynomialConvexScheduler(n=n_next),
+        )
+        self.assertTrue(torch.isfinite(v_nx).all())
+        # A subnormal numer (min_subnormal at t = finfo.tiny) with a non-dyadic extreme n
+        # keeps n * (numer / t) exact instead of rounding numer * (n * scale)
+        for dt_sn, n_sn in ((torch.float32, 3e-31), (torch.float64, 3e-301)):
+            fi_sn = torch.finfo(dt_sn)
+            x_sn = float(fi_sn.tiny) * float(fi_sn.eps)
+            v_sn = score_to_velocity(
+                torch.zeros((1, 1), dtype=dt_sn),
+                torch.full((1, 1), x_sn, dtype=dt_sn),
+                torch.tensor([float(fi_sn.tiny)], dtype=dt_sn),
+                PolynomialConvexScheduler(n=n_sn),
+            )
+            torch.testing.assert_close(
+                v_sn,
+                torch.tensor([[n_sn * (x_sn / float(fi_sn.tiny))]], dtype=dt_sn),
+                rtol=1e-5,
+                atol=0.0,
+            )
+
+        # Ordinary n take the scaled path: <= 14 full-size outputs (fallback gives 28)
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _FullSizeOps(TorchDispatchMode):
+            def __init__(self, numel: int) -> None:
+                super().__init__()
+                self.numel = numel
+                self.count = 0
+
+            def __torch_dispatch__(
+                self,
+                func: object,
+                types: object,
+                args: tuple = (),
+                kwargs: object = None,
+            ) -> object:
+                kw = kwargs if isinstance(kwargs, dict) else {}
+                out = func(*args, **kw)  # type: ignore[operator]
+                if isinstance(out, torch.Tensor) and out.numel() == self.numel:
+                    self.count += 1
+                return out
+
+        x_ops = torch.linspace(-2.0, 2.0, 64 * 32).reshape(64, 32)
+        t_ops = torch.linspace(1e-30, 0.9, 64)
+        for sched_ops in (CondOTScheduler(), PolynomialConvexScheduler(n=0.5)):
+            rec_ops = _FullSizeOps(x_ops.numel())
+            with rec_ops:
+                score_to_velocity(-0.5 * x_ops, x_ops, t_ops, sched_ops)
+            self.assertLessEqual(rec_ops.count, 14)
+
+        # Concise extra_repr() shows configured scheduler cleanly
+        self.assertIn("scheduler=", repr(solver_ss))
+        self.assertIn("scheduler=None", repr(SDESolver(lambda x, t: x)))
 
 
 if __name__ == "__main__":
