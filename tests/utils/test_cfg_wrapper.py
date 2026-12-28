@@ -4,7 +4,9 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import math
+import pickle
 import unittest
 from typing import Any, Optional
 
@@ -13,6 +15,13 @@ import torch
 from flow_matching.solver import ODESolver
 from flow_matching.utils import CFGModelWrapper, ModelWrapper
 from torch import nn, Tensor
+
+
+class _NestedBasisModel(nn.Module):
+    """Module taking nested tensor kwargs for legacy unpickle + .double() tests."""
+
+    def forward(self, x: Tensor, t: Tensor, cond: dict[str, list[Tensor]]) -> Tensor:
+        return x @ cond["basis"][0]
 
 
 class _CountingConditionalModel(nn.Module):
@@ -45,6 +54,30 @@ class _CountingConditionalModel(nn.Module):
         cond_term = torch.zeros_like(x) if y is None else y.to(dtype=x.dtype)
         aux_term = torch.zeros_like(x) if aux is None else aux.to(dtype=x.dtype)
         return scale_flag * (self.weight * x + (1.0 + t_b) * cond_term + 0.5 * aux_term)
+
+
+class _NestedExtraModel(nn.Module):
+    """Linear model reading its condition from a dict, list, or tuple ``extra``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(2, 2)
+
+    def forward(self, x: Tensor, t: Tensor, extra: Any) -> Tensor:
+        emb = extra["emb"] if isinstance(extra, dict) else extra[0]
+        return self.lin(x) + emb
+
+
+class _NullEmbModel(nn.Module):
+    """Model owning a learned null embedding passed through nested ``extra``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(2, 2)
+        self.null = nn.Parameter(torch.full((3, 2), 0.25))
+
+    def forward(self, x: Tensor, t: Tensor, extra: Any) -> Tensor:
+        return self.lin(x) + extra["emb"]
 
 
 class TestCFGModelWrapper(unittest.TestCase):
@@ -1387,6 +1420,121 @@ class TestCFGModelWrapper(unittest.TestCase):
         except Exception as exc:
             raised = exc
         self.assertIsInstance(raised, TypeError)
+
+    def test_unpickles_wrappers_saved_without_nested_uncond_templates(self) -> None:
+        # Wrappers pickled before nested ``uncond_kwargs`` templates existed (#261)
+        # have no ``_uncond_nested_templates`` table; they must stay usable.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            model = _CountingConditionalModel(dim=3)
+            x = torch.randn(4, 3)
+            y = torch.randn(4, 3)
+        t = torch.tensor(0.4)
+        for uncond in ({"y": None}, {"y": torch.zeros(4, 3)}):
+            with self.subTest(uncond=sorted(uncond)):
+                cfg = CFGModelWrapper(model, uncond_kwargs=uncond, guidance_scale=1.5)
+                with torch.no_grad():
+                    expected = cfg(x, t, y=y)
+                del cfg.__dict__["_uncond_nested_templates"]  # old pickle layout
+                restored = pickle.loads(pickle.dumps(cfg))
+                try:
+                    with torch.no_grad():
+                        out = restored(x, t, y=y)
+                except AttributeError as exc:
+                    self.fail(f"unpickled CFGModelWrapper is not usable: {exc}")
+                torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
+                self.assertEqual(restored._uncond_nested_templates, {})
+
+        # Legacy pickle with nested tensors in _uncond_non_tensor_kwargs also
+        # migrates leaves to non-persistent buffers so .double()/.to() moves them!
+        basis_u = torch.eye(3, dtype=torch.float32)
+        cfg_nested = CFGModelWrapper(
+            _NestedBasisModel(),
+            uncond_kwargs={"cond": {"basis": [basis_u]}},
+            guidance_scale=1.5,
+        )
+        # Replicate exact pre-#261 pickle layout (nested value stored as plain kwarg,
+        # no _uncond_nested_templates and no nested leaf buffers).
+        del cfg_nested.__dict__["_uncond_nested_templates"]
+        for bname in [
+            n for n in list(cfg_nested._buffers) if n.startswith("_cfg_uncond_buf_")
+        ]:
+            del cfg_nested._buffers[bname]
+        cfg_nested._uncond_non_tensor_kwargs["cond"] = {"basis": [basis_u.clone()]}
+        restored_nested = pickle.loads(pickle.dumps(cfg_nested))
+        restored_nested.double()
+        self.assertEqual(
+            restored_nested.uncond_kwargs["cond"]["basis"][0].dtype, torch.float64
+        )
+        with torch.no_grad():
+            out_64 = restored_nested(
+                x.double(),
+                t.double(),
+                cond={"basis": [torch.eye(3, dtype=torch.float64) * 2.0]},
+            )
+        self.assertEqual(out_64.dtype, torch.float64)
+        torch.testing.assert_close(out_64, x.double() * 2.5, rtol=1e-12, atol=1e-12)
+
+    def test_pickle_and_deepcopy_keep_nested_uncond_templates(self) -> None:
+        # __setstate__ must only fill a missing table: round trips of current
+        # wrappers keep their nested templates and nested leaf buffers.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            model = _NestedExtraModel()
+            x = torch.randn(3, 2)
+            cond = torch.randn(3, 2)
+        t = torch.full((3,), 0.5)
+        cases: Any = (
+            ({"emb": torch.full((3, 2), 5.0)}, {"emb": cond}),
+            ([torch.full((3, 2), -2.0)], [cond]),
+            ((torch.full((3, 2), 3.0),), (cond,)),
+        )
+        for uncond_extra, cond_extra in cases:
+            with self.subTest(kind=type(uncond_extra).__name__):
+                cfg = CFGModelWrapper(
+                    model, uncond_kwargs={"extra": uncond_extra}, guidance_scale=2.0
+                )
+                with torch.no_grad():
+                    expected = cfg(x, t, extra=cond_extra)
+                for restored in (pickle.loads(pickle.dumps(cfg)), copy.deepcopy(cfg)):
+                    self.assertEqual(list(restored._uncond_nested_templates), ["extra"])
+                    with torch.no_grad():
+                        out = restored(x, t, extra=cond_extra)
+                    torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
+
+    def test_unpickle_keeps_legacy_nested_parameters_live(self) -> None:
+        # Pre-#261 wrappers stored nested values by reference: a nested leaf that is
+        # a model parameter keeps tracking it (values and gradients) after loading.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            model = _NullEmbModel()
+            x = torch.randn(3, 2)
+            cond = torch.randn(3, 2)
+        t = torch.full((3,), 0.5)
+        cfg = CFGModelWrapper(
+            model,
+            uncond_kwargs={"extra": {"emb": torch.zeros(3, 2)}},
+            guidance_scale=2.0,
+        )
+        del cfg.__dict__["_uncond_nested_templates"]  # pre-#261 pickle layout
+        for bname in [
+            n for n in list(cfg._buffers) if n.startswith("_cfg_uncond_buf_")
+        ]:
+            del cfg._buffers[bname]
+            cfg._non_persistent_buffers_set.discard(bname)
+        cfg._uncond_non_tensor_kwargs["extra"] = {"emb": model.null}
+        restored = pickle.loads(pickle.dumps(cfg))
+        self.assertIs(restored.uncond_kwargs["extra"]["emb"], restored.model.null)
+        with torch.no_grad():
+            before = restored(x, t, extra={"emb": cond})
+            restored.model.null.add_(1.0)
+            after = restored(x, t, extra={"emb": cond})
+        # guidance 2.0 gives 2 * u_cond - u_uncond: +1 on the null embedding is -1.
+        torch.testing.assert_close(after, before - 1.0, rtol=0.0, atol=1e-6)
+        restored(x, t, extra={"emb": cond}).sum().backward()
+        grad = restored.model.null.grad
+        self.assertIsNotNone(grad)
+        torch.testing.assert_close(grad, torch.full((3, 2), -1.0), rtol=0.0, atol=0.0)
 
 
 if __name__ == "__main__":

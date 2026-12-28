@@ -2016,6 +2016,21 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                                 t=torch.tensor([0.5, 0.5], device=dev),
                             ),
                         )
+                    # Non-Tensor x_t (e.g. None) raises TypeError per forward() docstring.
+                    for bad_x_t in (None, [[0.0] * d_c, [0.0] * d_c], 0.5):
+                        with self.assertRaisesRegex(
+                            TypeError, r"path_sample\.x_t must be a Tensor"
+                        ):
+                            ConditionalFlowMatchingLoss(manifold=man_c)(
+                                torch.zeros(2, d_c, device=dev),
+                                PathSample(
+                                    x_t=bad_x_t,  # type: ignore[arg-type]
+                                    dx_t=torch.zeros(2, d_c, device=dev),
+                                    x_0=torch.zeros(2, d_c, device=dev),
+                                    x_1=torch.zeros(2, d_c, device=dev),
+                                    t=torch.tensor([0.5, 0.5], device=dev),
+                                ),
+                            )
 
 
 if __name__ == "__main__":
