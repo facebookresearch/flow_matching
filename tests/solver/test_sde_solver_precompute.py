@@ -2205,6 +2205,60 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
         finally:
             torch._dynamo.reset()
 
+        # Extreme fp64 n keep main's derivative headroom (zero score, v = n * x / t):
+        # unit jvp and a 2^524 cotangent at t = 0.5, off-dyadic t with n = 2^-1074,
+        # and a tiny t-tangent on a normal-t row where numer / t overflows.
+        for n_e, x_e, t_e, kind, scale_e, want in (
+            (2.0**-600, 2.0**100, 0.5, "jvp_x", 1.0, 2.0**-599),
+            (2.0**-600, 2.0**100, 0.5, "vjp_x", 2.0**524, 2.0**-75),
+            (2.0**-600, 2.0**100, 0.5, "vjp_t", 2.0**524, -(2.0**26)),
+            (2.0**-1074, 2.0**180, 0.625, "vjp_t", 1.0, -(2.0**-894) / 0.390625),
+            (
+                2.0**-1074,
+                2.0**-300,
+                1.25 * 2.0**-512,
+                "vjp_x",
+                2.0**-15,
+                0.8 * 2.0**-577,
+            ),
+            (2.0**-600, 2.0**600, 2.0**-540, "jvp_t", 2.0**-1074, -64.0),
+        ):
+            with self.subTest(n=n_e, x=x_e, t=t_e, kind=kind):
+                p_e = PolynomialConvexScheduler(n=n_e)
+                xv_e = torch.tensor([[x_e]], dtype=torch.float64)
+                tv_e = torch.tensor([t_e], dtype=torch.float64)
+                sv_e = torch.zeros_like(xv_e)
+                if kind == "jvp_x":
+                    got_e = torch.func.jvp(
+                        lambda xx: score_to_velocity(sv_e, xx, tv_e, p_e),
+                        (xv_e,),
+                        (torch.full_like(xv_e, scale_e),),
+                    )[1]
+                elif kind == "jvp_t":
+                    got_e = torch.func.jvp(
+                        lambda tt: score_to_velocity(sv_e, xv_e, tt, p_e),
+                        (tv_e,),
+                        (torch.full_like(tv_e, scale_e),),
+                    )[1]
+                elif kind == "vjp_x":
+                    xv_g = xv_e.clone().requires_grad_(True)
+                    v_e = score_to_velocity(sv_e, xv_g, tv_e, p_e)
+                    (got_e,) = torch.autograd.grad(
+                        v_e, (xv_g,), grad_outputs=torch.full_like(v_e, scale_e)
+                    )
+                else:
+                    tv_g = tv_e.clone().requires_grad_(True)
+                    v_e = score_to_velocity(sv_e, xv_e, tv_g, p_e)
+                    (got_e,) = torch.autograd.grad(
+                        v_e, (tv_g,), grad_outputs=torch.full_like(v_e, scale_e)
+                    )
+                torch.testing.assert_close(
+                    got_e.reshape(()),
+                    torch.tensor(want, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+
         # Ordinary n take the scaled path: <= 14 full-size outputs (fallback gives > 14)
         from torch.utils._python_dispatch import TorchDispatchMode
 
