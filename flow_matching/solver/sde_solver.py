@@ -839,9 +839,10 @@ def score_to_velocity(
                 t_nq = torch.where(q_ovf, one_t, t_df)
                 # numer / t overflows on q_ovf rows, where main's (n * numer) / t gives
                 # d/d numer = (g / t) * n = inf once 1 / t overflows (subnormal t). There,
-                # scale n and t by the same 2^k: ((n * 2^k) * numer) / (t * 2^k) keeps
-                # main's rounding (n * numer is <= 1 wherever v is finite), while
-                # d/d numer = (g / (t * 2^k)) * (n * 2^k) and the t-gradient stay finite.
+                # scaling n and t by the same 2^k keeps main's rounding of v (n * numer is
+                # <= 1 wherever v is finite). The backward then divides by t * 2^k >= 2^-52
+                # instead of the subnormal t, so d/d numer stays finite for cotangents up to
+                # about 2^971 wherever the exact derivative is finite (main gives inf there).
                 is_f64 = t_q.dtype == torch.float64
                 sub_t = q_ovf & (t_q.detach() <= 2.0 ** (-1024 if is_f64 else -128))
                 k_sub = 2.0 ** (1022 if is_f64 else 126)
