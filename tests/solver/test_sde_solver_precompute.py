@@ -2259,6 +2259,66 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                     atol=0.0,
                 )
 
+        # Extreme n near float64 / float32 max, zero score: keep main's rounding of
+        # v = n * x / t (finite or inf) on q_ovf rows with subnormal t and under the
+        # float32 -> float64 widening (exact v 1/7 ulp below fmax; exact ties to inf).
+        x_ceil = float.fromhex("0x1.8e38e38e38e38p+1023")
+        for dt_k, n_k, t_k, x_k, want_k in (
+            (torch.float64, 9 * 2.0**-1029, 7 * 2.0**-1029, x_ceil, None),
+            (torch.float64, 9 * 2.0**-1074, 7 * 2.0**-1074, x_ceil, None),
+            (
+                torch.float64,
+                12 * 2.0**-1074,
+                11 * 2.0**-1074,
+                float.fromhex("0x1.d555555555555p+1023"),
+                math.inf,
+            ),
+            (
+                torch.float32,
+                31 * 2.0**-149,
+                3 * 2.0**-149,
+                3247203 * 2.0**103,
+                math.inf,
+            ),
+        ):
+            with self.subTest(dtype=dt_k, n=n_k, t=t_k, x=x_k):
+                x_k1 = torch.tensor([[x_k]], dtype=dt_k)
+                v_k = score_to_velocity(
+                    torch.zeros_like(x_k1),
+                    x_k1,
+                    torch.tensor([t_k], dtype=dt_k),
+                    PolynomialConvexScheduler(n=n_k),
+                )
+                want_k1 = torch.finfo(dt_k).max if want_k is None else want_k
+                self.assertEqual(v_k.item(), want_k1)
+
+        # torch.jit.trace replays keep the q_ovf scaling order (case F: v = 2^472).
+        if hasattr(torch.jit, "trace"):
+            sch_j = PolynomialConvexScheduler(n=2.0**-600)
+            tr_j = torch.jit.trace(
+                lambda xx, tt: score_to_velocity(torch.zeros_like(xx), xx, tt, sch_j),
+                (
+                    torch.ones((1, 1), dtype=torch.float64),
+                    torch.tensor([0.5], dtype=torch.float64),
+                ),
+            )
+            v_j = tr_j(
+                torch.ones((1, 1), dtype=torch.float64),
+                torch.tensor([4 * 2.0**-1074], dtype=torch.float64),
+            )
+            self.assertEqual(v_j.item(), 2.0**472)
+
+        # float32 extreme n under the float64 widening keeps NaN at t = 0.
+        x_z = torch.ones(2, 1)
+        v_z = score_to_velocity(
+            torch.zeros_like(x_z),
+            x_z,
+            torch.tensor([0.0, 0.5]),
+            PolynomialConvexScheduler(n=2.0**-100),
+        )
+        self.assertTrue(math.isnan(v_z[0, 0].item()))
+        self.assertEqual(v_z[1, 0].item(), 2.0**-99)
+
         # Ordinary n take the scaled path: <= 14 full-size outputs (fallback gives > 14)
         from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -2267,6 +2327,7 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 super().__init__()
                 self.numel = numel
                 self.count = 0
+                self.f64 = 0
 
             def __torch_dispatch__(
                 self,
@@ -2279,6 +2340,7 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 out = func(*args, **kw)  # type: ignore[operator]
                 if isinstance(out, torch.Tensor) and out.numel() == self.numel:
                     self.count += 1
+                    self.f64 += int(out.dtype == torch.float64)
                 return out
 
         x_ops = torch.linspace(-2.0, 2.0, 64 * 32).reshape(64, 32)
@@ -2288,6 +2350,8 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
             with rec_ops:
                 score_to_velocity(-0.5 * x_ops, x_ops, t_ops, sched_ops)
             self.assertLessEqual(rec_ops.count, 14)
+            # float32 ordinary n never take the float64 extreme-n widening
+            self.assertEqual(rec_ops.f64, 0)
 
         # Concise extra_repr() shows scheduler class name stably without calling user __repr__
         self.assertEqual(repr(solver_ss), "SDESolver(scheduler=LinearVPScheduler)")

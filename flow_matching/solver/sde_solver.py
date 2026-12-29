@@ -759,13 +759,15 @@ def score_to_velocity(
         scale = 2.0 ** (63 if acc_dtype == torch.float32 else 510)
         if n * scale < 1.0 and acc_dtype == torch.float32 and x.device.type != "mps":
             # Extreme tiny n (< 2^-63) with float32 inputs: float32 cannot hold n, n / t or
-            # their products, so evaluate in float64 (the float64 path below).
-            return score_to_velocity(
-                s.to(dtype=torch.float64),
-                x.to(dtype=torch.float64),
-                t_b.to(dtype=torch.float64),
-                scheduler,
-            ).to(dtype=out_dtype)
+            # their products, but float64 holds (n * numer) / t and its derivatives for
+            # any float32 x, s, t. Dividing last keeps main's finite/inf result near
+            # float32 max after the cast (t^n > 0.5 here, so no t_safe.pow(n)).
+            t64 = t_safe.to(dtype=torch.float64)
+            c64 = -torch.expm1(n * torch.log(t64))
+            numer64 = x.to(dtype=torch.float64) + c64 * s.to(dtype=torch.float64)
+            vel64 = (n * numer64) / t64
+            vel64 = torch.where(is_zero, vel64.new_full((), float("nan")), vel64)
+            return vel64.to(dtype=out_dtype)
         if n * scale >= 1.0:
             t_pow = t_safe.pow(n)
             one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
@@ -837,18 +839,18 @@ def score_to_velocity(
                 t_nq = torch.where(q_ovf, one_t, t_df)
                 # numer / t overflows on q_ovf rows, where main's (n * numer) / t gives
                 # d/d numer = (g / t) * n = inf once 1 / t overflows (subnormal t). There,
-                # take the exact quotient (n * 2^k) / (t * 2^k) first (t * 2^k is a
-                # normal number), so d/d numer = g * (n / t) and the t-gradient stays
-                # finite (0, not NaN, for zero cotangents).
+                # scale n and t by the same 2^k: ((n * 2^k) * numer) / (t * 2^k) keeps
+                # main's rounding (n * numer is <= 1 wherever v is finite), while
+                # d/d numer = (g / (t * 2^k)) * (n * 2^k) and the t-gradient stay finite.
                 is_f64 = t_q.dtype == torch.float64
                 sub_t = q_ovf & (t_q.detach() <= 2.0 ** (-1024 if is_f64 else -128))
                 k_sub = 2.0 ** (1022 if is_f64 else 126)
                 t_qs = torch.where(sub_t, t_q, one_t)
                 t_qn = torch.where(sub_t, one_t, t_q)
-                r_qs = t_qs.new_full((), n * k_sub) / (t_qs * k_sub)
                 vel_q = torch.where(
                     sub_t,
-                    r_qs * torch.where(sub_t, num_q, zero_n),
+                    (t_qs.new_full((), n * k_sub) * torch.where(sub_t, num_q, zero_n))
+                    / (t_qs * k_sub),
                     (n * torch.where(sub_t, zero_n, num_q)) / t_qn,
                 )
                 vel_df = torch.where(q_ovf, vel_q, n * (num_nq / t_nq))
