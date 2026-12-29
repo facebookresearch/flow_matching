@@ -27,6 +27,10 @@ try:
 except ImportError:
     TQDM_AVAILABLE = False
 
+# The omitted time_grid keeps the default dtype seen at import time, as the
+# former module-level default tensor did.
+_DEFAULT_TIME_GRID_DTYPE = torch.get_default_dtype()
+
 
 def _is_builtin_condot(scheduler: Any) -> bool:
     """Return True when ``scheduler`` uses unmodified ``CondOTScheduler.__call__``."""
@@ -234,7 +238,10 @@ class MixtureDiscreteEulerSolver(Solver):
 
     def extra_repr(self) -> str:
         """Return concise module attributes for ``repr(self)``."""
-        return f"vocabulary_size={getattr(self, 'vocabulary_size', None)}"
+        size = self.__dict__.get("vocabulary_size")
+        return (
+            f"vocabulary_size={int.__repr__(size) if isinstance(size, int) else None}"
+        )
 
     def _sync_path_scheduler(self) -> None:
         modules = self.__dict__.get("_modules")
@@ -485,7 +492,7 @@ class MixtureDiscreteEulerSolver(Solver):
             step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): If float then time discretization is uniform with the given step size. If None then time discretization is set to be time_grid.
             div_free (Union[float, np.floating, np.integer, np.ndarray, Tensor, Callable[[Tensor], Union[float, np.floating, np.integer, np.ndarray, Tensor]]]): The coefficient of the divergence-free term in the probability velocity. Can be either a float or a time dependent function receiving a 1-element time tensor. Defaults to 0.0.
             dtype_categorical (torch.dtype): Precision to use for categorical sampler. Defaults to torch.float32.
-            time_grid (Optional[Tensor]): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which creates ``torch.tensor([0.0, 1.0])`` in ``float32``.
+            time_grid (Optional[Tensor]): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which uses ``torch.tensor([0.0, 1.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).
             return_intermediates (bool): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool): Whether to print progress bars. Defaults to False.
             **model_extras: Additional input for the model.
@@ -552,7 +559,9 @@ class MixtureDiscreteEulerSolver(Solver):
                 f"dtype_categorical must be a floating-point torch.dtype, got {dtype_categorical!r}."
             )
         if time_grid is None:
-            time_grid = torch.tensor([0.0, 1.0], dtype=torch.float32, device="cpu")
+            time_grid = torch.tensor(
+                [0.0, 1.0], dtype=_DEFAULT_TIME_GRID_DTYPE, device="cpu"
+            )
         elif not isinstance(time_grid, Tensor):
             raise TypeError(
                 f"time_grid must be a Tensor or None, got {type(time_grid).__name__}."

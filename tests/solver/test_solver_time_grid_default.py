@@ -5,8 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 import inspect
+import subprocess
+import sys
+import textwrap
 import unittest
 from typing import Any, Callable, List
+from unittest import mock
 
 import torch
 import torch.fx.experimental.proxy_tensor as _pt
@@ -24,6 +28,57 @@ from flow_matching.utils.manifolds import Euclidean, Sphere
 from torch import Tensor
 from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, make_fx
 from torch.utils._python_dispatch import TorchDispatchMode
+
+_IMPORT_DTYPE_SCRIPT = textwrap.dedent("""
+    import torch
+
+    torch.set_default_dtype(torch.float64)
+    from flow_matching.path import MixtureDiscreteProbPath
+    from flow_matching.path.scheduler import CondOTScheduler
+    from flow_matching.solver import MixtureDiscreteEulerSolver, ODESolver, RiemannianODESolver
+    from flow_matching.utils import ModelWrapper
+    from flow_matching.utils.manifolds import Euclidean
+
+    torch.set_default_dtype(torch.float32)
+    seen = []
+
+
+    class Vel(ModelWrapper):
+        def __init__(self):
+            super().__init__(torch.nn.Identity())
+
+        def forward(self, x, t, **extras):
+            seen.append(t.dtype)
+            return x * torch.cos(3.0 * t).to(x.dtype) + t.to(x.dtype)
+
+
+    class Prob(ModelWrapper):
+        def __init__(self):
+            super().__init__(torch.nn.Identity())
+
+        def forward(self, x, t, **extras):
+            seen.append(t.dtype)
+            return torch.full((*x.shape, 2), 0.5)
+
+
+    x = torch.linspace(-1.0, 1.0, 6).reshape(2, 3)
+    fwd = torch.tensor([0.0, 1.0], dtype=torch.float64)
+    bwd = torch.tensor([1.0, 0.0], dtype=torch.float64)
+    lp0 = lambda z: -0.5 * (z * z).sum(dim=-1)
+    ode = ODESolver(Vel())
+    riem = RiemannianODESolver(Euclidean(), Vel())
+    disc = MixtureDiscreteEulerSolver(Prob(), MixtureDiscreteProbPath(CondOTScheduler()), 2)
+    pairs = [
+        (ode.sample(x, 0.1), ode.sample(x, 0.1, time_grid=fwd)),
+        (ode.compute_likelihood(x, lp0, 0.1)[1], ode.compute_likelihood(x, lp0, 0.1, time_grid=bwd)[1]),
+        (riem.sample(x, 0.1, preserve_time_dtype=True), riem.sample(x, 0.1, time_grid=fwd, preserve_time_dtype=True)),
+    ]
+    seen.clear()
+    disc.sample(torch.zeros(2, 3, dtype=torch.long), 0.25)
+    disc_dtypes = set(seen)
+    if not all(a.dtype == b.dtype and torch.equal(a, b) for a, b in pairs) or disc_dtypes != {torch.float64}:
+        raise SystemExit("omitted time_grid differs from the import-time default dtype grid")
+    """)
 
 
 class _OpCounter(TorchDispatchMode):
@@ -199,6 +254,34 @@ class TestSolverTimeGridDefault(unittest.TestCase):
                     )
                 with self.assertRaises(TypeError):
                     disc.sample(x_init=[0, 1], step_size=0.25)  # type: ignore[arg-type]
+
+    def test_omitted_time_grid_keeps_import_time_default_dtype(self) -> None:
+        """A default dtype set before import still sets the omitted grid dtype, as in 1.x."""
+        res = subprocess.run(
+            [sys.executable, "-c", _IMPORT_DTYPE_SCRIPT],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+
+    def test_proxy_fallback_ignores_non_proxy_modes(self) -> None:
+        """The PyTorch < 2.5 fallback matches ProxyTorchDispatchMode by type, not by name."""
+
+        class NonProxyTorchDispatchMode(TorchDispatchMode):
+            def __torch_dispatch__(
+                self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+            ) -> Any:
+                return func(*args, **(kwargs or {}))
+
+        # Hide get_proxy_mode (PyTorch >= 2.5) so every CI version runs the fallback.
+        with mock.patch.object(_pt, "get_proxy_mode", None, create=True):
+            with NonProxyTorchDispatchMode():
+                self.assertFalse(_has_active_proxy_mode())
+                with self.assertRaises(ValueError):
+                    get_nearest_times(
+                        torch.tensor([float("nan")]), torch.tensor([0.0, 1.0])
+                    )
 
     def test_proxy_mode_detection_extra_repr_and_op_count_bounds(self) -> None:
         """_has_active_proxy_mode tracks make_fx modes, solver repr is getattr-safe, and op counts stay bounded."""

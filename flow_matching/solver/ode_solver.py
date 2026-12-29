@@ -25,6 +25,9 @@ from flow_matching.solver.utils import _is_compiling, _is_in_transform
 from flow_matching.utils import gradient, ModelWrapper
 
 _EXACT_DIVERGENCE_CHUNK_SIZE = 64
+# The omitted time_grid keeps the default dtype seen at import time, as the
+# former module-level default tensors did.
+_DEFAULT_TIME_GRID_DTYPE = torch.get_default_dtype()
 _ToleranceScalarOrTensor = Union[float, np.floating, np.integer, np.ndarray, Tensor]
 _Tolerance = Union[_ToleranceScalarOrTensor, Tuple[_ToleranceScalarOrTensor, ...]]
 
@@ -793,7 +796,7 @@ class ODESolver(Solver):
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". Fixed-step Adams methods (``"explicit_adams"``, ``"implicit_adams"``, ``"fixed_adams"``) assume uniform step spacing evenly dividing the integration interval; nonuniform explicit grids or shortened final steps may lose order of accuracy under ``torchdiffeq``'s equal-step coefficients. For a complete list, see torchdiffeq.
             atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. When ``log_p0`` is None, a tuple of scalars becomes a 1-D tensor of shape ``(N,)`` that broadcasts against the last axis of ``x_init``, except that a tuple of same-shape 1-element arrays keeps the 1.0.10 conversion (shape ``(N, 1)`` for ``(1,)``-shaped arrays, one tolerance per batch row). When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
             rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. Tuples follow the same rules as ``atol``. When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
-            time_grid (Optional[Tensor]): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to ``None``, which creates ``torch.tensor([0.0, 1.0])`` in ``float32``.
+            time_grid (Optional[Tensor]): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to ``None``, which uses ``torch.tensor([0.0, 1.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
             log_p0 (Optional[Callable[[Tensor], Tensor]]): Optional log probability function of the source distribution at :math:`t=0`. When provided, returns ``(samples, log_likelihood)``. Defaults to None.
@@ -882,8 +885,12 @@ class ODESolver(Solver):
         if time_grid is None:
             time_grid = torch.cat(
                 (
-                    torch.zeros((1,), dtype=torch.float32, device=x_init.device),
-                    torch.ones((1,), dtype=torch.float32, device=x_init.device),
+                    torch.zeros(
+                        (1,), dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_init.device
+                    ),
+                    torch.ones(
+                        (1,), dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_init.device
+                    ),
                 )
             )
             default_time_grid = True
@@ -1084,7 +1091,7 @@ class ODESolver(Solver):
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". Fixed-step Adams methods (``"explicit_adams"``, ``"implicit_adams"``, ``"fixed_adams"``) assume uniform step spacing evenly dividing the integration interval; nonuniform explicit grids or shortened final steps may lose order of accuracy under ``torchdiffeq``'s equal-step coefficients. For a complete list, see torchdiffeq.
             atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
             rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
-            time_grid (Optional[Tensor]): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to ``None``, which creates ``torch.tensor([1.0, 0.0])`` in ``float32``.
+            time_grid (Optional[Tensor]): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to ``None``, which uses ``torch.tensor([1.0, 0.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
             enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.
@@ -1149,8 +1156,10 @@ class ODESolver(Solver):
         if time_grid is None:
             time_grid = torch.cat(
                 (
-                    torch.ones((1,), dtype=torch.float32, device=x_1.device),
-                    torch.zeros((1,), dtype=torch.float32, device=x_1.device),
+                    torch.ones((1,), dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_1.device),
+                    torch.zeros(
+                        (1,), dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_1.device
+                    ),
                 )
             )
             default_time_grid = True
