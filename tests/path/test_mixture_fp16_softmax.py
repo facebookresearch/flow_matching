@@ -85,6 +85,11 @@ class TestMixtureFP16Softmax(unittest.TestCase):
                 # output stays float32 (as on main) except for Poly(n < 1).
                 if dev == "cuda":
                     for ac_dtype in (torch.float16, torch.bfloat16):
+                        if (
+                            ac_dtype == torch.bfloat16
+                            and not torch.cuda.is_bf16_supported()
+                        ):
+                            continue
                         with self.subTest(
                             device=dev,
                             sched=sched_name,
