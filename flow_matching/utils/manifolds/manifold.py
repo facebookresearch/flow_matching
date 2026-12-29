@@ -106,8 +106,10 @@ def _is_proxy_tracing() -> bool:
     """Return True inside ``make_fx`` proxy tracing (real, fake, or symbolic) without eager imports."""
     # Pre-dispatch make_fx tracing on PyTorch 2.1-2.4 keeps its proxy mode off the
     # regular mode stack; its dispatch key is in the thread-local include set.
-    if torch._C._dispatch_tls_is_dispatch_key_included(
-        torch._C.DispatchKey.PreDispatch
+    # The PyTorch 2.1 type stubs do not declare DispatchKey.PreDispatch.
+    pre_dispatch_key = getattr(torch._C.DispatchKey, "PreDispatch", None)
+    if pre_dispatch_key is not None and (
+        torch._C._dispatch_tls_is_dispatch_key_included(pre_dispatch_key)
     ):
         return True
     pt = sys.modules.get("torch.fx.experimental.proxy_tensor")
