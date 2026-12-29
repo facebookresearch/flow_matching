@@ -1169,7 +1169,6 @@ class AffineProbPath(ProbPath[PathSample]):
             and not (
                 x0.dtype.is_complex
                 or x1.dtype.is_complex
-                or t.dtype.is_complex
                 or x0.dtype == torch.bool
                 or x1.dtype == torch.bool
             )
@@ -1278,6 +1277,14 @@ class AffineProbPath(ProbPath[PathSample]):
                     safe_da64 = torch.where(is_sing, torch.zeros_like(da64_r), da64_r)
                 elif t.dtype.is_floating_point:
                     da_r_p, is_sing = _poly_safe_da_sub1(t_r_p, da_raw_r, n_poly)
+                elif t.dtype.is_complex:
+                    # Complex t with real endpoints: evaluate n * t**(n - 1) at a safe
+                    # input so t = 0 rows add no NaN to shared t-gradients.
+                    t_zero = t_r_p == 0
+                    da_r_p = n_poly * torch.where(
+                        t_zero, torch.ones_like(t_r_p), t_r_p
+                    ).pow(n_poly - 1.0)
+                    is_sing = t_zero | torch.isinf(da_r_p)
                 else:
                     da_r_p = da_raw_r
                     is_sing = (t_r_p == 0.0) | torch.isinf(da_r_p)
@@ -1287,7 +1294,9 @@ class AffineProbPath(ProbPath[PathSample]):
                 x0_f = x0 if x0.dtype == dx_promo else x0.to(dtype=dx_promo)
                 x1_f = x1 if x1.dtype == dx_promo else x1.to(dtype=dx_promo)
                 diff_x = x1_f - x0_f
-                if _needs_grad(da_r_p, d_sigma_t, x0, x1):
+                # Complex t takes the split form in both grad modes: the no-grad
+                # ``safe_da < 1.0`` test below is undefined for a complex slope.
+                if t.dtype.is_complex or _needs_grad(da_r_p, d_sigma_t, x0, x1):
                     ov_diff_grad = (
                         diff_x.detach().isinf()
                         & torch.isfinite(x0_f.detach())

@@ -5,9 +5,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+import itertools
 import math
 import pickle
 import unittest
+import warnings
 from abc import ABCMeta
 from typing import Any, Dict, Iterator, List
 
@@ -502,6 +504,89 @@ class TestPathReprAndOpCounts(unittest.TestCase):
             except Exception as exc:
                 self.fail(f"grad={grad}: sample raised {type(exc).__name__}: {exc}")
             torch.testing.assert_close(dx_t.detach(), expected)
+
+    def test_poly_sublinear_complex_t_keeps_zero_time_and_overflow_guards(
+        self,
+    ) -> None:
+        """Complex t keeps the Poly(n < 1) zero-time and overflow guards of real endpoints."""
+        path = AffineProbPath(PolynomialConvexScheduler(0.5))
+        with warnings.catch_warnings():
+            # Half endpoints evaluate Re(t) in float32, as on main, and PyTorch warns
+            # once that this cast discards the imaginary part.
+            warnings.filterwarnings("ignore", message=".*discards the imaginary part")
+            warnings.filterwarnings("ignore", message="Anomaly Detection has been")
+            for x_dtype, t_dtype in itertools.product(
+                (torch.float16, torch.bfloat16, torch.float32, torch.float64),
+                (torch.complex64, torch.complex128),
+            ):
+                with self.subTest(x_dtype=x_dtype, t_dtype=t_dtype):
+                    # Row 0 sits at the singular t = 0 and is not in the loss: it must
+                    # not leak NaN into the shared endpoint w or the time offset tau.
+                    w = torch.tensor(1.0, dtype=x_dtype, requires_grad=True)
+                    tau = torch.zeros((), dtype=t_dtype, requires_grad=True)
+                    x1 = torch.tensor([[1.0], [2.0]], dtype=x_dtype)
+                    t = torch.tensor([0.0, 0.25], dtype=t_dtype)
+                    try:
+                        dx_t = path.sample(w.expand(2, 1), x1, t + tau).dx_t
+                        with torch.no_grad():
+                            dx_no_grad = path.sample(w.expand(2, 1), x1, t).dx_t
+                    except Exception as exc:
+                        self.fail(f"sample raised {type(exc).__name__}: {exc}")
+                    # dx_t = 0.5 * t**-0.5 * (x1 - w): [0, 1]; d/dw = -1, d/dt = -2.
+                    expected = torch.tensor([[0.0], [1.0]], dtype=dx_t.dtype)
+                    self.assertTrue(torch.equal(dx_t.detach(), expected))
+                    self.assertTrue(torch.equal(dx_no_grad, expected))
+                    grad_w, grad_tau = torch.autograd.grad(dx_t[1, 0].real, (w, tau))
+                    self.assertEqual(grad_w.item(), -1.0)
+                    # complex128 pow backward rounds 0.25**-1.5 to 2 ulp below 8.
+                    torch.testing.assert_close(
+                        grad_tau,
+                        torch.tensor(complex(-2.0, 0.0), dtype=t_dtype),
+                        rtol=1e-15,
+                        atol=0.0,
+                    )
+                    # Backward must not form a NaN at row 0 and then mask it.
+                    try:
+                        with torch.autograd.detect_anomaly():
+                            dx_t = path.sample(w.expand(2, 1), x1, t + tau).dx_t
+                            torch.autograd.grad(dx_t[1, 0].real, (w, tau))
+                    except RuntimeError as exc:
+                        self.fail(f"anomaly mode: {exc}")
+            # The guarded difference keeps 2 * (x1 - x0) finite when 2 * x0 overflows.
+            for x_dtype, t_dtype, big, gap in (
+                (torch.bfloat16, torch.complex64, 2.0**127, 2.0**119),
+                (torch.float32, torch.complex64, 2.0**127, 2.0**103),
+                (torch.float64, torch.complex128, 2.0**1023, 2.0**970),
+            ):
+                for grad in (False, True):
+                    with self.subTest(x_dtype=x_dtype, grad=grad):
+                        x0 = torch.tensor([[big]], dtype=x_dtype, requires_grad=grad)
+                        x1 = torch.tensor([[big - gap]], dtype=x_dtype)
+                        t = torch.tensor([0.0625], dtype=t_dtype)
+                        try:
+                            with torch.set_grad_enabled(grad):
+                                dx_t = path.sample(x0, x1, t).dx_t
+                        except Exception as exc:
+                            self.fail(f"sample raised {type(exc).__name__}: {exc}")
+                        self.assertEqual(dx_t.detach().item(), complex(-2.0 * gap, 0.0))
+            # Subnormal t with Poly(0.01): main's float32 evaluation of half endpoints
+            # recovers the finite velocity, and a zero difference stays 0, not NaN.
+            tiny = torch.tensor([2.0**-149], dtype=torch.complex64)
+            small = AffineProbPath(PolynomialConvexScheduler(0.01))
+            x0_half = torch.tensor([[2.0**-24]], dtype=torch.float16)
+            dx_half = small.sample(x0_half, -x0_half, tiny).dx_t
+            exact = 0.01 * 2.0 ** (149 * 0.99) * -(2.0**-23)
+            torch.testing.assert_close(
+                dx_half,
+                torch.tensor([[exact]], dtype=torch.complex64),
+                rtol=1e-6,
+                atol=0.0,
+            )
+            for grad in (False, True):
+                x_flat = torch.ones(1, 1, requires_grad=grad)
+                with torch.set_grad_enabled(grad):
+                    dx_flat = small.sample(x_flat, torch.ones(1, 1), tiny).dx_t
+                self.assertTrue(torch.equal(dx_flat.detach(), torch.zeros(1, 1) + 0j))
 
 
 if __name__ == "__main__":
