@@ -8,7 +8,7 @@ import copy
 import math
 import pickle
 import unittest
-from typing import Callable
+from typing import Callable, cast
 
 import torch
 
@@ -1986,8 +1986,88 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
         st_plain = ScheduleTransformedModel(
             _ZeroModel(), CondOTScheduler(), CosineScheduler()
         )
-        self.assertIn("original_scheduler=", st_plain.extra_repr())
-        self.assertIn("new_scheduler=", st_plain.extra_repr())
+        self.assertEqual(
+            st_plain.extra_repr(),
+            "original_scheduler=CondOTScheduler(), new_scheduler=CosineScheduler()",
+        )
+        st_params = ScheduleTransformedModel(
+            _R4ConstModel(1.0), PolynomialConvexScheduler(2.0), VPScheduler(0.1, 20.0)
+        )
+        self.assertEqual(
+            st_params.extra_repr(),
+            "original_scheduler=PolynomialConvexScheduler(n=2.0), "
+            "new_scheduler=VPScheduler(beta_min=0.1, beta_max=20.0)",
+        )
+        self.assertEqual(repr(pickle.loads(pickle.dumps(st_params))), repr(st_params))
+        self.assertEqual(repr(copy.deepcopy(st_params)), repr(st_params))
+
+        # Scheduler __repr__, __getattr__ and properties are never called, so a
+        # scheduler that refers back to the model cannot recurse.
+        repr_calls: list[str] = []
+
+        class _BackRefScheduler(CondOTScheduler):
+            owner: object = None
+
+            def __repr__(self) -> str:
+                repr_calls.append("back_ref")
+                return f"_BackRefScheduler(owner={self.owner!r})"
+
+        class _RaisingReprScheduler(CondOTScheduler):
+            def __repr__(self) -> str:
+                repr_calls.append("raising")
+                raise RuntimeError("repr")
+
+        class _RaisingGetattrScheduler(CondOTScheduler):
+            def __getattr__(self, name: str) -> object:
+                raise RuntimeError(name)
+
+        class _RaisingPropertyPoly(PolynomialConvexScheduler):
+            @property
+            def n(self) -> float:  # type: ignore[override]
+                raise RuntimeError("n")
+
+            @n.setter
+            def n(self, value: float) -> None:
+                pass
+
+        back_ref = _BackRefScheduler()
+        for sched_r, expected in (
+            (back_ref, "_BackRefScheduler"),
+            (_RaisingReprScheduler(), "_RaisingReprScheduler"),
+            (_RaisingGetattrScheduler(), "_RaisingGetattrScheduler"),
+            (_RaisingPropertyPoly(2.0), "_RaisingPropertyPoly"),
+        ):
+            for slot in ("original", "new"):
+                st_r = ScheduleTransformedModel(
+                    _ZeroModel(),
+                    sched_r if slot == "original" else CondOTScheduler(),
+                    sched_r if slot == "new" else CondOTScheduler(),
+                )
+                back_ref.owner = st_r
+                self.assertIn(
+                    f"{slot}_scheduler={expected}", st_r.extra_repr().split(", ")
+                )
+                full_r = repr(st_r)
+                self.assertIn(st_r.extra_repr(), full_r)
+                self.assertNotIn("0x", full_r)
+        self.assertEqual(repr_calls, [])
+        poly_bad = PolynomialConvexScheduler(2.0)
+        poly_bad.n = cast(float, _RaisingReprScheduler())
+        self.assertIn(
+            "original_scheduler=PolynomialConvexScheduler,",
+            ScheduleTransformedModel(
+                _ZeroModel(), poly_bad, CondOTScheduler()
+            ).extra_repr(),
+        )
+        st_uninit = ScheduleTransformedModel(
+            _ZeroModel(),
+            object.__new__(PolynomialConvexScheduler),
+            object.__new__(VPScheduler),
+        )
+        self.assertEqual(
+            st_uninit.extra_repr(),
+            "original_scheduler=PolynomialConvexScheduler, new_scheduler=VPScheduler",
+        )
 
         for sched_h in (_RaisingEqScheduler(), _TensorEqScheduler()):
             st_h = ScheduleTransformedModel(_ZeroModel(), sched_h, CosineScheduler())

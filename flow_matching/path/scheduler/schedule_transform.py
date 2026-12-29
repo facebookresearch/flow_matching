@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import inspect
 import math
 import sys
 from fractions import Fraction
@@ -242,6 +243,33 @@ def _promote_float_dtypes(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
     return torch.promote_types(d1, d2)
 
 
+def _scheduler_summary(scheduler: object) -> str:
+    """Return the type name of ``scheduler`` without running its code.
+
+    Exact built-in schedulers also show their scalar settings, read with
+    ``inspect.getattr_static`` (``n`` for ``PolynomialConvexScheduler``, the betas for
+    ``VPScheduler``). Other schedulers show only their type name, so no user
+    ``__repr__``, ``__getattr__`` or property is called.
+    """
+    sched_type = type(scheduler)
+    name = sched_type.__name__
+    if sched_type in (CondOTScheduler, CosineScheduler, LinearVPScheduler):
+        return f"{name}()"
+    if sched_type is PolynomialConvexScheduler:
+        keys: tuple[str, ...] = ("n",)
+    elif sched_type is VPScheduler:
+        keys = ("beta_min", "beta_max")
+    else:
+        return name
+    values = []
+    for key in keys:
+        val = inspect.getattr_static(scheduler, key, None)
+        if type(val) is not float and type(val) is not int:
+            return name
+        values.append(f"{key}={val!r}")
+    return f"{name}({', '.join(values)})"
+
+
 class ScheduleTransformedModel(ModelWrapper):
     """
     Change of scheduler for a velocity model.
@@ -413,14 +441,19 @@ class ScheduleTransformedModel(ModelWrapper):
         self._refresh_vp_pair_cache()
 
     def extra_repr(self) -> str:
-        """Return concise module attributes for ``repr(self)``."""
+        """Return the scheduler types for ``repr(self)``.
+
+        Schedulers are summarized without calling their ``__repr__``, ``__getattr__``
+        or properties (see ``_scheduler_summary``), so ``repr`` never raises and never
+        recurses through a scheduler that refers back to this model.
+        ``nn.Module`` schedulers are shown as child modules instead.
+        """
         parts = []
-        orig_s = getattr(self, "original_scheduler", None)
-        if orig_s is not None and not isinstance(orig_s, torch.nn.Module):
-            parts.append(f"original_scheduler={orig_s!r}")
-        new_s = getattr(self, "new_scheduler", None)
-        if new_s is not None and not isinstance(new_s, torch.nn.Module):
-            parts.append(f"new_scheduler={new_s!r}")
+        for name in ("original_scheduler", "new_scheduler"):
+            sched = self.__dict__.get(name)
+            if sched is None or issubclass(type(sched), torch.nn.Module):
+                continue
+            parts.append(f"{name}={_scheduler_summary(sched)}")
         return ", ".join(parts)
 
     def _forward_identity(
