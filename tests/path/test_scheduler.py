@@ -416,6 +416,174 @@ class TestScheduler(unittest.TestCase):
                     self.assertEqual(out_ext.d_alpha_t[0].item(), 0.0)
                     self.assertEqual(out_ext.d_sigma_t[0].item(), 0.0)
 
+    def test_fast_paths_keep_masked_results_and_endpoint_isolation(self) -> None:
+        """No-grad fast paths equal the masked autograd path bit for bit, and
+        requires_grad, torch.jit.trace, forward AD and pre-dispatch make_fx keep the
+        t = 1 surrogate; scaled float16 backward through d_alpha_t and d_sigma_t stays
+        finite on the single float64 Poly pass."""
+        import warnings
+
+        import torch.autograd.forward_ad as fw_ad
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        int_view = {
+            torch.float16: torch.int16,
+            torch.bfloat16: torch.int16,
+            torch.float32: torch.int32,
+            torch.float64: torch.int64,
+        }
+        fields = ("alpha_t", "sigma_t", "d_alpha_t", "d_sigma_t")
+        for sched in (
+            VPScheduler(0.1, 20.0),
+            VPScheduler(1.0, 1.0),
+            VPScheduler(2.0**-120, 2.0**-120 + 2.0**-118),
+            LinearVPScheduler(),
+            PolynomialConvexScheduler(0.5),
+        ):
+            for dtype in int_view:
+                with self.subTest(sched=type(sched).__name__, dtype=dtype):
+                    fi = torch.finfo(dtype)
+                    steps = torch.arange(1, 257, dtype=torch.float64) * float(fi.eps)
+                    t = torch.cat(
+                        [
+                            torch.linspace(-2.0, 2.0, 4001, dtype=torch.float64),
+                            1.0 - steps / 2,
+                            1.0 + steps,
+                            -1.0 + steps / 2,
+                            torch.tensor([-0.0, 1.5, math.inf, -math.inf, math.nan]),
+                        ]
+                    ).to(dtype)
+                    with torch.no_grad():
+                        out_ng = sched(t)
+                    out_rg = sched(t.clone().requires_grad_(True))
+                    for name in fields:
+                        a = getattr(out_ng, name).view(int_view[dtype])
+                        b = getattr(out_rg, name).detach().view(int_view[dtype])
+                        self.assertTrue(
+                            torch.equal(a, b),
+                            msg=f"{name} differs at t = {t[a != b][:4].tolist()}",
+                        )
+
+        def vp_dsigma(t: float, b: float, big_b: float) -> float:
+            s = 1.0 - t
+            big_t = 0.5 * s * s * (big_b - b) + s * b
+            d_big_t = -s * (big_b - b) - b
+            return 0.5 * d_big_t * math.exp(-big_t) / math.sqrt(-math.expm1(-big_t))
+
+        for sched, exp_g in (
+            (VPScheduler(0.1, 20.0), vp_dsigma(0.2, 0.1, 20.0)),
+            (VPScheduler(1.0, 1.0), vp_dsigma(0.2, 1.0, 1.0)),
+            (LinearVPScheduler(), -0.2 / math.sqrt(0.96)),
+        ):
+            name_s = repr(sched)
+            with self.subTest(sched=name_s, case="requires_grad"):
+                z = torch.tensor(0.0, requires_grad=True)
+                (g,) = torch.autograd.grad(
+                    sched(torch.tensor([0.2, 1.0]) + z).sigma_t[0], (z,)
+                )
+                torch.testing.assert_close(g, torch.tensor(exp_g), rtol=1e-5, atol=0.0)
+            with self.subTest(sched=name_s, case="make_fx_pre_dispatch"):
+                # make_fx(pre_dispatch=True) keeps its proxy mode off the regular
+                # mode stack on PyTorch 2.1-2.4.
+                gm = make_fx(
+                    lambda tt: sched(tt).sigma_t, tracing_mode="real", pre_dispatch=True
+                )(torch.tensor([0.2, 0.5]))
+                z = torch.tensor(0.0, requires_grad=True)
+                (g,) = torch.autograd.grad(gm(torch.tensor([0.2, 1.0]) + z)[0], (z,))
+                torch.testing.assert_close(g, torch.tensor(exp_g), rtol=1e-5, atol=0.0)
+            jit_trace = getattr(torch.jit, "trace", None)
+            if jit_trace is not None:
+                with self.subTest(sched=name_s, case="jit_trace"):
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        traced = jit_trace(
+                            lambda tt: sched(tt).sigma_t,
+                            (torch.tensor([0.2, 0.5]),),
+                            check_trace=False,
+                        )
+                    z = torch.tensor(0.0, requires_grad=True)
+                    (g,) = torch.autograd.grad(
+                        traced(torch.tensor([0.2, 1.0]) + z)[0], (z,)
+                    )
+                    torch.testing.assert_close(
+                        g, torch.tensor(exp_g), rtol=1e-5, atol=0.0
+                    )
+            with self.subTest(sched=name_s, case="forward_ad"):
+                with fw_ad.dual_level():
+                    out = sched(
+                        fw_ad.make_dual(torch.tensor([0.2, 1.0]), torch.ones(2))
+                    )
+                    tangent = fw_ad.unpack_dual(out.sigma_t).tangent
+                self.assertEqual(tangent[1].item(), 0.0)
+                torch.testing.assert_close(
+                    tangent[0], torch.tensor(exp_g), rtol=1e-5, atol=0.0
+                )
+
+        # GradScaler-style float16 backward through d_alpha_t and d_sigma_t together.
+        for n in (0.0625, 0.25, 0.5, 0.9):
+            for tv in (0.75, 1.0):
+                with self.subTest(n=n, t=tv, case="fp16_scaled_backward"):
+                    t16 = torch.tensor([tv], dtype=torch.float16, requires_grad=True)
+                    o16 = PolynomialConvexScheduler(n)(t16)
+                    (g16,) = torch.autograd.grad(
+                        (32768.0 * (o16.d_alpha_t - o16.d_sigma_t)).sum(), (t16,)
+                    )
+                    torch.testing.assert_close(
+                        g16.double(),
+                        torch.tensor(
+                            [2.0 * 32768.0 * n * (n - 1.0) * tv ** (n - 2.0)],
+                            dtype=torch.float64,
+                        ),
+                        rtol=1e-3,
+                        atol=0.0,
+                    )
+
+    def test_poly_single_pass_accuracy_and_bare_repr(self) -> None:
+        """The single float64 Poly pass (0.0625 <= n < 1, non-float64 t) keeps exact
+        interior derivatives and <= 1 float32 ULP near t = 1 on both sides of the
+        cutoff, float64 t keeps the cancellation-free path, and __repr__ works on
+        instances without __init__ state."""
+        t_mid = torch.tensor([0.5], dtype=torch.float32)
+        for n in (0.25, 0.5):
+            out_mid = PolynomialConvexScheduler(n)(t_mid)
+            exp_da = torch.tensor([n * 0.5 ** (n - 1.0)], dtype=torch.float32)
+            torch.testing.assert_close(out_mid.d_alpha_t, exp_da, rtol=1e-6, atol=0.0)
+            torch.testing.assert_close(out_mid.d_sigma_t, -exp_da, rtol=1e-6, atol=0.0)
+        t_c = torch.tensor([1.0 - 2.0**-24], dtype=torch.float32)
+        for n in (0.0625, 0.0625 * (1.0 - 2.0**-20), 1e-4):
+            ref = torch.tensor(
+                [-math.expm1(n * math.log1p(-(2.0**-24)))], dtype=torch.float32
+            )
+            got = PolynomialConvexScheduler(n)(t_c).sigma_t
+            lo = torch.nextafter(ref, torch.zeros(1))
+            hi = torch.nextafter(ref, torch.ones(1))
+            self.assertTrue(bool(((got >= lo) & (got <= hi)).all()), msg=f"n={n}")
+
+        # n = 1 is outside the pass: Poly(1) keeps CondOT's d_alpha_t = 1 at t = 0.
+        out_one = PolynomialConvexScheduler(1.0)(torch.tensor([0.0, 0.5]))
+        self.assertEqual(out_one.d_alpha_t.tolist(), [1.0, 1.0])
+
+        t64 = torch.tensor([1.0 - 2.0**-53, 1.0 - 2.0**-40], dtype=torch.float64)
+        for n in (0.5, 0.25):
+            sigma = PolynomialConvexScheduler(n)(t64).sigma_t
+            expected = torch.tensor(
+                [
+                    -math.expm1(n * math.log1p(-(2.0**-53))),
+                    -math.expm1(n * math.log1p(-(2.0**-40))),
+                ],
+                dtype=torch.float64,
+            )
+            torch.testing.assert_close(sigma, expected, rtol=1e-14, atol=0.0)
+
+        self.assertEqual(
+            repr(object.__new__(VPScheduler)),
+            "VPScheduler(beta_min=None, beta_max=None)",
+        )
+        self.assertEqual(
+            repr(object.__new__(PolynomialConvexScheduler)),
+            "PolynomialConvexScheduler(n=None)",
+        )
+
     def test_scheduler_vp_linear(self) -> None:
         scheduler = LinearVPScheduler()
         outputs = scheduler(self.t)

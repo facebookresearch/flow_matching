@@ -10,7 +10,7 @@ import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
-from typing import Union
+from typing import Any, Callable, Union
 
 import torch
 import torch.nn.functional as F
@@ -29,6 +29,15 @@ try:
     )
 except ImportError:  # pragma: no cover
     _GET_PROXY_MODE = None
+# make_fx(pre_dispatch=True) keeps its proxy mode off the regular mode stack on
+# PyTorch 2.1-2.4 (get_proxy_mode() returns None there); its thread-local
+# PreDispatch key is set on every version.
+_PRE_DISPATCH_KEY = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", None)
+# Typed module-level bindings keep this file mypy --strict clean.
+_JIT_IS_TRACING: Callable[[], bool] = getattr(torch.jit, "is_tracing", lambda: False)
+_UNPACK_DUAL: Callable[[Tensor], Any] = getattr(
+    torch.autograd.forward_ad, "unpack_dual"
+)
 
 
 def _is_finite_real(val: float) -> bool:
@@ -52,11 +61,15 @@ def _needs_endpoint_grad_guard(t: Tensor) -> bool:
         return True
     return (
         (torch.is_grad_enabled() and t.requires_grad)
-        or torch.jit.is_tracing()
+        or _JIT_IS_TRACING()
         or torch._C._are_functorch_transforms_active()
-        or torch.autograd.forward_ad.unpack_dual(t).tangent is not None
+        or _UNPACK_DUAL(t).tangent is not None
         or type(t) is not Tensor
         or (_GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None)
+        or (
+            _PRE_DISPATCH_KEY is not None
+            and torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY)
+        )
     )
 
 
@@ -477,12 +490,13 @@ class PolynomialConvexScheduler(ConvexScheduler):
             alpha_64 = torch.where(is_zero, 0.0, alpha_pow)
             sigma_64 = 1.0 - alpha_64
             d_alpha_64 = torch.where(is_zero, float("inf"), d_alpha_pos)
-            d_alpha_t = d_alpha_64.to(dtype=out_dt_raw)
+            # Cast d_alpha_t and d_sigma_t separately so a scaled half-precision backward
+            # through both outputs accumulates in float64, not in one shared half node.
             return SchedulerOutput(
                 alpha_t=alpha_64.to(dtype=out_dt_raw),
                 sigma_t=sigma_64.to(dtype=out_dt_raw),
-                d_alpha_t=d_alpha_t,
-                d_sigma_t=-d_alpha_t,
+                d_alpha_t=d_alpha_64.to(dtype=out_dt_raw),
+                d_sigma_t=-d_alpha_64.to(dtype=out_dt_raw),
             )
 
         if need_wide_n:
@@ -868,7 +882,14 @@ class VPScheduler(Scheduler):
             alpha_w = torch.exp(-0.5 * T_w)
             d_alpha_w = -0.5 * dT_w * alpha_w
             variance = -torch.expm1(-T_w)
-            if b < 4.0 * ftiny_w or _needs_endpoint_grad_guard(t_w):
+            # The factored T form (tail_1mt >= sqrt(fmax_w)) can return T = -0.0 at its
+            # zero crossing for t > 1, where sqrt(-0.0) / -0.0 would flip the sign of
+            # sigma_t and d_sigma_t; keep the masks there.
+            if (
+                b < 4.0 * ftiny_w
+                or (B != b and not tail_1mt < math.sqrt(fmax_w))
+                or _needs_endpoint_grad_guard(t_w)
+            ):
                 is_zero = variance == 0
                 safe_var = torch.where(is_zero, 1.0, variance)
                 sqrt_var = torch.sqrt(safe_var)
