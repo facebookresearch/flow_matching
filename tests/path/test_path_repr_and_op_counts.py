@@ -4,9 +4,12 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import math
+import pickle
 import unittest
-from typing import Any, List
+from abc import ABCMeta
+from typing import Any, Iterator, List
 
 import torch
 import torch.fx.experimental.proxy_tensor as _pt
@@ -18,8 +21,9 @@ from flow_matching.path.scheduler import (
     CosineScheduler,
     PolynomialConvexScheduler,
     Scheduler,
+    VPScheduler,
 )
-from flow_matching.utils.manifolds import Sphere
+from flow_matching.utils.manifolds import Euclidean, PoincareBall, Sphere
 from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, make_fx
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -44,41 +48,42 @@ class _OpRecorder(TorchDispatchMode):
 
 class TestPathReprAndOpCounts(unittest.TestCase):
     def test_path_reprs_docstrings_and_error_messages(self) -> None:
-        """Affine, CondOT, and Geodesic paths expose safe reprs, scheduler docstrings, and clear shape errors."""
-        aff = AffineProbPath(CosineScheduler())
-        self.assertIn("AffineProbPath(scheduler=", repr(aff))
+        """Path reprs print built-in settings and type names without running user code."""
+        cases = (
+            (
+                AffineProbPath(CosineScheduler()),
+                "AffineProbPath(scheduler=CosineScheduler())",
+            ),
+            (
+                AffineProbPath(PolynomialConvexScheduler(2.0)),
+                "AffineProbPath(scheduler=PolynomialConvexScheduler(n=2.0))",
+            ),
+            (
+                AffineProbPath(VPScheduler()),
+                "AffineProbPath(scheduler=VPScheduler(beta_min=0.1, beta_max=20.0))",
+            ),
+            (CondOTProbPath(), "CondOTProbPath()"),
+            (
+                GeodesicProbPath(CondOTScheduler(), Sphere()),
+                "GeodesicProbPath(scheduler=CondOTScheduler(), manifold=Sphere())",
+            ),
+            (
+                GeodesicProbPath(PolynomialConvexScheduler(0.5), PoincareBall(0.3)),
+                "GeodesicProbPath(scheduler=PolynomialConvexScheduler(n=0.5), "
+                "manifold=PoincareBall(c=0.3))",
+            ),
+        )
+        for path, text in cases:
+            self.assertEqual(repr(path), text)
+            self.assertEqual(repr(copy.deepcopy(path)), text)
+            self.assertEqual(repr(pickle.loads(pickle.dumps(path))), text)
         self.assertIsNotNone(AffineProbPath.scheduler.__doc__)
         cond = CondOTProbPath()
-        self.assertEqual(repr(cond), "CondOTProbPath()")
         cond.scheduler = CosineScheduler()
-        self.assertIn("CondOTProbPath(scheduler=", repr(cond))
-        geo = GeodesicProbPath(CondOTScheduler(), Sphere())
-        self.assertIn("GeodesicProbPath(scheduler=", repr(geo))
-        self.assertIn("manifold=", repr(geo))
-
-        # Subclasses overriding scheduler (via @property or plain attribute) report the active scheduler.
-        class _PropOverrideAffinePath(AffineProbPath):
-            def __init__(self, sched: Scheduler) -> None:
-                self._custom_sched = sched
-
-            @property
-            def scheduler(self) -> Scheduler:
-                return self._custom_sched
-
-            @scheduler.setter
-            def scheduler(self, value: Scheduler) -> None:
-                self._custom_sched = value
-
-        class _PlainAttrAffinePath(AffineProbPath):
-            def __init__(self, sched: Scheduler) -> None:
-                self.scheduler = sched  # type: ignore[misc]
-
-        self.assertIn(
-            "CosineScheduler", repr(_PropOverrideAffinePath(CosineScheduler()))
-        )
-        self.assertIn("CosineScheduler", repr(_PlainAttrAffinePath(CosineScheduler())))
+        self.assertEqual(repr(cond), "CondOTProbPath(scheduler=CosineScheduler())")
 
         # assert_sample_shape reports 0-D endpoints and all three mismatched batch sizes.
+        aff = AffineProbPath(CosineScheduler())
         with self.assertRaisesRegex(AssertionError, "batch dimension"):
             aff.assert_sample_shape(
                 torch.tensor(0.0), torch.zeros(2), torch.tensor([0.5, 0.5])
@@ -88,25 +93,175 @@ class TestPathReprAndOpCounts(unittest.TestCase):
                 torch.zeros((2, 1)), torch.zeros((3, 1)), torch.tensor([0.5, 0.5])
             )
 
-        # __repr__ never compares user objects (__eq__ raising or returning Tensor)
-        # and never raises on partially initialized instances (object.__new__).
-        class _RaisingEqScheduler(CondOTScheduler):
+        # repr reads stored attributes statically: it never runs a scheduler or
+        # manifold __repr__/__eq__/extra_repr, a scheduler property, or a path
+        # __getattr__, so it cannot raise, recurse or change later samples.
+        class _RaisingScheduler(CondOTScheduler):
+            def __repr__(self) -> str:
+                raise RuntimeError("scheduler repr")
+
             def __eq__(self, other: object) -> bool:
-                raise RuntimeError("boom")
+                raise RuntimeError("scheduler eq")
 
-        class _TensorEqScheduler(CondOTScheduler):
-            def __eq__(self, other: object) -> Any:
-                return torch.tensor([True, False])
+            __hash__ = CondOTScheduler.__hash__
 
-        for sched_h in (_RaisingEqScheduler(), _TensorEqScheduler()):
-            self.assertIn("AffineProbPath(scheduler=", repr(AffineProbPath(sched_h)))
-            self.assertIn(
-                "GeodesicProbPath(scheduler=",
-                repr(GeodesicProbPath(sched_h, Sphere())),
-            )
-        self.assertIn("AffineProbPath(", repr(object.__new__(AffineProbPath)))
-        self.assertEqual(repr(object.__new__(CondOTProbPath)), "CondOTProbPath()")
-        self.assertIn("GeodesicProbPath(", repr(object.__new__(GeodesicProbPath)))
+        class _OwnerScheduler(CondOTScheduler):
+            owner: object = None
+
+            def __repr__(self) -> str:
+                return f"_OwnerScheduler(owner={self.owner!r})"
+
+        class _ModuleScheduler(torch.nn.Module, CondOTScheduler):
+            pass
+
+        class _RaisingManifold(Euclidean):
+            def extra_repr(self) -> str:
+                raise RuntimeError("manifold extra_repr")
+
+        class _StagedPath(AffineProbPath):
+            def __init__(self) -> None:
+                self.stages: Iterator[Scheduler] = iter(
+                    [CondOTScheduler(), PolynomialConvexScheduler(2.0)]
+                )
+
+            @property
+            def scheduler(self) -> Scheduler:
+                return next(self.stages)
+
+            @scheduler.setter
+            def scheduler(self, value: Scheduler) -> None:
+                self.stages = iter([value])
+
+        class _PlainAttrAffinePath(AffineProbPath):
+            def __init__(self, sched: Scheduler) -> None:
+                self.scheduler = sched  # type: ignore[misc]
+
+        class _RaisingGetattrPath(AffineProbPath):
+            def __getattr__(self, name: str) -> Any:
+                raise RuntimeError(f"path attribute {name}")
+
+        class _RaisingFloat(float):
+            def __repr__(self) -> str:
+                raise RuntimeError("float repr")
+
+        odd_n = PolynomialConvexScheduler(2.0)
+        odd_n.n = _RaisingFloat(2.0)
+        owner = _OwnerScheduler()
+        owned = AffineProbPath(owner)
+        owner.owner = owned
+        reassigned = CondOTProbPath()
+        reassigned.scheduler = _RaisingScheduler()
+        staged = _StagedPath()
+        expected = (
+            (
+                AffineProbPath(_RaisingScheduler()),
+                "AffineProbPath(scheduler=_RaisingScheduler)",
+            ),
+            (reassigned, "CondOTProbPath(scheduler=_RaisingScheduler)"),
+            (
+                AffineProbPath(odd_n),
+                "AffineProbPath(scheduler=PolynomialConvexScheduler)",
+            ),
+            (owned, "AffineProbPath(scheduler=_OwnerScheduler)"),
+            (
+                AffineProbPath(_ModuleScheduler()),
+                "AffineProbPath(scheduler=_ModuleScheduler)",
+            ),
+            (AffineProbPath(torch.zeros(2)), "AffineProbPath(scheduler=Tensor)"),  # type: ignore[arg-type]
+            (
+                GeodesicProbPath(_RaisingScheduler(), _RaisingManifold()),
+                "GeodesicProbPath(scheduler=_RaisingScheduler, manifold=_RaisingManifold)",
+            ),
+            (staged, "_StagedPath(scheduler=<property>)"),
+            (
+                _PlainAttrAffinePath(CosineScheduler()),
+                "_PlainAttrAffinePath(scheduler=CosineScheduler())",
+            ),
+            (
+                object.__new__(_RaisingGetattrPath),
+                "_RaisingGetattrPath(scheduler=None)",
+            ),
+            (object.__new__(AffineProbPath), "AffineProbPath(scheduler=None)"),
+            (object.__new__(CondOTProbPath), "CondOTProbPath()"),
+            (
+                object.__new__(GeodesicProbPath),
+                "GeodesicProbPath(scheduler=None, manifold=None)",
+            ),
+        )
+        for path, text in expected:
+            try:
+                got = repr(path)
+            except Exception as exc:
+                self.fail(
+                    f"repr({type(path).__name__}) raised {type(exc).__name__}: {exc}"
+                )
+            self.assertEqual(got, text)
+        self.assertEqual(
+            repr(owner),
+            "_OwnerScheduler(owner=AffineProbPath(scheduler=_OwnerScheduler))",
+        )
+        # Printing the path did not advance its stateful scheduler property.
+        x_t = staged.sample(
+            torch.zeros(1, 1), torch.ones(1, 1), torch.tensor([0.25])
+        ).x_t
+        self.assertEqual(x_t.item(), 0.25)
+
+        # Hostile metaclasses (raising __eq__ with colliding hash or unhashable)
+        # on schedulers, manifolds, and path subclasses never raise in repr().
+        class _CollidingMeta(ABCMeta):
+            def __hash__(cls) -> int:
+                return hash(CondOTScheduler)
+
+            def __eq__(cls, other: object) -> bool:
+                if cls is other:
+                    return True
+                raise RuntimeError("metaclass __eq__ called")
+
+        class _UnhashableMeta(ABCMeta):
+            def __eq__(cls, other: object) -> bool:
+                raise RuntimeError("unhashable metaclass __eq__ called")
+
+        class _CollidingSched(CondOTScheduler, metaclass=_CollidingMeta):
+            pass
+
+        class _UnhashableSched(CondOTScheduler, metaclass=_UnhashableMeta):
+            pass
+
+        class _CollidingManifold(Sphere, metaclass=_CollidingMeta):
+            pass
+
+        class _WeirdAffine(AffineProbPath, metaclass=_CollidingMeta):
+            pass
+
+        affine_colliding = object.__new__(AffineProbPath)
+        affine_colliding._scheduler = _CollidingSched()
+        affine_unhashable = object.__new__(AffineProbPath)
+        affine_unhashable._scheduler = _UnhashableSched()
+        reassigned_meta = CondOTProbPath()
+        reassigned_meta._scheduler = _CollidingSched()
+        geo_meta = object.__new__(GeodesicProbPath)
+        geo_meta.scheduler = _UnhashableSched()
+        geo_meta.manifold = _CollidingManifold()
+        self.assertEqual(
+            repr(affine_colliding),
+            "AffineProbPath(scheduler=_CollidingSched)",
+        )
+        self.assertEqual(
+            repr(affine_unhashable),
+            "AffineProbPath(scheduler=_UnhashableSched)",
+        )
+        self.assertEqual(
+            repr(reassigned_meta),
+            "CondOTProbPath(scheduler=_CollidingSched)",
+        )
+        self.assertEqual(
+            repr(geo_meta),
+            "GeodesicProbPath(scheduler=_UnhashableSched, manifold=_CollidingManifold)",
+        )
+        self.assertEqual(
+            repr(_WeirdAffine(CondOTScheduler())),
+            "_WeirdAffine(scheduler=CondOTScheduler())",
+        )
 
     def test_condot_and_poly_sample_hot_path_op_counts_and_pre_dispatch_proxy(
         self,
@@ -136,7 +291,11 @@ class TestPathReprAndOpCounts(unittest.TestCase):
         # _is_proxy_or_fake tracks make_fx (including pre_dispatch=True) and respects
         # disable_proxy_modes_tracing() across PyTorch 2.1-2.16.
         self.assertFalse(_is_proxy_or_fake(x0))
-        has_get_proxy_mode = hasattr(_pt, "get_proxy_mode")
+        # Only on PyTorch 2.1-2.2 does the pre-dispatch proxy mode keep recording inside
+        # disable_proxy_modes_tracing() (2.3-2.4 keep it in an infra-mode slot).
+        disable_stops_pre_dispatch = hasattr(_pt, "get_proxy_mode") or hasattr(
+            torch._ops, "_get_dispatch_mode_pre_dispatch"
+        )
         for pre in (False, True):
             seen: List[bool] = []
             seen_disabled: List[bool] = []
@@ -149,8 +308,48 @@ class TestPathReprAndOpCounts(unittest.TestCase):
 
             make_fx(_trace_fn, pre_dispatch=pre)(torch.zeros(2))
             self.assertEqual(seen, [True])
-            if not pre or has_get_proxy_mode:
+            if not pre or disable_stops_pre_dispatch:
                 self.assertEqual(seen_disabled, [False])
+
+        # Public-path replay under make_fx(..., pre_dispatch=True): tracing
+        # Poly(0.5) on ordinary inputs must preserve overflow handling when
+        # replayed at extreme endpoints (x0=-3e38, x1=3e38, t=1).
+        with torch.no_grad():
+            gm = make_fx(
+                lambda a, b, tau: poly.sample(a, b, tau).dx_t,
+                pre_dispatch=True,
+            )(
+                torch.tensor([[-1.0]]),
+                torch.tensor([[1.0]]),
+                torch.tensor([0.5]),
+            )
+            replayed = gm(
+                torch.tensor([[-3e38]]),
+                torch.tensor([[3e38]]),
+                torch.tensor([1.0]),
+            )
+            eager_dx = poly.sample(
+                torch.tensor([[-3e38]]),
+                torch.tensor([[3e38]]),
+                torch.tensor([1.0]),
+            ).dx_t
+        self.assertTrue(bool(torch.isfinite(replayed).all()))
+        torch.testing.assert_close(replayed, eager_dx)
+
+    def test_poly_sublinear_sample_complex_t_matches_in_both_grad_modes(self) -> None:
+        """Real endpoints with complex t give the exact Poly(0.5) velocity with and without grad."""
+        path = AffineProbPath(PolynomialConvexScheduler(0.5))
+        x0 = torch.tensor([[0.0], [1.0]])
+        x1 = torch.tensor([[1.0], [3.0]])
+        t = torch.tensor([0.25, 0.5], dtype=torch.complex64)
+        # dx_t = 0.5 * t ** -0.5 * (x1 - x0)
+        expected = torch.tensor([[1.0], [math.sqrt(2.0)]], dtype=torch.complex64)
+        for grad in (False, True):
+            try:
+                dx_t = path.sample(x0.clone().requires_grad_(grad), x1, t).dx_t
+            except Exception as exc:
+                self.fail(f"grad={grad}: sample raised {type(exc).__name__}: {exc}")
+            torch.testing.assert_close(dx_t.detach(), expected)
 
 
 if __name__ == "__main__":

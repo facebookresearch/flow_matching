@@ -12,6 +12,13 @@ import torch
 from torch import Tensor
 
 from flow_matching.path.path_sample import DiscretePathSample, PathSample
+from flow_matching.path.scheduler.scheduler import (
+    CondOTScheduler,
+    CosineScheduler,
+    LinearVPScheduler,
+    PolynomialConvexScheduler,
+    VPScheduler,
+)
 
 PathSampleT = TypeVar("PathSampleT", PathSample, DiscretePathSample)
 
@@ -39,6 +46,87 @@ def _align_sample_axes(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
     while y.ndim < x.ndim:
         y = y.unsqueeze(1)
     return x, y
+
+
+_ReprFieldSpec = Tuple[Tuple[type, Tuple[Tuple[str, str], ...]], ...]
+
+# Exact built-in schedulers whose numeric settings a path ``__repr__`` prints,
+# as (class, ((label, stored attribute), ...)) pairs scanned by identity.
+_SCHEDULER_REPR_FIELDS: _ReprFieldSpec = (
+    (CondOTScheduler, ()),
+    (CosineScheduler, ()),
+    (LinearVPScheduler, ()),
+    (PolynomialConvexScheduler, (("n", "n"),)),
+    (VPScheduler, (("beta_min", "beta_min"), ("beta_max", "beta_max"))),
+)
+_DYNAMIC_ATTR = object()
+_MISSING_ATTR = object()
+_MRO_GET = type.__dict__["__mro__"].__get__
+
+
+def _lookup_type_attr(cls: type, name: str) -> Any:
+    """Look up ``name`` along ``cls.__mro__`` via raw class dicts without calling metaclass hooks."""
+    for base in _MRO_GET(cls):
+        base_dict = type.__dict__["__dict__"].__get__(base)
+        if name in base_dict:
+            return base_dict[name]
+    return _MISSING_ATTR
+
+
+def _static_raw_attr(obj: object, name: str) -> Any:
+    """Look up ``name`` in instance ``__dict__`` or class MRO without descriptors or metaclass hooks."""
+    try:
+        inst_dict = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        inst_dict = None
+    if type(inst_dict) is dict and name in inst_dict:
+        return inst_dict[name]
+    val = _lookup_type_attr(type(obj), name)
+    return None if val is _MISSING_ATTR else val
+
+
+def _static_attr(obj: object, name: str) -> Any:
+    """Read ``obj.name`` without running properties, descriptors, ``__getattr__``, or metaclass hooks.
+
+    Returns ``None`` when the attribute is unset and a marker when the class defines
+    ``name`` as a descriptor (such as a property), whose value is not computed.
+    """
+    cls_val = _lookup_type_attr(type(obj), name)
+    if (
+        cls_val is not _MISSING_ATTR
+        and _lookup_type_attr(type(cls_val), "__get__") is not _MISSING_ATTR
+    ):
+        return _DYNAMIC_ATTR
+    return _static_raw_attr(obj, name)
+
+
+def _static_repr(value: Any, fields: _ReprFieldSpec) -> str:
+    """Summarize ``value`` for a path ``__repr__`` without running any of its code.
+
+    Exact types in ``fields`` print as ``Name(label=number, ...)`` with their plain
+    ``int``/``float`` settings; every other object prints as its type name. No
+    ``__repr__``, property, ``__getattr__``, or metaclass ``__hash__``/``__eq__`` runs.
+    """
+    if value is None:
+        return "None"
+    if value is _DYNAMIC_ATTR:
+        return "<property>"
+    val_type = type(value)
+    name = type.__getattribute__(val_type, "__name__")
+    spec = None
+    for cls, keys in fields:
+        if val_type is cls:
+            spec = keys
+            break
+    if spec is None:
+        return name
+    parts = []
+    for label, attr in spec:
+        number = _static_raw_attr(value, attr)
+        if type(number) is not int and type(number) is not float:
+            return name
+        parts.append(f"{label}={number!r}")
+    return f"{name}({', '.join(parts)})"
 
 
 class ProbPath(ABC, Generic[PathSampleT]):

@@ -4,15 +4,39 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+
 import torch
 from torch import Tensor
 
-from flow_matching.path.path import _align_sample_axes, ProbPath
+from flow_matching.path.path import (
+    _align_sample_axes,
+    _ReprFieldSpec,
+    _SCHEDULER_REPR_FIELDS,
+    _static_attr,
+    _static_repr,
+    ProbPath,
+)
 
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler import CondOTScheduler, ConvexScheduler
 from flow_matching.utils import unsqueeze_to_match
-from flow_matching.utils.manifolds import Manifold
+from flow_matching.utils.manifolds import (
+    Euclidean,
+    FlatTorus,
+    Manifold,
+    PoincareBall,
+    SO3,
+    Sphere,
+)
+
+# Exact built-in manifolds whose settings ``GeodesicProbPath.__repr__`` prints.
+_MANIFOLD_REPR_FIELDS: _ReprFieldSpec = (
+    (Euclidean, ()),
+    (FlatTorus, ()),
+    (PoincareBall, (("c", "_c"),)),
+    (SO3, ()),
+    (Sphere, ()),
+)
 
 
 def _is_unmodified_condot(scheduler: ConvexScheduler) -> bool:
@@ -77,9 +101,10 @@ class GeodesicProbPath(ProbPath[PathSample]):
         self.manifold = manifold
 
     def __repr__(self) -> str:
-        sched = getattr(self, "scheduler", None)
-        man = getattr(self, "manifold", None)
-        return f"{type(self).__name__}(scheduler={sched!r}, manifold={man!r})"
+        """Return ``Name(scheduler=..., manifold=...)`` without running their code."""
+        sched = _static_repr(_static_attr(self, "scheduler"), _SCHEDULER_REPR_FIELDS)
+        man = _static_repr(_static_attr(self, "manifold"), _MANIFOLD_REPR_FIELDS)
+        return f"{type(self).__name__}(scheduler={sched}, manifold={man})"
 
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSample:
         r"""Sample from the Riemannian probability path with geodesic interpolation:

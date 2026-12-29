@@ -15,6 +15,9 @@ from flow_matching.path.path import (
     _align_sample_axes,
     _guard_or_false,
     _is_compiling,
+    _SCHEDULER_REPR_FIELDS,
+    _static_attr,
+    _static_repr,
     ProbPath,
 )
 from flow_matching.path.path_sample import PathSample
@@ -150,6 +153,12 @@ except ImportError:
     _PROXY_DISPATCH_MODE_CLS = None
     _PRE_DISPATCH_MODE_CLS = None
 
+# PyTorch 2.3-2.4 keep the pre-dispatch PROXY mode in a separate infra-mode slot,
+# which disable_proxy_modes_tracing() clears (get_proxy_mode() reads it on >= 2.5).
+_GET_PRE_DISPATCH_MODE = getattr(torch._ops, "_get_dispatch_mode_pre_dispatch", None)
+_PROXY_MODE_KEY = getattr(
+    getattr(torch._C, "_TorchDispatchModeKey", None), "PROXY", None
+)
 _LEN_TF_STACK = getattr(torch.overrides, "_len_torch_function_stack", None)
 _GET_TF_STACK = getattr(torch.overrides, "_get_current_function_mode_stack", None)
 _GET_DM_STACK = getattr(
@@ -183,6 +192,10 @@ def _is_proxy_or_fake(*tensors: Tensor) -> bool:
             for m in _GET_DM_STACK()
         ):
             return True
+    if _GET_PRE_DISPATCH_MODE is not None and _PROXY_MODE_KEY is not None:
+        return _GET_PRE_DISPATCH_MODE(_PROXY_MODE_KEY) is not None
+    # PyTorch 2.1-2.2: the pre-dispatch proxy mode is not an infra mode and keeps
+    # recording inside disable_proxy_modes_tracing(); detect its function mode.
     if (
         _PRE_DISPATCH_MODE_CLS is not None
         and _LEN_TF_STACK is not None
@@ -1058,9 +1071,19 @@ class AffineProbPath(ProbPath[PathSample]):
         self._scheduler = value
         self._builtin_scheduler_kind = _builtin_kind(value)
 
+    def _static_scheduler(self) -> Any:
+        """Return the stored scheduler without calling an overridden ``scheduler``."""
+        uses_default = _static_attr(self, "_uses_default_scheduler_property")
+        return _static_attr(self, "_scheduler" if uses_default else "scheduler")
+
     def __repr__(self) -> str:
-        sched = getattr(self, "scheduler", None)
-        return f"{type(self).__name__}(scheduler={sched!r})"
+        """Return ``Name(scheduler=...)`` without running scheduler or subclass code.
+
+        Built-in schedulers print with their settings, other schedulers as their
+        type name, and an overridden ``scheduler`` property as ``<property>``.
+        """
+        sched = _static_repr(self._static_scheduler(), _SCHEDULER_REPR_FIELDS)
+        return f"{type(self).__name__}(scheduler={sched})"
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         state = dict(state)
@@ -1143,6 +1166,7 @@ class AffineProbPath(ProbPath[PathSample]):
             and not (
                 x0.dtype.is_complex
                 or x1.dtype.is_complex
+                or t.dtype.is_complex
                 or x0.dtype == torch.bool
                 or x1.dtype == torch.bool
             )
@@ -2417,7 +2441,8 @@ class CondOTProbPath(AffineProbPath):
         super().__init__(CondOTScheduler())
 
     def __repr__(self) -> str:
-        sched = getattr(self, "scheduler", None)
+        """Return ``CondOTProbPath()`` unless another scheduler was assigned."""
+        sched = self._static_scheduler()
         if sched is None or type(sched) is CondOTScheduler:
             return f"{type(self).__name__}()"
-        return f"{type(self).__name__}(scheduler={sched!r})"
+        return super().__repr__()
