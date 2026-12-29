@@ -984,8 +984,10 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
             self.assertEqual(got, text)
 
     def test_make_fx_and_jit_trace_fixed_t_replay_at_aligned_t_one(self) -> None:
-        """Graph capture (make_fx real/pre_dispatch and jit.trace) preserves finite t=1 replay grads."""
+        """Graph capture (make_fx, jit.trace, torch.export) preserves finite t=1 replay grads."""
         from torch.fx.experimental.proxy_tensor import make_fx
+
+        torch_mm = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
 
         x0 = torch.zeros((2, 1), dtype=torch.long)
         lg_ex = torch.tensor(
@@ -1028,6 +1030,26 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
+            # torch.export graphs (strict and non-strict), PyTorch >= 2.5.
+            for strict in (True, False) if torch_mm >= (2, 5) else ():
+                with self.subTest(sched=type(sched).__name__, export_strict=strict):
+                    try:
+                        ep = torch.export.export(
+                            kl, (lg_ex, x0, x0.clone(), t_sample), strict=strict
+                        )
+                        z = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+                        t_one = torch.tensor([1.0, 0.5], dtype=torch.float64) + z
+                        (gz_ep,) = torch.autograd.grad(
+                            ep.module()(lg_ex, x0, x0.clone(), t_one), (z,)
+                        )
+                    finally:
+                        torch._dynamo.reset()
+                    torch.testing.assert_close(
+                        gz_ep,
+                        torch.tensor(exp_dz, dtype=torch.float64),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
 
 
 if __name__ == "__main__":

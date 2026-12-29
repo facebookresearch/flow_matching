@@ -960,26 +960,22 @@ class MixturePathGeneralizedKL(_Loss):
             )
         ) or has_rate_fwd_ad
 
-        # Dynamo traces the functorch probe only from PyTorch 2.5, so check the
-        # version first and keep the general rate path when compiling on < 2.5.
-        # Outside compile, also keep the pre-division-masked general path during
-        # jit.trace or make_fx (real/fake/symbolic/pre_dispatch) graph capture so
-        # replaying a fixed-t trace with differentiable t at t = 1 stays finite.
-        graph_capture = (not compiling) and (
-            torch.jit.is_tracing()
-            or type(t) is not Tensor
-            or (_GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None)
-            or (
+        # Take the fast path only in plain eager calls: torch.compile and
+        # torch.export (both report compiling), jit.trace and make_fx capture use
+        # the general path, which masks before the division, so a graph traced
+        # with constant t stays finite when replayed with differentiable t at
+        # t = 1.  Checking ``compiling`` first keeps the probes out of Dynamo.
+        if (
+            not rate_needs_grad
+            and not compiling
+            and not torch.jit.is_tracing()
+            and not (_GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None)
+            and not (
                 _PRE_DISPATCH_KEY is not None
                 and bool(
                     torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY)
                 )
             )
-        )
-        if (
-            not rate_needs_grad
-            and not graph_capture
-            and not (compiling and _TORCH_MM < (2, 5))
             and not torch._C._are_functorch_transforms_active()
         ):
             # Fast path (99%+ of training/eval): compute rate = -d_kappa / (1 - kappa)
