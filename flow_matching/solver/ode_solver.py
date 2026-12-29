@@ -883,15 +883,10 @@ class ODESolver(Solver):
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_init.device)
         if time_grid is None:
-            time_grid = torch.cat(
-                (
-                    torch.zeros(
-                        (1,), dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_init.device
-                    ),
-                    torch.ones(
-                        (1,), dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_init.device
-                    ),
-                )
+            # A factory op: no host-to-device copy, and autocast does not apply
+            # (CPU autocast promotes torch.cat and rejects mixed half dtypes).
+            time_grid = torch.linspace(
+                0.0, 1.0, 2, dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_init.device
             )
             default_time_grid = True
         else:
@@ -1154,13 +1149,8 @@ class ODESolver(Solver):
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_1.device)
         if time_grid is None:
-            time_grid = torch.cat(
-                (
-                    torch.ones((1,), dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_1.device),
-                    torch.zeros(
-                        (1,), dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_1.device
-                    ),
-                )
+            time_grid = torch.linspace(
+                1.0, 0.0, 2, dtype=_DEFAULT_TIME_GRID_DTYPE, device=x_1.device
             )
             default_time_grid = True
         else:

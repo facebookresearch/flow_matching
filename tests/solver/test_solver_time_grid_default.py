@@ -80,6 +80,70 @@ _IMPORT_DTYPE_SCRIPT = textwrap.dedent("""
         raise SystemExit("omitted time_grid differs from the import-time default dtype grid")
     """)
 
+_IMPORT_HALF_AUTOCAST_SCRIPT = textwrap.dedent("""
+    import torch
+
+    torch.set_default_dtype(torch.float16)
+    from flow_matching.path import MixtureDiscreteProbPath
+    from flow_matching.path.scheduler import CondOTScheduler
+    from flow_matching.solver import MixtureDiscreteEulerSolver, ODESolver, RiemannianODESolver
+    from flow_matching.utils import ModelWrapper
+    from flow_matching.utils.manifolds import Euclidean
+
+    torch.set_default_dtype(torch.float32)
+
+
+    class Vel(ModelWrapper):
+        def __init__(self):
+            super().__init__(torch.nn.Identity())
+
+        def forward(self, x, t, **extras):
+            return 0.25 * x + torch.sin(t)
+
+
+    class Prob(ModelWrapper):
+        def __init__(self):
+            super().__init__(torch.nn.Identity())
+
+        def forward(self, x, t, **extras):
+            return torch.full((*x.shape, 2), 0.5)
+
+
+    def seeded(fn):
+        torch.manual_seed(0)
+        return fn()
+
+
+    fwd = torch.tensor([0.0, 1.0], dtype=torch.float16)
+    bwd = torch.tensor([1.0, 0.0], dtype=torch.float16)
+    lp0 = lambda z: -0.5 * (z * z).sum(dim=-1)
+    ode = ODESolver(Vel())
+    riem = RiemannianODESolver(Euclidean(), Vel())
+    disc = MixtureDiscreteEulerSolver(Prob(), MixtureDiscreteProbPath(CondOTScheduler()), 2)
+    x = torch.linspace(-1.0, 1.0, 6).reshape(2, 3)
+    xd = torch.zeros(2, 3, dtype=torch.long)
+    # float16 grids under CPU bfloat16 autocast: torch.cat of such grids raises.
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        pairs = [
+            (ode.sample(x, 0.25), ode.sample(x, 0.25, time_grid=fwd)),
+            (
+                ode.sample(x, 0.25, log_p0=lp0, exact_divergence=True)[1],
+                ode.sample(x, 0.25, time_grid=fwd, log_p0=lp0, exact_divergence=True)[1],
+            ),
+            (
+                ode.compute_likelihood(x, lp0, 0.25, exact_divergence=True)[1],
+                ode.compute_likelihood(x, lp0, 0.25, time_grid=bwd, exact_divergence=True)[1],
+            ),
+            (riem.sample(x, 0.25), riem.sample(x, 0.25, time_grid=fwd)),
+            (
+                seeded(lambda: disc.sample(xd, 0.25)),
+                seeded(lambda: disc.sample(xd, 0.25, time_grid=fwd)),
+            ),
+        ]
+    if not all(a.dtype == b.dtype and torch.equal(a, b) for a, b in pairs):
+        raise SystemExit("omitted time_grid differs from the float16 grid under autocast")
+    """)
+
 
 class _OpCounter(TorchDispatchMode):
     def __init__(self) -> None:
@@ -259,6 +323,16 @@ class TestSolverTimeGridDefault(unittest.TestCase):
         """A default dtype set before import still sets the omitted grid dtype, as in 1.x."""
         res = subprocess.run(
             [sys.executable, "-c", _IMPORT_DTYPE_SCRIPT],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+
+    def test_omitted_time_grid_with_half_import_dtype_under_autocast(self) -> None:
+        """A float16 default dtype set before import still works under bfloat16 autocast."""
+        res = subprocess.run(
+            [sys.executable, "-c", _IMPORT_HALF_AUTOCAST_SCRIPT],
             capture_output=True,
             text=True,
             check=False,
