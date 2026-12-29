@@ -6,7 +6,7 @@
 
 import sys
 from abc import ABC, abstractmethod
-from typing import Any, Generic, Tuple, TypeVar
+from typing import Any, Dict, Generic, Tuple, TypeVar
 
 import torch
 from torch import Tensor
@@ -61,32 +61,68 @@ _SCHEDULER_REPR_FIELDS: _ReprFieldSpec = (
 )
 _DYNAMIC_ATTR = object()
 _MISSING_ATTR = object()
+# C-level getters of ``type``: they bypass metaclass ``__getattribute__`` and
+# metaclass descriptors (such as a ``__name__`` property).
 _MRO_GET = type.__dict__["__mro__"].__get__
+_TYPE_DICT_GET = type.__dict__["__dict__"].__get__
+_TYPE_NAME_GET = type.__dict__["__name__"].__get__
+_GETSET_DESCRIPTOR = type(type.__dict__["__dict__"])
 
 
 def _lookup_type_attr(cls: type, name: str) -> Any:
     """Look up ``name`` along ``cls.__mro__`` via raw class dicts without calling metaclass hooks."""
     for base in _MRO_GET(cls):
-        base_dict = type.__dict__["__dict__"].__get__(base)
+        base_dict = _TYPE_DICT_GET(base)
         if name in base_dict:
             return base_dict[name]
     return _MISSING_ATTR
 
 
+def _static_instance_dict(obj: object) -> Any:
+    """Return the instance ``__dict__`` through its C-level descriptor, or ``None``.
+
+    A ``__dict__`` that a class overrides (for example with a property) is skipped,
+    so no user code runs.
+    """
+    for base in _MRO_GET(type(obj)):
+        descr = _TYPE_DICT_GET(base).get("__dict__")
+        if type(descr) is _GETSET_DESCRIPTOR:
+            try:
+                return descr.__get__(obj)
+            except TypeError:  # a getset of another type stored as ``__dict__``
+                continue
+    return None
+
+
 def _static_raw_attr(obj: object, name: str) -> Any:
-    """Look up ``name`` in instance ``__dict__`` or class MRO without descriptors or metaclass hooks."""
-    try:
-        inst_dict = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        inst_dict = None
-    if type(inst_dict) is dict and name in inst_dict:
+    """Look up ``name`` in instance ``__dict__`` or class MRO without descriptors or metaclass hooks.
+
+    For a ``torch.nn.Module`` it then reads ``_parameters``, ``_buffers`` and
+    ``_modules`` (in ``Module.__getattr__`` order), where modules keep such attributes.
+    """
+    raw_dict = _static_instance_dict(obj)
+    inst_dict: Dict[str, Any] = raw_dict if type(raw_dict) is dict else {}
+    if name in inst_dict:
         return inst_dict[name]
     val = _lookup_type_attr(type(obj), name)
-    return None if val is _MISSING_ATTR else val
+    if val is not _MISSING_ATTR:
+        return val
+    if any(base is torch.nn.Module for base in _MRO_GET(type(obj))):
+        for store_name in ("_parameters", "_buffers", "_modules"):
+            store: Any = inst_dict.get(store_name)
+            if any(base is dict for base in _MRO_GET(type(store))):
+                if dict.__contains__(store, name):
+                    return dict.__getitem__(store, name)
+    return None
+
+
+def _static_type_name(obj: object) -> str:
+    """Return the class name of ``obj`` as a plain ``str`` without metaclass hooks."""
+    return str.__str__(_TYPE_NAME_GET(type(obj)))
 
 
 def _static_attr(obj: object, name: str) -> Any:
-    """Read ``obj.name`` without running properties, descriptors, ``__getattr__``, or metaclass hooks.
+    """Read ``obj.name`` without running properties, descriptors, ``__getattr__``/``__getattribute__``, or metaclass hooks.
 
     Returns ``None`` when the attribute is unset and a marker when the class defines
     ``name`` as a descriptor (such as a property), whose value is not computed.
@@ -105,14 +141,15 @@ def _static_repr(value: Any, fields: _ReprFieldSpec) -> str:
 
     Exact types in ``fields`` print as ``Name(label=number, ...)`` with their plain
     ``int``/``float`` settings; every other object prints as its type name. No
-    ``__repr__``, property, ``__getattr__``, or metaclass ``__hash__``/``__eq__`` runs.
+    ``__repr__``, property, ``__getattr__``/``__getattribute__``, overridden
+    ``__dict__``, or metaclass hook (``__hash__``, ``__eq__``, ``__name__``) runs.
     """
     if value is None:
         return "None"
     if value is _DYNAMIC_ATTR:
         return "<property>"
     val_type = type(value)
-    name = type.__getattribute__(val_type, "__name__")
+    name = _static_type_name(value)
     spec = None
     for cls, keys in fields:
         if val_type is cls:

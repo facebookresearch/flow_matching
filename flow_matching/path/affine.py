@@ -18,6 +18,7 @@ from flow_matching.path.path import (
     _SCHEDULER_REPR_FIELDS,
     _static_attr,
     _static_repr,
+    _static_type_name,
     ProbPath,
 )
 from flow_matching.path.path_sample import PathSample
@@ -979,6 +980,12 @@ def _combine_convex_div(
     return res.to(dtype=out_dt) if out_dt is not None else res
 
 
+def _static_affine_scheduler(path: object) -> Any:
+    """Return the stored scheduler of an affine path without calling path or scheduler code."""
+    uses_default = _static_attr(path, "_uses_default_scheduler_property")
+    return _static_attr(path, "_scheduler" if uses_default else "scheduler")
+
+
 class AffineProbPath(ProbPath[PathSample]):
     r"""The ``AffineProbPath`` class represents a specific type of probability path where the transformation between distributions is affine.
     An affine transformation can be represented as:
@@ -1071,19 +1078,15 @@ class AffineProbPath(ProbPath[PathSample]):
         self._scheduler = value
         self._builtin_scheduler_kind = _builtin_kind(value)
 
-    def _static_scheduler(self) -> Any:
-        """Return the stored scheduler without calling an overridden ``scheduler``."""
-        uses_default = _static_attr(self, "_uses_default_scheduler_property")
-        return _static_attr(self, "_scheduler" if uses_default else "scheduler")
-
     def __repr__(self) -> str:
-        """Return ``Name(scheduler=...)`` without running scheduler or subclass code.
+        """Return ``Name(scheduler=...)`` from attributes read statically.
 
         Built-in schedulers print with their settings, other schedulers as their
-        type name, and an overridden ``scheduler`` property as ``<property>``.
+        type name, and an overridden ``scheduler`` property as ``<property>``
+        (it is not called).
         """
-        sched = _static_repr(self._static_scheduler(), _SCHEDULER_REPR_FIELDS)
-        return f"{type(self).__name__}(scheduler={sched})"
+        sched = _static_repr(_static_affine_scheduler(self), _SCHEDULER_REPR_FIELDS)
+        return f"{_static_type_name(self)}(scheduler={sched})"
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         state = dict(state)
@@ -2442,7 +2445,7 @@ class CondOTProbPath(AffineProbPath):
 
     def __repr__(self) -> str:
         """Return ``CondOTProbPath()`` unless another scheduler was assigned."""
-        sched = self._static_scheduler()
+        sched = _static_affine_scheduler(self)
         if sched is None or type(sched) is CondOTScheduler:
-            return f"{type(self).__name__}()"
+            return f"{_static_type_name(self)}()"
         return super().__repr__()

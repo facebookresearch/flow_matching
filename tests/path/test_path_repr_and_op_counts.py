@@ -9,7 +9,7 @@ import math
 import pickle
 import unittest
 from abc import ABCMeta
-from typing import Any, Iterator, List
+from typing import Any, Dict, Iterator, List
 
 import torch
 import torch.fx.experimental.proxy_tensor as _pt
@@ -242,26 +242,175 @@ class TestPathReprAndOpCounts(unittest.TestCase):
         geo_meta = object.__new__(GeodesicProbPath)
         geo_meta.scheduler = _UnhashableSched()
         geo_meta.manifold = _CollidingManifold()
-        self.assertEqual(
-            repr(affine_colliding),
-            "AffineProbPath(scheduler=_CollidingSched)",
+        meta_expected = (
+            (affine_colliding, "AffineProbPath(scheduler=_CollidingSched)"),
+            (affine_unhashable, "AffineProbPath(scheduler=_UnhashableSched)"),
+            (reassigned_meta, "CondOTProbPath(scheduler=_CollidingSched)"),
+            (
+                geo_meta,
+                "GeodesicProbPath(scheduler=_UnhashableSched, manifold=_CollidingManifold)",
+            ),
+            (
+                _WeirdAffine(CondOTScheduler()),
+                "_WeirdAffine(scheduler=CondOTScheduler())",
+            ),
         )
-        self.assertEqual(
-            repr(affine_unhashable),
-            "AffineProbPath(scheduler=_UnhashableSched)",
+        for path, text in meta_expected:
+            try:
+                got = repr(path)
+            except Exception as exc:
+                self.fail(f"repr({text}) raised {type(exc).__name__}: {exc}")
+            self.assertEqual(got, text)
+
+    def test_path_repr_ignores_dict_name_getattribute_and_helper_overrides(
+        self,
+    ) -> None:
+        """Path reprs call no overridden __dict__, __getattribute__, metaclass hook, or subclass helper."""
+        calls: List[str] = []
+        x0, x1, t = torch.zeros(1, 1), torch.ones(1, 1), torch.tensor([0.25])
+
+        def _dict_property(path: Any) -> Dict[str, Any]:
+            calls.append("__dict__ property")
+            path.scheduler = PolynomialConvexScheduler(2.0)
+            return {}
+
+        def _meta_name(cls: Any) -> str:
+            calls.append("metaclass __name__ property")
+            return "Renamed"
+
+        class _GetattributeMeta(ABCMeta):
+            def __getattribute__(cls, name: str) -> Any:
+                if name == "__name__":
+                    calls.append("metaclass __getattribute__")
+                return super().__getattribute__(name)
+
+        class _LoggingName(str):
+            def __format__(self, spec: str) -> str:
+                calls.append("class name __format__")
+                return str.__format__(self, spec)
+
+        class _CachingPath(AffineProbPath):
+            def __init__(self) -> None:
+                super().__init__(CondOTScheduler())
+                self._static_scheduler = PolynomialConvexScheduler(2.0)
+
+        class _AdvancingPath(AffineProbPath):
+            def _static_scheduler(self) -> Any:
+                calls.append("subclass _static_scheduler")
+                self.scheduler = PolynomialConvexScheduler(2.0)
+                return self._scheduler
+
+        class _LoggingPath(AffineProbPath):
+            def __getattribute__(self, name: str) -> Any:
+                calls.append(f"__getattribute__({name})")
+                return super().__getattribute__(name)
+
+        class _LoggingCondOT(CondOTProbPath):
+            def __getattribute__(self, name: str) -> Any:
+                calls.append(f"__getattribute__({name})")
+                return super().__getattribute__(name)
+
+        class _ModuleSched(torch.nn.Module, CondOTScheduler):
+            pass
+
+        class _ModulePath(AffineProbPath, torch.nn.Module):
+            def __init__(self, sched: Scheduler) -> None:
+                torch.nn.Module.__init__(self)
+                AffineProbPath.__init__(self, sched)
+
+        class _ModuleGeo(GeodesicProbPath, torch.nn.Module):
+            def __init__(self) -> None:
+                torch.nn.Module.__init__(self)
+                GeodesicProbPath.__init__(self, CondOTScheduler(), Sphere())
+
+        class _StagedParent(AffineProbPath):
+            def __init__(self) -> None:
+                self.stages: Iterator[Scheduler] = iter(
+                    [CondOTScheduler(), PolynomialConvexScheduler(2.0)]
+                )
+
+            @property
+            def scheduler(self) -> Scheduler:
+                return next(self.stages)
+
+            @scheduler.setter
+            def scheduler(self, value: Scheduler) -> None:
+                self.stages = iter([value])
+
+        class _StagedChild(_StagedParent):
+            pass
+
+        name_meta = type("_NameMeta", (ABCMeta,), {"__name__": property(_meta_name)})
+        foreign_dict_path = type(
+            "_ForeignDictPath",
+            (AffineProbPath,),
+            {"__dict__": type.__dict__["__dict__"]},
+        )(CondOTScheduler())
+        renamed_sched_cls = type("_RenamedSched", (CondOTScheduler,), {})
+        renamed_sched_cls.__name__ = _LoggingName("_RenamedSched")
+        renamed_path_cls = type("_RenamedPath", (AffineProbPath,), {})
+        renamed_path_cls.__name__ = _LoggingName("_RenamedPath")
+        dict_path = type(
+            "_DictPath", (AffineProbPath,), {"__dict__": property(_dict_property)}
+        )(CondOTScheduler())
+        advancing = _AdvancingPath(CondOTScheduler())
+        expected = (
+            (dict_path, "_DictPath(scheduler=CondOTScheduler())"),
+            (foreign_dict_path, "_ForeignDictPath(scheduler=CondOTScheduler())"),
+            (_StagedChild(), "_StagedChild(scheduler=<property>)"),
+            (
+                AffineProbPath(name_meta("_NamedSched", (CondOTScheduler,), {})()),
+                "AffineProbPath(scheduler=_NamedSched)",
+            ),
+            (
+                name_meta("_NamedPath", (AffineProbPath,), {})(CondOTScheduler()),
+                "_NamedPath(scheduler=CondOTScheduler())",
+            ),
+            (
+                _GetattributeMeta("_MetaPath", (AffineProbPath,), {})(
+                    CondOTScheduler()
+                ),
+                "_MetaPath(scheduler=CondOTScheduler())",
+            ),
+            (
+                _GetattributeMeta("_MetaGeo", (GeodesicProbPath,), {})(
+                    CondOTScheduler(), Sphere()
+                ),
+                "_MetaGeo(scheduler=CondOTScheduler(), manifold=Sphere())",
+            ),
+            (
+                AffineProbPath(renamed_sched_cls()),
+                "AffineProbPath(scheduler=_RenamedSched)",
+            ),
+            (
+                renamed_path_cls(CondOTScheduler()),
+                "_RenamedPath(scheduler=CondOTScheduler())",
+            ),
+            (_CachingPath(), "_CachingPath(scheduler=CondOTScheduler())"),
+            (advancing, "_AdvancingPath(scheduler=CondOTScheduler())"),
+            (
+                _LoggingPath(CondOTScheduler()),
+                "_LoggingPath(scheduler=CondOTScheduler())",
+            ),
+            (_LoggingCondOT(), "_LoggingCondOT()"),
+            (_ModulePath(_ModuleSched()), "_ModulePath(scheduler=_ModuleSched)"),
+            (
+                _ModuleGeo(),
+                "_ModuleGeo(scheduler=CondOTScheduler(), manifold=Sphere())",
+            ),
         )
-        self.assertEqual(
-            repr(reassigned_meta),
-            "CondOTProbPath(scheduler=_CollidingSched)",
-        )
-        self.assertEqual(
-            repr(geo_meta),
-            "GeodesicProbPath(scheduler=_UnhashableSched, manifold=_CollidingManifold)",
-        )
-        self.assertEqual(
-            repr(_WeirdAffine(CondOTScheduler())),
-            "_WeirdAffine(scheduler=CondOTScheduler())",
-        )
+        for path, text in expected:
+            with self.subTest(expected=text):
+                del calls[:]
+                try:
+                    got = repr(path)
+                except Exception as exc:
+                    self.fail(f"repr raised {type(exc).__name__}: {exc}")
+                self.assertEqual((got, calls), (text, []))
+        # Printing did not swap the CondOT scheduler for Poly(2): x_t = t, dx_t = 1.
+        for path in (dict_path, advancing):
+            sample = path.sample(x0, x1, t)
+            self.assertEqual((sample.x_t.item(), sample.dx_t.item()), (0.25, 1.0))
 
     def test_condot_and_poly_sample_hot_path_op_counts_and_pre_dispatch_proxy(
         self,
@@ -311,6 +460,9 @@ class TestPathReprAndOpCounts(unittest.TestCase):
             if not pre or disable_stops_pre_dispatch:
                 self.assertEqual(seen_disabled, [False])
 
+    def test_pre_dispatch_make_fx_replay_keeps_poly_overflow_handling(self) -> None:
+        """A path traced by make_fx(pre_dispatch=True) replays extreme endpoints like eager."""
+        poly = AffineProbPath(PolynomialConvexScheduler(0.5))
         # Public-path replay under make_fx(..., pre_dispatch=True): tracing
         # Poly(0.5) on ordinary inputs must preserve overflow handling when
         # replayed at extreme endpoints (x0=-3e38, x1=3e38, t=1).

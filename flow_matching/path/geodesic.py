@@ -14,6 +14,7 @@ from flow_matching.path.path import (
     _SCHEDULER_REPR_FIELDS,
     _static_attr,
     _static_repr,
+    _static_type_name,
     ProbPath,
 )
 
@@ -101,10 +102,10 @@ class GeodesicProbPath(ProbPath[PathSample]):
         self.manifold = manifold
 
     def __repr__(self) -> str:
-        """Return ``Name(scheduler=..., manifold=...)`` without running their code."""
+        """Return ``Name(scheduler=..., manifold=...)`` from attributes read statically."""
         sched = _static_repr(_static_attr(self, "scheduler"), _SCHEDULER_REPR_FIELDS)
         man = _static_repr(_static_attr(self, "manifold"), _MANIFOLD_REPR_FIELDS)
-        return f"{type(self).__name__}(scheduler={sched}, manifold={man})"
+        return f"{_static_type_name(self)}(scheduler={sched}, manifold={man})"
 
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSample:
         r"""Sample from the Riemannian probability path with geodesic interpolation:
