@@ -253,7 +253,11 @@ def _scheduler_summary(scheduler: object) -> str:
     """
     sched_type = type(scheduler)
     name = sched_type.__name__
-    if sched_type in (CondOTScheduler, CosineScheduler, LinearVPScheduler):
+    if (
+        sched_type is CondOTScheduler
+        or sched_type is CosineScheduler
+        or sched_type is LinearVPScheduler
+    ):
         return f"{name}()"
     if sched_type is PolynomialConvexScheduler:
         keys: tuple[str, ...] = ("n",)
