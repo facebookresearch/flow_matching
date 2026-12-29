@@ -14,13 +14,20 @@ from torch import Tensor
 
 from flow_matching.path.path import ProbPath
 
-_COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-_HAS_COMPILER_IS_COMPILING = _COMPILER_IS_COMPILING is not None
+from flow_matching.path.path_sample import DiscretePathSample
+from flow_matching.path.scheduler import (
+    CondOTScheduler,
+    ConvexScheduler,
+    PolynomialConvexScheduler,
+)
+
+_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+_HAS_COMPILER_IS_COMPILING = _compiler_is_compiling is not None
 
 
 def _is_compiling() -> bool:
-    if _COMPILER_IS_COMPILING is not None:
-        return bool(_COMPILER_IS_COMPILING())
+    if _compiler_is_compiling is not None:
+        return bool(_compiler_is_compiling())
     if "torch._dynamo" not in sys.modules:
         return False
     return bool(torch._dynamo.is_compiling())
@@ -38,14 +45,6 @@ def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
     while y.ndim < x.ndim:
         y = y.unsqueeze(1)
     return x, y
-
-
-from flow_matching.path.path_sample import DiscretePathSample
-from flow_matching.path.scheduler import (
-    CondOTScheduler,
-    ConvexScheduler,
-    PolynomialConvexScheduler,
-)
 
 
 def _align_logits_and_tokens(
@@ -252,7 +251,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
     def __init__(self, scheduler: ConvexScheduler):
         if not isinstance(scheduler, ConvexScheduler):
             raise AssertionError(
-                "Scheduler for MixtureDiscreteProbPath must be a ConvexScheduler."
+                "Scheduler for ConvexProbPath must be a ConvexScheduler."
             )
 
         self.scheduler = scheduler
@@ -479,9 +478,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             right-aligned broadcasting is used. At singular jump-rate endpoints
             (such as ``t = 1`` where ``sigma_t == 0``, or ``t = 0`` for
             ``PolynomialConvexScheduler(n < 1)``), exact point-mass posteriors
-            at ``x_t`` map ``0 * inf`` to ``0`` and reverse-/forward-mode
-            derivatives on singular rows use a zero surrogate so unselected
-            singular rows do not inject ``NaN`` into shared gradients.
+            map ``0 * inf`` to ``0`` and reverse-/forward-mode derivatives on
+            singular rows use a zero surrogate so unselected singular rows do
+            not inject ``NaN`` into shared gradients.
 
         Returns:
             Tensor: velocity.
@@ -506,12 +505,27 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             posterior_logits.dtype in (torch.float16, torch.bfloat16)
             and t.dtype in (torch.float32, torch.float64)
         )
-        narrow_fp16_builtin = half_builtin and (
-            t.dtype == torch.float16
-            or (
-                not t.dtype.is_floating_point
-                and not t.dtype.is_complex
-                and torch.get_default_dtype() == torch.float16
+        is_poly_sub1 = (
+            _is_builtin_poly_call(self.scheduler)
+            and float(self.scheduler.n) < 1.0  # type: ignore[attr-defined]
+        )
+        # Narrow only where the unpromoted softmax would return float16; CUDA
+        # autocast runs it in float32, so main returns float32 there (except for
+        # Poly(n < 1), which main already narrows).
+        narrow_fp16_builtin = (
+            half_builtin
+            and (
+                t.dtype == torch.float16
+                or (
+                    not t.dtype.is_floating_point
+                    and not t.dtype.is_complex
+                    and torch.get_default_dtype() == torch.float16
+                )
+            )
+            and (
+                is_poly_sub1
+                or torch.softmax(posterior_logits.new_zeros((0,)), dim=-1).dtype
+                == torch.float16
             )
         )
         if promote_half_softmax:
