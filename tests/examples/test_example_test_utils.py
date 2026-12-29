@@ -72,7 +72,10 @@ class TestExampleTestUtils(unittest.TestCase):
     def test_scope_restores_sys_path_and_removes_directory_modules(self) -> None:
         path_before = list(sys.path)
         alias = "_test_example_utils_alias_nn"
-        self._save(alias)
+        names = ("models", "models.nn", "training", alias)
+        # Compare against the state before the scope, which may already hold the
+        # real example modules, rather than assuming they are absent.
+        before = self._save(*names)
         with scoped_sys_path(IMAGE_DIR):
             sys.path.append(os.path.join(IMAGE_DIR, "_not_a_real_dir"))
             try:
@@ -89,12 +92,13 @@ class TestExampleTestUtils(unittest.TestCase):
             alias_mod = importlib.util.module_from_spec(spec)
             sys.modules[alias] = alias_mod
             spec.loader.exec_module(alias_mod)
+            self.assertIsNot(nn_mod, before["models.nn"])
         self.assertEqual(sys.path, path_before)
-        for name in ("models", "models.nn", "training", alias):
-            self.assertNotIn(name, sys.modules)
+        for name in names:
+            self.assertIs(sys.modules.get(name, _MISSING), before[name])
 
     def test_scope_replaces_stale_prefix_package_and_restores_it(self) -> None:
-        self._save("models", "models.nn")
+        nn_before = self._save("models", "models.nn")["models.nn"]
         stale = types.ModuleType("models")
         stale.__path__ = []  # type: ignore[attr-defined]
         sys.modules["models"] = stale
@@ -104,8 +108,29 @@ class TestExampleTestUtils(unittest.TestCase):
             except ImportError as exc:
                 self.fail(f"stale 'models' package shadowed examples/image: {exc}")
             self.assertTrue(_is_under(nn_mod.__file__, IMAGE_DIR))
+            self.assertIsNot(nn_mod, nn_before)
         self.assertIs(sys.modules.get("models"), stale)
-        self.assertNotIn("models.nn", sys.modules)
+        self.assertIs(sys.modules.get("models.nn", _MISSING), nn_before)
+
+    def test_scope_rolls_back_when_the_entry_scan_raises(self) -> None:
+        class _FailingPath:
+            def __iter__(self) -> Any:
+                raise ValueError("unreadable __path__")
+
+        failing_name = "_test_example_utils_failing_path"
+        self._save("models", failing_name)
+        stale = types.ModuleType("models")
+        stale.__path__ = []  # type: ignore[attr-defined]
+        sys.modules["models"] = stale
+        failing = types.ModuleType(failing_name)
+        setattr(failing, "__path__", _FailingPath())
+        sys.modules[failing_name] = failing  # scanned after `models`
+        path_before = list(sys.path)
+        with self.assertRaises(ValueError):
+            with scoped_image_env():
+                pass
+        self.assertEqual(sys.path, path_before)
+        self.assertIs(sys.modules.get("models"), stale)
 
     def test_scope_does_not_trigger_lazy_module_loader(self) -> None:
         lazy_name = "_test_example_utils_lazy_probe"
@@ -133,7 +158,15 @@ class TestExampleTestUtils(unittest.TestCase):
             self.assertIs(sys.modules.get(lazy_name), lazy_mod)
 
     def test_scope_preserves_preexisting_unrelated_namespace_parent(self) -> None:
-        pkg_name = "_test_ns_parent_probe"
+        for raise_in_body in (False, True):
+            for with_sentinel in (False, True):
+                with self.subTest(
+                    raise_in_body=raise_in_body, with_sentinel=with_sentinel
+                ):
+                    self._check_namespace_parent(raise_in_body, with_sentinel)
+
+    def _check_namespace_parent(self, raise_in_body: bool, with_sentinel: bool) -> None:
+        pkg_name = f"_test_ns_parent_probe_{int(raise_in_body)}{int(with_sentinel)}"
         self._save(pkg_name, f"{pkg_name}.other", f"{pkg_name}.inner")
         with tempfile.TemporaryDirectory() as td:
             root_a = os.path.join(td, "a")
@@ -153,12 +186,27 @@ class TestExampleTestUtils(unittest.TestCase):
             try:
                 other_mod = importlib.import_module(f"{pkg_name}.other")
                 parent_before = sys.modules[pkg_name]
-                with scoped_sys_path(root_b):
-                    inner_mod = importlib.import_module(f"{pkg_name}.inner")
-                    self.assertEqual(inner_mod.VAL, 2)
+                sentinel = object()
+                if with_sentinel:
+                    setattr(parent_before, "inner", sentinel)
+                try:
+                    with scoped_sys_path(root_b):
+                        inner_mod = importlib.import_module(f"{pkg_name}.inner")
+                        self.assertEqual(inner_mod.VAL, 2)
+                        if raise_in_body:
+                            raise KeyError("scope body failure")
+                except KeyError:
+                    if not raise_in_body:
+                        raise
                 self.assertIs(sys.modules.get(pkg_name), parent_before)
                 self.assertIs(sys.modules.get(f"{pkg_name}.other"), other_mod)
                 self.assertNotIn(f"{pkg_name}.inner", sys.modules)
+                # The import inside the scope bound `inner` on the preserved parent;
+                # that binding must not outlive the scope.
+                if with_sentinel:
+                    self.assertIs(vars(parent_before).get("inner"), sentinel)
+                else:
+                    self.assertNotIn("inner", vars(parent_before))
             finally:
                 sys.path[:] = saved_path
 

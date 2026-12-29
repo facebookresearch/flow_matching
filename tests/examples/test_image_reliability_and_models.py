@@ -10,7 +10,6 @@ import importlib.util
 import json
 import os
 import pathlib
-import socket
 import sys
 import tempfile
 import time
@@ -42,15 +41,7 @@ _HAS_PIL = importlib.util.find_spec("PIL") is not None
 _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 
 
-def _free_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _init_gloo_loopback_worker(
-    rank: int, world_size: int, port: int, work_dir: str
-) -> None:
+def _init_gloo_loopback_worker(rank: int, world_size: int, work_dir: str) -> None:
     torch.set_num_threads(1)
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     ready = pathlib.Path(work_dir) / f"ready_{rank}"
@@ -62,9 +53,11 @@ def _init_gloo_loopback_worker(
         if time.monotonic() > deadline:
             raise TimeoutError("Timed out waiting for Gloo worker startup")
         time.sleep(0.02)
+    # A FileStore in the per-spawn work dir needs no port, so no other process
+    # can take the rendezvous address between choosing it and binding it.
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{pathlib.Path(work_dir) / 'gloo_store'}",
         rank=rank,
         world_size=world_size,
     )
@@ -73,10 +66,9 @@ def _init_gloo_loopback_worker(
 def _run_gloo_workers(
     worker_fn: Any, nprocs: int, work_dir: str, extra_args: tuple = ()
 ) -> Dict[str, Any]:
-    port = _free_loopback_port()
     ctx = mp.start_processes(
         worker_fn,
-        args=(port, work_dir, *extra_args),
+        args=(work_dir, *extra_args),
         nprocs=nprocs,
         join=False,
         start_method="spawn",
@@ -100,8 +92,8 @@ def _run_gloo_workers(
     }
 
 
-def _cifar_ddp_download_worker(rank: int, port: int, work_dir: str) -> None:
-    _init_gloo_loopback_worker(rank, 2, port, work_dir)
+def _cifar_ddp_download_worker(rank: int, work_dir: str) -> None:
+    _init_gloo_loopback_worker(rank, 2, work_dir)
     try:
         sys.path.insert(0, _IMAGE_DIR)
         train_mod = importlib.import_module("train")
@@ -122,8 +114,8 @@ def _cifar_ddp_download_worker(rank: int, port: int, work_dir: str) -> None:
         dist.destroy_process_group()
 
 
-def _cifar_ddp_error_worker(rank: int, port: int, work_dir: str) -> None:
-    _init_gloo_loopback_worker(rank, 2, port, work_dir)
+def _cifar_ddp_error_worker(rank: int, work_dir: str) -> None:
+    _init_gloo_loopback_worker(rank, 2, work_dir)
     try:
         sys.path.insert(0, _IMAGE_DIR)
         train_mod = importlib.import_module("train")
@@ -150,8 +142,8 @@ def _cifar_ddp_error_worker(rank: int, port: int, work_dir: str) -> None:
         dist.destroy_process_group()
 
 
-def _cifar_ddp_multinode_cold_worker(rank: int, port: int, work_dir: str) -> None:
-    _init_gloo_loopback_worker(rank, 3, port, work_dir)
+def _cifar_ddp_multinode_cold_worker(rank: int, work_dir: str) -> None:
+    _init_gloo_loopback_worker(rank, 3, work_dir)
     try:
         sys.path.insert(0, _IMAGE_DIR)
         train_mod = importlib.import_module("train")
@@ -181,10 +173,8 @@ def _cifar_ddp_multinode_cold_worker(rank: int, port: int, work_dir: str) -> Non
         dist.destroy_process_group()
 
 
-def _cifar_ddp_probe_and_reopen_err_worker(
-    rank: int, port: int, work_dir: str, mode: str
-) -> None:
-    _init_gloo_loopback_worker(rank, 3, port, work_dir)
+def _cifar_ddp_probe_and_reopen_err_worker(rank: int, work_dir: str, mode: str) -> None:
+    _init_gloo_loopback_worker(rank, 3, work_dir)
     try:
         sys.path.insert(0, _IMAGE_DIR)
         train_mod = importlib.import_module("train")

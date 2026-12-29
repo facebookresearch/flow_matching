@@ -12,7 +12,17 @@ import sys
 import types
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 IMAGE_DIR = str(_REPO_ROOT / "examples" / "image")
@@ -125,7 +135,16 @@ def scoped_sys_path(
     stub_dict = dict(stubs) if stubs else {}
     saved_path = list(sys.path)
     saved_mods: Dict[str, Any] = {}
-    preexisting_ids: Dict[str, int] = {k: id(v) for k, v in sys.modules.items()}
+    # Keep references (not ids) so a module freed inside the scope cannot alias one.
+    preexisting: Dict[str, Any] = dict(sys.modules)
+    # Namespace packages can gain portions under `path`, and imports inside the
+    # scope bind child modules on them; snapshot their namespaces to undo that.
+    ns_parents: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+    for ns_name, ns_mod in preexisting.items():
+        if type(ns_mod) is types.ModuleType:
+            ns_dict = object.__getattribute__(ns_mod, "__dict__")
+            if "__path__" in ns_dict and ns_dict.get("__file__") is None:
+                ns_parents[ns_name] = (ns_dict, dict(ns_dict))
 
     def _matches_prefix_or_stub(name: str) -> bool:
         if name in stub_dict:
@@ -138,19 +157,32 @@ def scoped_sys_path(
         return _module_under_directory(mod, abs_dir)
 
     def _restore() -> None:
+        removed: List[Tuple[str, Any]] = []
         for name in list(sys.modules):
             mod = sys.modules.get(name, _MISSING)
             if mod is _MISSING:
                 continue
-            if preexisting_ids.get(name) != id(mod) and (
+            if preexisting.get(name, _MISSING) is not mod and (
                 _matches_prefix_or_stub(name) or _module_under_directory(mod, abs_dir)
             ):
                 sys.modules.pop(name, None)
+                removed.append((name, mod))
         for name, orig in saved_mods.items():
             if orig is _MISSING:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+        for name, mod in removed:
+            parent_name, _, child = name.rpartition(".")
+            parent = ns_parents.get(parent_name)
+            if parent is None:
+                continue
+            parent_dict, parent_before = parent
+            if mod is not None and parent_dict.get(child, _MISSING) is mod:
+                if child in parent_before:
+                    parent_dict[child] = parent_before[child]
+                else:
+                    del parent_dict[child]
         sys.path[:] = saved_path
 
     try:

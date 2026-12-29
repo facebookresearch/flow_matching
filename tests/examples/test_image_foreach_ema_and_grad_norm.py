@@ -409,7 +409,7 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                 torch.cuda.set_sync_debug_mode(prev_mode)
 
     def test_cifar10_unet_ema_update_dispatch_count_and_zero_cuda_syncs(self) -> None:
-        """Lock in <= 30 dispatched ops and 0 CUDA host syncs on real 390-param CIFAR-10 UNet."""
+        """Lock in <= 40 dispatched ops and 0 CUDA host syncs on real 390-param CIFAR-10 UNet."""
 
         # The number of aten.detach dispatches per Tensor.detach() differs between
         # PyTorch releases; detach only creates an alias, so it is not counted.
@@ -472,16 +472,25 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                     foreach_ops = [op for op in dc.ops if "_foreach_" in op]
                     self.assertGreaterEqual(len(foreach_ops), 1)
                     # 22 (CPU) / 29 (CUDA) non-detach dispatches on PyTorch 2.1.2, 2.4.1,
-                    # 2.5.1, 2.14.1 and 2.16; per-tensor updates need >= 3 per parameter.
+                    # 2.5.1, 2.14.1 and 2.16; per-tensor updates need >= 3 per parameter
+                    # (>= 1,170 here), so the bound leaves room for version drift.
                     self.assertLessEqual(
                         dc.count,
-                        30,
-                        f"Real CIFAR-10 UNet EMA.update_ema() dispatched {dc.count} non-detach ops on {dev} (expected <= 30)",
+                        40,
+                        f"Real CIFAR-10 UNet EMA.update_ema() dispatched {dc.count} non-detach ops on {dev} (expected <= 40)",
                     )
                     self.assertEqual(int(ema.num_updates.item()), 1)
-                    max_err = max(
-                        (sh.detach() - b - expected_weight).abs().max().item()
-                        for sh, b in zip(ema.shadow_params, before_shadows)
+                    # torch.amax propagates NaN, so a NaN in any shadow fails below
+                    # (Python's max() would skip a NaN after the first element).
+                    max_err = (
+                        torch.stack(
+                            [
+                                (sh.detach() - b - expected_weight).abs().amax()
+                                for sh, b in zip(ema.shadow_params, before_shadows)
+                            ]
+                        )
+                        .amax()
+                        .item()
                     )
                     self.assertLess(max_err, 1e-5)
                     del ema, before_shadows, tracked
