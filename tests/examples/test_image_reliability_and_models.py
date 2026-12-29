@@ -10,12 +10,14 @@ import importlib.util
 import json
 import os
 import pathlib
+import socket
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 from collections import OrderedDict
-from typing import Any, List
+from typing import Any, Dict, List
 from unittest.mock import patch
 
 import numpy as np
@@ -40,12 +42,66 @@ _HAS_PIL = importlib.util.find_spec("PIL") is not None
 _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 
 
-def _cifar_ddp_download_worker(rank: int, init_file: str, out_file: str) -> None:
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _init_gloo_loopback_worker(
+    rank: int, world_size: int, port: int, work_dir: str
+) -> None:
     torch.set_num_threads(1)
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    ready = pathlib.Path(work_dir) / f"ready_{rank}"
+    ready.write_text("1", encoding="utf-8")
+    deadline = time.monotonic() + 60.0
+    while not all(
+        (pathlib.Path(work_dir) / f"ready_{r}").exists() for r in range(world_size)
+    ):
+        if time.monotonic() > deadline:
+            raise TimeoutError("Timed out waiting for Gloo worker startup")
+        time.sleep(0.02)
     dist.init_process_group(
-        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
     )
+
+
+def _run_gloo_workers(
+    worker_fn: Any, nprocs: int, work_dir: str, extra_args: tuple = ()
+) -> Dict[str, Any]:
+    port = _free_loopback_port()
+    ctx = mp.start_processes(
+        worker_fn,
+        args=(port, work_dir, *extra_args),
+        nprocs=nprocs,
+        join=False,
+        start_method="spawn",
+    )
+    deadline = time.monotonic() + 180.0
+    while not ctx.join(timeout=1.0):
+        if time.monotonic() > deadline:
+            for p in ctx.processes:
+                p.terminate()
+            for p in ctx.processes:
+                p.join(timeout=5.0)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5.0)
+            raise TimeoutError(f"Gloo worker {worker_fn.__name__} timed out")
+    return {
+        str(rk): json.loads(
+            (pathlib.Path(work_dir) / f"rank_{rk}.json").read_text(encoding="utf-8")
+        )
+        for rk in range(nprocs)
+    }
+
+
+def _cifar_ddp_download_worker(rank: int, port: int, work_dir: str) -> None:
+    _init_gloo_loopback_worker(rank, 2, port, work_dir)
     try:
         sys.path.insert(0, _IMAGE_DIR)
         train_mod = importlib.import_module("train")
@@ -58,23 +114,16 @@ def _cifar_ddp_download_worker(rank: int, init_file: str, out_file: str) -> None
         args = argparse.Namespace(dataset="cifar10", data_path="/tmp/fake_cifar_r4")
         with patch.object(train_mod.datasets, "CIFAR10", side_effect=_fake_cifar):
             train_mod._build_dataset(args)
-        gathered: List[Any] = [None, None]
-        dist.all_gather_object(gathered, (rank, seen_downloads))
-        if rank == 0:
-            pathlib.Path(out_file).write_text(
-                json.dumps(dict(gathered)), encoding="utf-8"
-            )
+        (pathlib.Path(work_dir) / f"rank_{rank}.json").write_text(
+            json.dumps(seen_downloads), encoding="utf-8"
+        )
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
-def _cifar_ddp_error_worker(rank: int, init_file: str, out_file: str) -> None:
-    torch.set_num_threads(1)
-    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
-    dist.init_process_group(
-        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
-    )
+def _cifar_ddp_error_worker(rank: int, port: int, work_dir: str) -> None:
+    _init_gloo_loopback_worker(rank, 2, port, work_dir)
     try:
         sys.path.insert(0, _IMAGE_DIR)
         train_mod = importlib.import_module("train")
@@ -93,28 +142,21 @@ def _cifar_ddp_error_worker(rank: int, init_file: str, out_file: str) -> None:
                 train_mod._build_dataset(args)
         except RuntimeError as exc:
             err_str = str(exc)
-        gathered: List[Any] = [None, None]
-        dist.all_gather_object(gathered, (rank, err_str))
-        if rank == 0:
-            pathlib.Path(out_file).write_text(
-                json.dumps(dict(gathered)), encoding="utf-8"
-            )
+        (pathlib.Path(work_dir) / f"rank_{rank}.json").write_text(
+            json.dumps(err_str), encoding="utf-8"
+        )
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
-def _cifar_ddp_multinode_cold_worker(rank: int, init_file: str, out_file: str) -> None:
-    torch.set_num_threads(1)
-    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
-    dist.init_process_group(
-        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=3
-    )
+def _cifar_ddp_multinode_cold_worker(rank: int, port: int, work_dir: str) -> None:
+    _init_gloo_loopback_worker(rank, 3, port, work_dir)
     try:
         sys.path.insert(0, _IMAGE_DIR)
         train_mod = importlib.import_module("train")
         host_name = "hostA" if rank == 0 else "hostB"
-        marker = pathlib.Path(f"{out_file}.hostB_ready")
+        marker = pathlib.Path(work_dir) / "hostB_ready"
         seen_downloads: List[bool] = []
 
         def _local_cifar(root, train=True, download=False, transform=None):
@@ -131,25 +173,18 @@ def _cifar_ddp_multinode_cold_worker(rank: int, init_file: str, out_file: str) -
             patch.object(train_mod.datasets, "CIFAR10", side_effect=_local_cifar),
         ):
             train_mod._build_dataset(args)
-        gathered: List[Any] = [None, None, None]
-        dist.all_gather_object(gathered, (rank, seen_downloads))
-        if rank == 0:
-            pathlib.Path(out_file).write_text(
-                json.dumps(dict(gathered)), encoding="utf-8"
-            )
+        (pathlib.Path(work_dir) / f"rank_{rank}.json").write_text(
+            json.dumps(seen_downloads), encoding="utf-8"
+        )
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
 def _cifar_ddp_probe_and_reopen_err_worker(
-    rank: int, init_file: str, out_file: str, mode: str
+    rank: int, port: int, work_dir: str, mode: str
 ) -> None:
-    torch.set_num_threads(1)
-    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
-    dist.init_process_group(
-        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=3
-    )
+    _init_gloo_loopback_worker(rank, 3, port, work_dir)
     try:
         sys.path.insert(0, _IMAGE_DIR)
         train_mod = importlib.import_module("train")
@@ -177,12 +212,9 @@ def _cifar_ddp_probe_and_reopen_err_worker(
                 train_mod._build_dataset(args)
         except RuntimeError as exc:
             err_str = str(exc)
-        gathered: List[Any] = [None, None, None]
-        dist.all_gather_object(gathered, (rank, err_str))
-        if rank == 0:
-            pathlib.Path(out_file).write_text(
-                json.dumps(dict(gathered)), encoding="utf-8"
-            )
+        (pathlib.Path(work_dir) / f"rank_{rank}.json").write_text(
+            json.dumps(err_str), encoding="utf-8"
+        )
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -940,41 +972,25 @@ class TestImageReliabilityAndModels(unittest.TestCase):
         Image = importlib.import_module("PIL.Image")
         with tempfile.TemporaryDirectory() as td:
             # 1) 2-rank Gloo CIFAR-10 download coordinates via broadcast (only rank 0 downloads).
-            init_f = os.path.join(td, "cifar_gloo")
-            out_f = os.path.join(td, "cifar_out.json")
-            mp.spawn(
-                _cifar_ddp_download_worker,
-                args=(init_f, out_f),
-                nprocs=2,
-                join=True,
-            )
-            seen = json.loads(pathlib.Path(out_f).read_text(encoding="utf-8"))
+            dl_dir = pathlib.Path(td) / "dl"
+            dl_dir.mkdir()
+            seen = _run_gloo_workers(_cifar_ddp_download_worker, 2, str(dl_dir))
             self.assertEqual(seen["0"], [True])
             self.assertEqual(seen["1"], [False])
 
             # 1b) Rank-0 download failure propagates collectively to peers with zero barrier hang.
-            err_init = os.path.join(td, "cifar_err_gloo")
-            err_out = os.path.join(td, "cifar_err_out.json")
-            mp.spawn(
-                _cifar_ddp_error_worker,
-                args=(err_init, err_out),
-                nprocs=2,
-                join=True,
-            )
-            errs = json.loads(pathlib.Path(err_out).read_text(encoding="utf-8"))
+            err_dir = pathlib.Path(td) / "err"
+            err_dir.mkdir()
+            errs = _run_gloo_workers(_cifar_ddp_error_worker, 2, str(err_dir))
             self.assertIn("disk full", errs["0"])
             self.assertIn("disk full", errs["1"])
 
             # 1c) Multi-node cold cache: rank 0 (hostA), ranks 1 & 2 (hostB) -> only rank 1 downloads on hostB.
-            mn_init = os.path.join(td, "cifar_mn_gloo")
-            mn_out = os.path.join(td, "cifar_mn_out.json")
-            mp.spawn(
-                _cifar_ddp_multinode_cold_worker,
-                args=(mn_init, mn_out),
-                nprocs=3,
-                join=True,
+            mn_dir = pathlib.Path(td) / "mn"
+            mn_dir.mkdir()
+            mn_seen = _run_gloo_workers(
+                _cifar_ddp_multinode_cold_worker, 3, str(mn_dir)
             )
-            mn_seen = json.loads(pathlib.Path(mn_out).read_text(encoding="utf-8"))
             self.assertEqual(mn_seen["0"], [True])
             self.assertEqual(mn_seen["1"], [False, True])
             self.assertEqual(mn_seen["2"], [False, False])
@@ -985,15 +1001,14 @@ class TestImageReliabilityAndModels(unittest.TestCase):
                 ("reopen_err", "reopen failed on rank 2"),
             ):
                 with self.subTest(ddp_error_mode=mode):
-                    p_init = os.path.join(td, f"cifar_{mode}_gloo")
-                    p_out = os.path.join(td, f"cifar_{mode}_out.json")
-                    mp.spawn(
+                    p_dir = pathlib.Path(td) / f"mode_{mode}"
+                    p_dir.mkdir()
+                    p_errs = _run_gloo_workers(
                         _cifar_ddp_probe_and_reopen_err_worker,
-                        args=(p_init, p_out, mode),
-                        nprocs=3,
-                        join=True,
+                        3,
+                        str(p_dir),
+                        extra_args=(mode,),
                     )
-                    p_errs = json.loads(pathlib.Path(p_out).read_text(encoding="utf-8"))
                     for rk in ("0", "1", "2"):
                         self.assertIn(needle, p_errs[rk])
 

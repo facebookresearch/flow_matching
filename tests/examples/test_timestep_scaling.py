@@ -264,9 +264,8 @@ class TestTimestepScaling(unittest.TestCase):
             encoding="utf-8"
         )
         match = re.search(r"^\s*time_factor:\s*([0-9]+(?:\.[0-9]+)?)\b", cfg_text, re.M)
-        self.assertIsNotNone(match)
         if match is None:
-            return
+            self.fail("examples/text/configs/config.yaml missing time_factor entry")
         cfg_time_factor = float(match.group(1))
         self.assertEqual(cfg_time_factor, 1000.0)
 

@@ -31,18 +31,6 @@ _IMAGE_DIR = os.path.join(_REPO_ROOT, "examples", "image")
 _TEXT_DIR = os.path.join(_REPO_ROOT, "examples", "text")
 
 
-def _module_under_directory(mod: object, directory: str) -> bool:
-    mod_file = getattr(mod, "__file__", None)
-    if isinstance(mod_file, str) and mod_file.startswith(directory):
-        return True
-    mod_path = getattr(mod, "__path__", None)
-    if mod_path is not None:
-        return any(
-            isinstance(entry, str) and entry.startswith(directory) for entry in mod_path
-        )
-    return False
-
-
 if __package__:
     from ._example_test_utils import (
         load_module_from_file as _shared_load_module,
@@ -98,9 +86,8 @@ class TestImageExampleComponents(unittest.TestCase):
                     opt_cont.step()
 
                 for param in (unet.input_blocks[0][0].weight, unet.label_emb.weight):
-                    self.assertIsNotNone(param.grad)
                     if param.grad is None:
-                        return
+                        self.fail("missing input-layer or label-embedding gradient")
                     self.assertTrue(torch.isfinite(param.grad).all())
                     self.assertGreater(param.grad.abs().sum().item(), 0.0)
 
@@ -135,9 +122,8 @@ class TestImageExampleComponents(unittest.TestCase):
                     opt_disc.step()
 
                 pix_grad = dunet.pixel_embedding.embedding_table.weight.grad
-                self.assertIsNotNone(pix_grad)
                 if pix_grad is None:
-                    return
+                    self.fail("missing discrete UNet pixel-embedding gradient")
                 self.assertTrue(torch.isfinite(pix_grad).all())
                 self.assertGreater(pix_grad.abs().sum().item(), 0.0)
 

@@ -309,9 +309,10 @@ class TestImageUNetSDPA(unittest.TestCase):
                                     primal_y, tangent_y = (
                                         torch.autograd.forward_ad.unpack_dual(dual_y)
                                     )
-                                    self.assertIsNotNone(tangent_y)
                                     if tangent_y is None:
-                                        return
+                                        self.fail(
+                                            "forward AD unpack_dual returned None tangent"
+                                        )
                                     torch.testing.assert_close(
                                         primal_y.double(), y_ref, rtol=tol, atol=tol
                                     )
@@ -637,10 +638,10 @@ class TestImageUNetSDPA(unittest.TestCase):
                     finally:
                         F.scaled_dot_product_attention = orig_sdpa  # type: ignore[assignment]
                     self.assertEqual(sdpa_calls, 2)
-                    self.assertIsNotNone(x_n.grad)
-                    self.assertIsNotNone(x_sc.grad)
                     if x_n.grad is None or x_sc.grad is None:
-                        return
+                        self.fail(
+                            "expected non-None input gradients for SDPA parity check"
+                        )
                     self.assertIsNot(x_sc, x_n)
                     torch.testing.assert_close(
                         x_sc.grad, x_n.grad, rtol=1e-5, atol=1e-5

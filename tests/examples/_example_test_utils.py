@@ -44,16 +44,23 @@ def _path_is_under(path_str: Any, root: str) -> bool:
     try:
         raw = os.fspath(path_str)
         norm = os.path.normpath(raw) if os.path.isabs(raw) else os.path.abspath(raw)
-        return os.path.commonpath([norm, root]) == root
+        prefix = root.rstrip(os.sep) + os.sep
+        return norm == root or norm.startswith(prefix)
     except (ValueError, OSError):
         return False
 
 
 def _module_under_directory(mod: Any, directory: str) -> bool:
-    mod_file = getattr(mod, "__file__", None)
+    # Only inspect genuine ModuleType instances via raw __dict__ so custom
+    # sys.modules entries and importlib.util._LazyModule never trigger __getattr__
+    # or lazy execution during test cleanup.
+    if type(mod) is not types.ModuleType:
+        return False
+    mod_dict = object.__getattribute__(mod, "__dict__")
+    mod_file = mod_dict.get("__file__")
     if mod_file is not None and _path_is_under(mod_file, directory):
         return True
-    mod_path = getattr(mod, "__path__", None)
+    mod_path = mod_dict.get("__path__")
     if isinstance(mod_path, Iterable):
         try:
             entries = list(mod_path)
@@ -118,31 +125,26 @@ def scoped_sys_path(
     stub_dict = dict(stubs) if stubs else {}
     saved_path = list(sys.path)
     saved_mods: Dict[str, Any] = {}
+    preexisting_ids: Dict[str, int] = {k: id(v) for k, v in sys.modules.items()}
 
-    def _matches(name: str, mod: Any) -> bool:
+    def _matches_prefix_or_stub(name: str) -> bool:
         if name in stub_dict:
             return True
-        if any(name == p or name.startswith(p + ".") for p in prefix_tuple):
+        return any(name == p or name.startswith(p + ".") for p in prefix_tuple)
+
+    def _matches(name: str, mod: Any) -> bool:
+        if _matches_prefix_or_stub(name):
             return True
         return _module_under_directory(mod, abs_dir)
 
-    for name in list(sys.modules):
-        mod = sys.modules.get(name, _MISSING)
-        if mod is not _MISSING and _matches(name, mod):
-            saved_mods[name] = mod
-            sys.modules.pop(name, None)
-    for name in stub_dict:
-        if name not in saved_mods:
-            saved_mods[name] = sys.modules.get(name, _MISSING)
-        sys.modules[name] = stub_dict[name]
-
-    sys.path.insert(0, path)
-    try:
-        yield
-    finally:
+    def _restore() -> None:
         for name in list(sys.modules):
             mod = sys.modules.get(name, _MISSING)
-            if mod is not _MISSING and _matches(name, mod):
+            if mod is _MISSING:
+                continue
+            if preexisting_ids.get(name) != id(mod) and (
+                _matches_prefix_or_stub(name) or _module_under_directory(mod, abs_dir)
+            ):
                 sys.modules.pop(name, None)
         for name, orig in saved_mods.items():
             if orig is _MISSING:
@@ -150,6 +152,26 @@ def scoped_sys_path(
             else:
                 sys.modules[name] = orig
         sys.path[:] = saved_path
+
+    try:
+        for name in list(sys.modules):
+            mod = sys.modules.get(name, _MISSING)
+            if mod is not _MISSING and _matches(name, mod):
+                saved_mods[name] = mod
+                sys.modules.pop(name, None)
+        for name in stub_dict:
+            if name not in saved_mods:
+                saved_mods[name] = sys.modules.get(name, _MISSING)
+            sys.modules[name] = stub_dict[name]
+        sys.path.insert(0, path)
+    except BaseException:
+        _restore()
+        raise
+
+    try:
+        yield
+    finally:
+        _restore()
 
 
 @contextmanager

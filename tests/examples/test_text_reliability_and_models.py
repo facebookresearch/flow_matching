@@ -379,9 +379,8 @@ class TestTextReliabilityAndModels(unittest.TestCase):
                 logits_ref.flatten(0, 1), torch.zeros(16, dtype=torch.long)
             )
             loss_ref.backward()
-            self.assertIsNotNone(b_ref.grad)
             if b_ref.grad is None:
-                return
+                self.fail("missing reference float32 cross-entropy gradient")
             g0 = captured_grads[0][0]
             self.assertLess(float(g0.item()), -1e-6)
             torch.testing.assert_close(g0.float(), b_ref.grad[0], rtol=1e-2, atol=1e-7)

@@ -1,0 +1,167 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import importlib
+import importlib.util
+import os
+import sys
+import tempfile
+import types
+import unittest
+from typing import Any, Dict
+
+if __package__:
+    from ._example_test_utils import (
+        dummy_hf_stubs,
+        IMAGE_DIR,
+        scoped_image_env,
+        scoped_sys_path,
+        scoped_text_env,
+    )
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        dummy_hf_stubs,
+        IMAGE_DIR,
+        scoped_image_env,
+        scoped_sys_path,
+        scoped_text_env,
+    )
+
+_MISSING = object()
+
+
+def _is_under(path: Any, directory: str) -> bool:
+    return isinstance(path, str) and os.path.abspath(path).startswith(
+        os.path.abspath(directory) + os.sep
+    )
+
+
+class TestExampleTestUtils(unittest.TestCase):
+    def _save(self, *names: str) -> Dict[str, Any]:
+        saved: Dict[str, Any] = {n: sys.modules.get(n, _MISSING) for n in names}
+
+        def _restore() -> None:
+            for n, v in saved.items():
+                if v is _MISSING:
+                    sys.modules.pop(n, None)
+                else:
+                    sys.modules[n] = v
+
+        self.addCleanup(_restore)
+        return saved
+
+    def test_stub_scope_preserves_blocked_none_entries_and_restores_modules(
+        self,
+    ) -> None:
+        self._save("datasets", "transformers", "transformers.tokenization_utils")
+        sys.modules["datasets"] = None  # type: ignore[assignment]
+        sys.modules.pop("transformers", None)
+        sys.modules.pop("transformers.tokenization_utils", None)
+        stubs = dummy_hf_stubs()
+        with scoped_text_env(stubs=stubs):
+            self.assertIs(sys.modules["datasets"], stubs["datasets"])
+            self.assertIs(sys.modules["transformers"], stubs["transformers"])
+        self.assertIn("datasets", sys.modules)
+        self.assertIsNone(sys.modules["datasets"])
+        self.assertNotIn("transformers", sys.modules)
+        self.assertNotIn("transformers.tokenization_utils", sys.modules)
+
+    def test_scope_restores_sys_path_and_removes_directory_modules(self) -> None:
+        path_before = list(sys.path)
+        alias = "_test_example_utils_alias_nn"
+        self._save(alias)
+        with scoped_sys_path(IMAGE_DIR):
+            sys.path.append(os.path.join(IMAGE_DIR, "_not_a_real_dir"))
+            try:
+                nn_mod = importlib.import_module("models.nn")
+                importlib.import_module("training.edm_time_discretization")
+            except ImportError as exc:
+                self.fail(f"examples/image modules not importable in scope: {exc}")
+            self.assertTrue(_is_under(nn_mod.__file__, IMAGE_DIR))
+            spec = importlib.util.spec_from_file_location(
+                alias, os.path.join(IMAGE_DIR, "models", "nn.py")
+            )
+            if spec is None or spec.loader is None:
+                self.fail("could not build a module spec for models/nn.py")
+            alias_mod = importlib.util.module_from_spec(spec)
+            sys.modules[alias] = alias_mod
+            spec.loader.exec_module(alias_mod)
+        self.assertEqual(sys.path, path_before)
+        for name in ("models", "models.nn", "training", alias):
+            self.assertNotIn(name, sys.modules)
+
+    def test_scope_replaces_stale_prefix_package_and_restores_it(self) -> None:
+        self._save("models", "models.nn")
+        stale = types.ModuleType("models")
+        stale.__path__ = []  # type: ignore[attr-defined]
+        sys.modules["models"] = stale
+        with scoped_image_env():
+            try:
+                nn_mod = importlib.import_module("models.nn")
+            except ImportError as exc:
+                self.fail(f"stale 'models' package shadowed examples/image: {exc}")
+            self.assertTrue(_is_under(nn_mod.__file__, IMAGE_DIR))
+        self.assertIs(sys.modules.get("models"), stale)
+        self.assertNotIn("models.nn", sys.modules)
+
+    def test_scope_does_not_trigger_lazy_module_loader(self) -> None:
+        lazy_name = "_test_example_utils_lazy_probe"
+        self._save(lazy_name)
+        with tempfile.TemporaryDirectory() as td:
+            marker = os.path.join(td, "executed.txt")
+            src = os.path.join(td, f"{lazy_name}.py")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"with open({marker!r}, 'w', encoding='utf-8') as f: f.write('ran')\n"
+                )
+            spec = importlib.util.spec_from_file_location(lazy_name, src)
+            if spec is None or spec.loader is None:
+                self.fail("could not build lazy module spec")
+            spec.loader = importlib.util.LazyLoader(spec.loader)
+            lazy_mod = importlib.util.module_from_spec(spec)
+            sys.modules[lazy_name] = lazy_mod
+            spec.loader.exec_module(lazy_mod)
+            with scoped_image_env():
+                pass
+            self.assertFalse(
+                os.path.exists(marker),
+                "scoped_image_env triggered importlib.util.LazyLoader execution",
+            )
+            self.assertIs(sys.modules.get(lazy_name), lazy_mod)
+
+    def test_scope_preserves_preexisting_unrelated_namespace_parent(self) -> None:
+        pkg_name = "_test_ns_parent_probe"
+        self._save(pkg_name, f"{pkg_name}.other", f"{pkg_name}.inner")
+        with tempfile.TemporaryDirectory() as td:
+            root_a = os.path.join(td, "a")
+            root_b = os.path.join(td, "b")
+            os.makedirs(os.path.join(root_a, pkg_name))
+            os.makedirs(os.path.join(root_b, pkg_name))
+            with open(
+                os.path.join(root_a, pkg_name, "other.py"), "w", encoding="utf-8"
+            ) as fh:
+                fh.write("VAL = 1\n")
+            with open(
+                os.path.join(root_b, pkg_name, "inner.py"), "w", encoding="utf-8"
+            ) as fh:
+                fh.write("VAL = 2\n")
+            saved_path = list(sys.path)
+            sys.path.insert(0, root_a)
+            try:
+                other_mod = importlib.import_module(f"{pkg_name}.other")
+                parent_before = sys.modules[pkg_name]
+                with scoped_sys_path(root_b):
+                    inner_mod = importlib.import_module(f"{pkg_name}.inner")
+                    self.assertEqual(inner_mod.VAL, 2)
+                self.assertIs(sys.modules.get(pkg_name), parent_before)
+                self.assertIs(sys.modules.get(f"{pkg_name}.other"), other_mod)
+                self.assertNotIn(f"{pkg_name}.inner", sys.modules)
+            finally:
+                sys.path[:] = saved_path
+
+
+if __name__ == "__main__":
+    unittest.main()
