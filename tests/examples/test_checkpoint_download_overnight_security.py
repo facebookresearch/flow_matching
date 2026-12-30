@@ -148,6 +148,29 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             self.assertEqual(
                 captured[0].full_url, "https://cdn.example.org/b?sig=SECRET_SIG"
             )
+            self.assertEqual(captured[0].get_method(), "GET")
+
+            # HEAD method must be preserved across 307 and 308 redirects (not downgraded to GET).
+            for head_code, head_msg in (
+                (307, "Temporary Redirect"),
+                (308, "Permanent Redirect"),
+            ):
+                head_req = urllib.request.Request(
+                    "https://hub.example.org/a?token=SECRET_HEAD", method="HEAD"
+                )
+                head_fp, _ = _make_redirect_response(
+                    head_req.full_url,
+                    head_code,
+                    head_msg,
+                    location="https://cdn.example.org/b?sig=SECRET_SIG",
+                )
+                captured.clear()
+                handler.http_error_308(
+                    head_req, head_fp, head_code, head_msg, head_fp.headers
+                )
+                self.assertTrue(head_fp.closed)
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0].get_method(), "HEAD")
 
             # HTTPError raised by super().redirect_request (POST 307/308) must preserve
             # the original status code, redact exc.url / exc.filename, and close exc & fp.

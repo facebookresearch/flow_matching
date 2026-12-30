@@ -7,6 +7,7 @@
 import errno
 import hashlib
 import http.client
+import io
 import ipaddress
 import os
 import re
@@ -316,13 +317,17 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         if newurl is None or header_key is None:
             if fp is not None:
                 fp.close()
-            raise urllib.error.HTTPError(
+            # Pass an empty BytesIO (closed immediately) rather than None so Python 3.10.9
+            # HTTPError.__init__ still initializes addinfourl attributes (`.url`/`.closed`).
+            missing_err = urllib.error.HTTPError(
                 str(redact_checkpoint_url(req.full_url, assume_url=True)),
                 code,
                 msg,
                 headers,
-                None,
+                io.BytesIO(),
             )
+            missing_err.close()
+            raise missing_err
 
         try:
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in newurl):
@@ -376,11 +381,14 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
             # Python 3.10's HTTPRedirectHandler.redirect_request accepts (301, 302, 303, 307)
             # only (308 was added in 3.11); 307 preserves GET/HEAD semantics identically
             # while non-GET/HEAD methods keep code 308 for accurate HTTPError reporting.
+            # Pass an empty BytesIO when fp is None so Python 3.10.9 HTTPError.__init__
+            # initializes addinfourl attributes (`.url`/`.closed`) without KeyError('file').
             effective_code = (
                 307 if code == 308 and req.get_method() in ("GET", "HEAD") else code
             )
+            super_fp = fp if fp is not None else io.BytesIO()
             new_req = super().redirect_request(
-                req, fp, effective_code, msg, headers, validated
+                req, super_fp, effective_code, msg, headers, validated
             )
         except urllib.error.HTTPError as exc:
             redacted_exc_url = str(redact_checkpoint_url(exc.url, assume_url=True))
@@ -397,6 +405,10 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
                 fp.close()
             raise
         if new_req is not None:
+            # stdlib HTTPRedirectHandler constructs a new Request without method=,
+            # silently downgrading HEAD to GET on 307/308; preserve HEAD per RFC 9110.
+            if code in (307, 308) and req.get_method() == "HEAD":
+                new_req.method = "HEAD"
             # Never forward Proxy-Authorization, Authorization, or Cookie across redirects
             # (prevents HTTPS_PROXY credentials leaking to a NO_PROXY origin server).
             for key in list(new_req.headers.keys()):
