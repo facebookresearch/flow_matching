@@ -199,10 +199,10 @@ def _blend_cfg(
             # 1 / p overflows float32 backward/forward AD below finfo.tiny.
             log_c = torch.where(uc >= tiny, log_c, log_c.detach())
             log_u = torch.where(uu >= tiny, log_u, log_u.detach())
-        diff = log_c - log_u
         if abs(scale) > float(torch.finfo(acc_dtype).max) * 1e-4:
             # Shift diff by its unmasked row extremum before scaling so
             # scale * (diff - shift) <= 0 never overflows to +inf inside softmax.
+            diff = log_c - log_u
             if scale > 0.0:
                 shift_in = torch.where(
                     mask_zero, diff.new_full((), float("-inf")), diff
@@ -215,8 +215,12 @@ def _blend_cfg(
                 torch.isfinite(shift), shift, shift.new_zeros(())
             ).detach()
             guided_logits = log_u + scale * (diff - shift)
+        elif abs(scale - 1.0) < 0.5:
+            # Anchor at log_c near w = 1 so float32 preserves tiny (1 - w)
+            # terms (e.g. w = 1 +- 2^-27) in both forward and backward/JVP!
+            guided_logits = log_c + (1.0 - scale) * (log_u - log_c)
         else:
-            guided_logits = log_u + scale * diff
+            guided_logits = log_u + scale * (log_c - log_u)
         guided_logits = torch.where(
             mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
         )
@@ -756,17 +760,18 @@ class CFGModelWrapper(ModelWrapper):
             raise ValueError(
                 f"Time tensor shape {tuple(t.shape)} cannot broadcast to output shape {tuple(u_cond.shape)}."
             )
-        # Mask u_uncond outside guidance_interval BEFORE blending so singular
-        # unconditional predictions outside the interval never leak NaN gradients
-        # or create artificial 0.0 log_prob entries.
-        fallback_uncond = (
-            torch.ones_like(u_uncond)
-            if self.mode == "log_prob"
-            else torch.zeros_like(u_uncond)
-        )
-        safe_uncond = torch.where(mask, u_uncond, fallback_uncond)
+        # Mask BOTH u_cond and u_uncond outside guidance_interval with matched
+        # finite constants (ones for log_prob so both sides have log == 0 even
+        # across differing dtypes, zeros for linear) so neither singular outputs
+        # nor artificial extreme-w log gaps can leak NaN gradients!
+        if self.mode == "log_prob":
+            safe_cond = torch.where(mask, u_cond, torch.ones_like(u_cond))
+            safe_uncond = torch.where(mask, u_uncond, torch.ones_like(u_uncond))
+        else:
+            safe_cond = torch.where(mask, u_cond, torch.zeros_like(u_cond))
+            safe_uncond = torch.where(mask, u_uncond, torch.zeros_like(u_uncond))
         if scale == 0.0:
             guided = safe_uncond.to(dtype=out_dtype)
         else:
-            guided = _blend_cfg(u_cond, safe_uncond, scale, self.mode)
+            guided = _blend_cfg(safe_cond, safe_uncond, scale, self.mode)
         return torch.where(mask, guided, u_cond.to(dtype=out_dtype))

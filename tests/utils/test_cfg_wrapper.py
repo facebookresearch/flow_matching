@@ -1997,8 +1997,70 @@ class TestCFGModelWrapper(unittest.TestCase):
             def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
                 return (x + y).softmax(dim=-1)
 
+        class _NearOneProbModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                p = x * y + (1.0 - y) * 0.5
+                return torch.cat((p, 1.0 - p), dim=1)
+
         for dev in self._devices():
             with self.subTest(device=dev):
+                # 0. Near w = 1 (w = 1 +- 2^-27) in float32 mode="log_prob" preserves
+                #    exact (1 - w) VJP and JVP (approx -+0.25, NOT 0.0)!
+                for sign in (1.0, -1.0):
+                    w_n1 = 1.0 + sign * (2.0**-27)
+                    for batched_n1 in (False, True):
+                        cfg_n1 = CFGModelWrapper(
+                            _NearOneProbModel(),
+                            uncond_kwargs={"y": torch.ones(1, 1, device=dev)},
+                            guidance_scale=w_n1,
+                            mode="log_prob",
+                            batched=batched_n1,
+                        )
+                        x_n1 = torch.full(
+                            (1, 1), 2.0**-27, device=dev, requires_grad=True
+                        )
+                        y_c0 = torch.zeros(1, 1, device=dev)
+                        t_n1 = torch.tensor(0.5, device=dev)
+                        out_n1 = cfg_n1(x_n1, t_n1, y=y_c0)
+                        (gx_n1,) = torch.autograd.grad(out_n1[0, 0], (x_n1,))
+                        expected_g = -0.25 * sign
+                        self.assertAlmostEqual(
+                            float(gx_n1.item()), expected_g, delta=1e-4
+                        )
+                        jvp_n1 = torch.func.jvp(
+                            lambda xx: cfg_n1(xx, t_n1, y=y_c0)[0, 0],
+                            (x_n1.detach(),),
+                            (torch.ones_like(x_n1),),
+                        )
+                        self.assertAlmostEqual(
+                            float(jvp_n1[1].item()), expected_g, delta=1e-4
+                        )
+
+                # 0b. Finite softmax(x) with guidance_interval=(0.25, 0.75) and huge
+                #     w = 2^122 must not leak NaN from an artificial inactive log gap!
+                cfg_h122 = CFGModelWrapper(
+                    _SoftmaxAddModel(),
+                    uncond_kwargs={"y": torch.zeros(2, 2, device=dev)},
+                    guidance_scale=float(2**122),
+                    guidance_interval=(0.25, 0.75),
+                    mode="log_prob",
+                    batched=False,
+                )
+                x_h122 = torch.tensor(
+                    [[0.0, 0.0], [1.0, 2.0]], device=dev, requires_grad=True
+                )
+                out_h122 = cfg_h122(
+                    x_h122,
+                    torch.tensor([0.5, 0.875], device=dev),
+                    y=torch.zeros(2, 2, device=dev),
+                )
+                (gx_h122,) = torch.autograd.grad(out_h122[1, 0], (x_h122,))
+                torch.testing.assert_close(
+                    gx_h122[1],
+                    torch.tensor([0.19661193, -0.19661193], device=dev),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
                 # 1. Extreme |guidance_scale| in mode="log_prob" centers diff before
                 #    multiplying so softmax never sees (+inf) - (+inf) = NaN!
                 for dt, w_big in (
