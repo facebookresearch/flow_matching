@@ -8,7 +8,7 @@ import copy
 import math
 import pickle
 import unittest
-from typing import Callable
+from typing import Callable, cast
 
 import torch
 
@@ -1949,3 +1949,172 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     out = st(x=torch.ones((2, 1), dtype=torch.float64, device=dev), t=r)
                     self.assertTrue(torch.isnan(out[0]).all())
                     self.assertTrue(torch.isfinite(out[1]).all())
+
+    def test_extra_repr_is_safe_and_omits_module_children(self) -> None:
+        """ScheduleTransformedModel.extra_repr avoids user __eq__, handles object.__new__, and skips nn.Module children."""
+
+        class _RaisingEqScheduler(CondOTScheduler):
+            def __eq__(self, other: object) -> bool:
+                raise RuntimeError("boom")
+
+        class _TensorEqScheduler(CondOTScheduler):
+            def __eq__(self, other: object) -> object:  # type: ignore[override]
+                return torch.tensor([True, False])
+
+        class _ModuleScheduler(ConvexScheduler, torch.nn.Module):
+            def __init__(self) -> None:
+                torch.nn.Module.__init__(self)
+                self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                return SchedulerOutput(
+                    t, 1.0 - t, torch.ones_like(t), -torch.ones_like(t)
+                )
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                return kappa
+
+        class _ZeroModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return torch.zeros_like(x)
+
+        st_plain = ScheduleTransformedModel(
+            _ZeroModel(), CondOTScheduler(), CosineScheduler()
+        )
+        self.assertEqual(
+            st_plain.extra_repr(),
+            "original_scheduler=CondOTScheduler(), new_scheduler=CosineScheduler()",
+        )
+        st_params = ScheduleTransformedModel(
+            _R4ConstModel(1.0), PolynomialConvexScheduler(2.0), VPScheduler(0.1, 20.0)
+        )
+        self.assertEqual(
+            st_params.extra_repr(),
+            "original_scheduler=PolynomialConvexScheduler(n=2.0), "
+            "new_scheduler=VPScheduler(beta_min=0.1, beta_max=20.0)",
+        )
+        self.assertEqual(repr(pickle.loads(pickle.dumps(st_params))), repr(st_params))
+        self.assertEqual(repr(copy.deepcopy(st_params)), repr(st_params))
+
+        # Scheduler __repr__, __getattr__ and properties are never called, so a
+        # scheduler that refers back to the model cannot recurse.
+        repr_calls: list[str] = []
+
+        class _BackRefScheduler(CondOTScheduler):
+            owner: object = None
+
+            def __repr__(self) -> str:
+                repr_calls.append("back_ref")
+                return f"_BackRefScheduler(owner={self.owner!r})"
+
+        class _RaisingReprScheduler(CondOTScheduler):
+            def __repr__(self) -> str:
+                repr_calls.append("raising")
+                raise RuntimeError("repr")
+
+        class _RaisingGetattrScheduler(CondOTScheduler):
+            def __getattr__(self, name: str) -> object:
+                raise RuntimeError(name)
+
+        class _RaisingPropertyPoly(PolynomialConvexScheduler):
+            @property
+            def n(self) -> float:  # type: ignore[override]
+                raise RuntimeError("n")
+
+            @n.setter
+            def n(self, value: float) -> None:
+                pass
+
+        back_ref = _BackRefScheduler()
+        for sched_r, expected in (
+            (back_ref, "_BackRefScheduler"),
+            (_RaisingReprScheduler(), "_RaisingReprScheduler"),
+            (_RaisingGetattrScheduler(), "_RaisingGetattrScheduler"),
+            (_RaisingPropertyPoly(2.0), "_RaisingPropertyPoly"),
+        ):
+            for slot in ("original", "new"):
+                st_r = ScheduleTransformedModel(
+                    _ZeroModel(),
+                    sched_r if slot == "original" else CondOTScheduler(),
+                    sched_r if slot == "new" else CondOTScheduler(),
+                )
+                back_ref.owner = st_r
+                self.assertIn(
+                    f"{slot}_scheduler={expected}", st_r.extra_repr().split(", ")
+                )
+                full_r = repr(st_r)
+                self.assertIn(st_r.extra_repr(), full_r)
+                self.assertNotIn("0x", full_r)
+        self.assertEqual(repr_calls, [])
+        poly_bad = PolynomialConvexScheduler(2.0)
+        poly_bad.n = cast(float, _RaisingReprScheduler())
+        self.assertIn(
+            "original_scheduler=PolynomialConvexScheduler,",
+            ScheduleTransformedModel(
+                _ZeroModel(), poly_bad, CondOTScheduler()
+            ).extra_repr(),
+        )
+        st_uninit = ScheduleTransformedModel(
+            _ZeroModel(),
+            object.__new__(PolynomialConvexScheduler),
+            object.__new__(VPScheduler),
+        )
+        self.assertEqual(
+            st_uninit.extra_repr(),
+            "original_scheduler=PolynomialConvexScheduler, new_scheduler=VPScheduler",
+        )
+
+        for sched_h in (_RaisingEqScheduler(), _TensorEqScheduler()):
+            st_h = ScheduleTransformedModel(_ZeroModel(), sched_h, CosineScheduler())
+            self.assertIn("original_scheduler=", repr(st_h))
+
+        st_mod = ScheduleTransformedModel(
+            _ZeroModel(), _ModuleScheduler(), CondOTScheduler()
+        )
+        self.assertNotIn("original_scheduler=", st_mod.extra_repr())
+        self.assertIn("new_scheduler=", st_mod.extra_repr())
+        self.assertEqual(repr(st_mod).count("_ModuleScheduler"), 1)
+        st_mod_new = ScheduleTransformedModel(
+            _ZeroModel(), CondOTScheduler(), _ModuleScheduler()
+        )
+        self.assertIn("original_scheduler=", st_mod_new.extra_repr())
+        self.assertNotIn("new_scheduler=", st_mod_new.extra_repr())
+        self.assertEqual(repr(st_mod_new).count("_ModuleScheduler"), 1)
+        self.assertEqual(object.__new__(ScheduleTransformedModel).extra_repr(), "")
+
+        # Extra kwargs matching internal helper parameter names (r, r_orig, s_r, lvp_sing)
+        # must forward cleanly to self.model on both identity and non-identity paths.
+        class _ExtrasRecorder(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+                self.seen: dict[str, object] = {}
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                self.seen = dict(extras)
+                return torch.zeros_like(x)
+
+        for orig_s, new_s in (
+            (CondOTScheduler(), CondOTScheduler()),
+            (CondOTScheduler(), CosineScheduler()),
+        ):
+            rec = _ExtrasRecorder()
+            st_rec = ScheduleTransformedModel(rec, orig_s, new_s)
+            _ = st_rec(
+                x=torch.zeros((2, 2)),
+                t=torch.tensor([0.25, 0.75]),
+                r=123,
+                r_orig="ok",
+                s_r=456,
+                lvp_sing="tag",
+            )
+            self.assertEqual(
+                rec.seen,
+                {"r": 123, "r_orig": "ok", "s_r": 456, "lvp_sing": "tag"},
+            )
