@@ -477,7 +477,8 @@ score <span class="math">\(-x / \sigma_t^2\)</span> while preserving exact deriv
 non-singular schedules (including <code class="docutils literal notranslate"><span class="pre">CondOTScheduler</span></code>, <code class="docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code>,
 <code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler(n</span> <span class="pre">&gt;=</span> <span class="pre">1)</span></code>). For variance-preserving schedulers
 with non-vanishing terminal derivative (<code class="docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code> and
-<code class="docutils literal notranslate"><span class="pre">VPScheduler</span></code> with <code class="docutils literal notranslate"><span class="pre">beta_min</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>), remains finite at <span class="math">\(t = 1\)</span>.
+<code class="docutils literal notranslate"><span class="pre">VPScheduler</span></code> with <code class="docutils literal notranslate"><span class="pre">beta_min</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> and <code class="docutils literal notranslate"><span class="pre">beta_max</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>), remains finite
+at <span class="math">\(t = 1\)</span>.
 At singular terminal endpoints where the denominator vanishes (for example
 <span class="math">\(t = 1\)</span> on non-VP schedulers), returns <code class="docutils literal notranslate"><span class="pre">NaN</span></code> on the affected rows
 while isolating gradients of finite sibling rows. <code class="docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code>

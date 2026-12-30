@@ -474,7 +474,7 @@
         <span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">()</span>
 
     <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span>  <span class="c1"># type: ignore[override]</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span>
         <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">grad_out</span><span class="p">:</span> <span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]]:</span>
         <span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">saved_tensors</span>
@@ -910,7 +910,7 @@
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">    </span><span class="sa">r</span><span class="sd">"""Compute an entropic minibatch optimal transport plan via log-domain Sinkhorn.</span>
 
-<span class="sd">    Implements minibatch OT coupling (Section 4.7 of *Flow Matching Guide and Code*,</span>
+<span class="sd">    Implements minibatch OT coupling (Section 4.9.2 of *Flow Matching Guide and Code*,</span>
 <span class="sd">    `arXiv:2412.06264 &lt;https://arxiv.org/abs/2412.06264&gt;`_) in pure PyTorch with</span>
 <span class="sd">    no external solver dependencies, zero CUDA host synchronizations, and full</span>
 <span class="sd">    ``torch.compile(..., fullgraph=True)`` compatibility.</span>
@@ -945,7 +945,11 @@
 <span class="sd">            the pair costs. That spread shrinks as the dimension grows: on</span>
 <span class="sd">            CIFAR-sized images (``3 * 32 * 32`` values) the default plan is</span>
 <span class="sd">            nearly uniform and the pairs are close to independent; use</span>
-<span class="sd">            ``reg`` of about ``0.002`` there.</span>
+<span class="sd">            ``reg`` of about ``0.002`` there. For ``reg &lt; 1e-3`` with</span>
+<span class="sd">            ``normalize_cost=True``, the ``"sq_euclidean"`` and ``"euclidean"``</span>
+<span class="sd">            costs of float32 and half inputs are computed in float64 (except</span>
+<span class="sd">            on MPS) to keep near-ties, which can more than double the peak</span>
+<span class="sd">            memory.</span>
 <span class="sd">        num_iters (int): Number of log-domain Sinkhorn iterations (``&gt;= 1``).</span>
 <span class="sd">            Defaults to ``100``.</span>
 <span class="sd">        cost (str): Ground cost metric: ``"sq_euclidean"`` (squared L2,</span>
@@ -1041,10 +1045,10 @@
         <span class="p">)</span>
     <span class="k">with</span> <span class="n">_autocast_disabled</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span><span class="p">):</span>
         <span class="c1"># For normalized Euclidean costs at very small reg (&lt; 1e-3), 1 / reg amplifies</span>
-        <span class="c1"># float32 subtraction/normalization ULP rounding on near-ties by &gt; 1e3x; compute</span>
-        <span class="c1"># the pairwise cost, mean normalization, centering, and division by reg in float64</span>
-        <span class="c1"># off MPS (row-chunked / non-MM cdist keeps memory bounded, leaving reg &gt;= 1e-3</span>
-        <span class="c1"># bitwise unchanged).</span>
+        <span class="c1"># float32 rounding of the pair costs on near-ties by &gt; 1e3x; compute the pairwise</span>
+        <span class="c1"># cost, mean normalization and centering in float64 off MPS (up to 2.4x the peak</span>
+        <span class="c1"># memory), then scale the small centered costs in acc_dtype. reg &gt;= 1e-3 is</span>
+        <span class="c1"># bitwise unchanged.</span>
         <span class="n">cost_dtype</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
             <span class="k">if</span> <span class="p">(</span>
@@ -1067,6 +1071,7 @@
             <span class="c1"># matches finite differences even before full Sinkhorn convergence).</span>
             <span class="n">safe_cost</span> <span class="o">=</span> <span class="n">safe_cost</span> <span class="o">-</span> <span class="n">safe_cost</span><span class="o">.</span><span class="n">amin</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
             <span class="n">safe_cost</span> <span class="o">=</span> <span class="n">safe_cost</span> <span class="o">-</span> <span class="n">safe_cost</span><span class="o">.</span><span class="n">amin</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="n">safe_cost</span> <span class="o">=</span> <span class="n">safe_cost</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
         <span class="n">min_log_k</span> <span class="o">=</span> <span class="o">-</span><span class="mf">1e30</span> <span class="k">if</span> <span class="n">acc_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span> <span class="k">else</span> <span class="o">-</span><span class="mf">1e200</span>
         <span class="c1"># Keep batch_size arithmetic on-device via torch.full so dynamic-shape compile</span>
         <span class="c1"># (SymInt batch_size on PyTorch 2.5+) works without math.log(SymInt) or CUDA syncs.</span>
@@ -1077,9 +1082,22 @@
 
         <span class="c1"># Pure reg-only geometric epsilon-scaling warm start when reg &lt; 0.5</span>
         <span class="c1"># (independent of detached sa, sb so finite-iteration AD matches finite</span>
-        <span class="c1"># differences and reg &gt;= 0.5 incurs zero annealing overhead).</span>
+        <span class="c1"># differences and reg &gt;= 0.5 incurs zero annealing overhead). For float64</span>
+        <span class="c1"># inputs with reg &lt; 0.5 / 2^10 (~4.88e-4), expand the annealing cap</span>
+        <span class="c1"># logarithmically (~4 steps per halving) so very small reg values converge</span>
+        <span class="c1"># to the true entropic log cross-ratio when num_iters allows. Float32</span>
+        <span class="c1"># iterations keep the 40-step cap: their log-kernels (up to max(cost) / reg)</span>
+        <span class="c1"># cannot resolve such reg, and the longer schedule makes unrolled gradients</span>
+        <span class="c1"># overflow.</span>
         <span class="n">reg_init</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">reg_f</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">)</span>
-        <span class="n">n_anneal</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">iters_i</span> <span class="o">//</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">40</span><span class="p">)</span> <span class="k">if</span> <span class="p">(</span><span class="n">reg_f</span> <span class="o">&lt;</span> <span class="mf">0.5</span> <span class="ow">and</span> <span class="n">iters_i</span> <span class="o">&gt;=</span> <span class="mi">10</span><span class="p">)</span> <span class="k">else</span> <span class="mi">0</span>
+        <span class="n">max_anneal</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="mi">40</span>
+            <span class="k">if</span> <span class="n">acc_dtype</span> <span class="o">!=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+            <span class="k">else</span> <span class="nb">max</span><span class="p">(</span><span class="mi">40</span><span class="p">,</span> <span class="nb">int</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">ceil</span><span class="p">(</span><span class="mf">4.0</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">log2</span><span class="p">(</span><span class="n">reg_init</span> <span class="o">/</span> <span class="n">reg_f</span><span class="p">))))</span>
+        <span class="p">)</span>
+        <span class="n">n_anneal</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="nb">min</span><span class="p">(</span><span class="n">iters_i</span> <span class="o">//</span> <span class="mi">2</span><span class="p">,</span> <span class="n">max_anneal</span><span class="p">)</span> <span class="k">if</span> <span class="p">(</span><span class="n">reg_f</span> <span class="o">&lt;</span> <span class="mf">0.5</span> <span class="ow">and</span> <span class="n">iters_i</span> <span class="o">&gt;=</span> <span class="mi">10</span><span class="p">)</span> <span class="k">else</span> <span class="mi">0</span>
+        <span class="p">)</span>
         <span class="k">if</span> <span class="n">deferred_log_scales</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="c1"># Cap lf by finfo(safe_cost.dtype).max so scaling stays in safe_cost.dtype</span>
             <span class="c1"># (avoiding per-iteration float64 (B, B) conversions on float32 euclidean /</span>
@@ -1130,11 +1148,7 @@
                 <span class="n">rk</span> <span class="o">=</span> <span class="n">reg_init</span>
                 <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_anneal</span><span class="p">):</span>
                     <span class="n">rk</span> <span class="o">=</span> <span class="n">rk</span> <span class="o">*</span> <span class="n">ratio</span>
-                    <span class="n">log_k_step</span> <span class="o">=</span> <span class="p">(</span>
-                        <span class="p">(</span><span class="n">safe_cost</span> <span class="o">*</span> <span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">rk</span><span class="p">))</span>
-                        <span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">min_log_k</span><span class="p">)</span>
-                        <span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-                    <span class="p">)</span>
+                    <span class="n">log_k_step</span> <span class="o">=</span> <span class="p">(</span><span class="n">safe_cost</span> <span class="o">*</span> <span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">rk</span><span class="p">))</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">min_log_k</span><span class="p">)</span>
                     <span class="n">u</span> <span class="o">=</span> <span class="n">log_marginal</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">logsumexp</span><span class="p">(</span>
                         <span class="n">log_k_step</span> <span class="o">+</span> <span class="n">v</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span>
                     <span class="p">)</span>
@@ -1148,12 +1162,10 @@
                         <span class="n">lf_next_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span>
                             <span class="n">log_cap</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="o">-</span><span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">rk</span> <span class="o">*</span> <span class="n">ratio</span><span class="p">)),</span> <span class="nb">max</span><span class="o">=</span><span class="n">log_cap</span>
                         <span class="p">)</span>
-                        <span class="n">scale_uv</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">lf_next_c</span> <span class="o">-</span> <span class="n">lf_cur_c</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+                        <span class="n">scale_uv</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">lf_next_c</span> <span class="o">-</span> <span class="n">lf_cur_c</span><span class="p">)</span>
                         <span class="n">u</span> <span class="o">=</span> <span class="n">u</span> <span class="o">*</span> <span class="n">scale_uv</span>
                         <span class="n">v</span> <span class="o">=</span> <span class="n">v</span> <span class="o">*</span> <span class="n">scale_uv</span>
-            <span class="n">log_k</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="p">(</span><span class="n">safe_cost</span> <span class="o">*</span> <span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">reg_f</span><span class="p">))</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">min_log_k</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-            <span class="p">)</span>
+            <span class="n">log_k</span> <span class="o">=</span> <span class="p">(</span><span class="n">safe_cost</span> <span class="o">*</span> <span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">reg_f</span><span class="p">))</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">min_log_k</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span><span class="p">:</span>
             <span class="c1"># Pre-transpose once on CPU so v-updates reduce along contiguous dim=1</span>
             <span class="c1"># (1.23x-1.56x faster on CPU) without extra GPU HBM allocation.</span>
@@ -1211,7 +1223,11 @@
 <span class="sd">            the pair costs. That spread shrinks as the dimension grows: on</span>
 <span class="sd">            CIFAR-sized images (``3 * 32 * 32`` values) the default plan is</span>
 <span class="sd">            nearly uniform and the pairs are close to independent; use</span>
-<span class="sd">            ``reg`` of about ``0.002`` there.</span>
+<span class="sd">            ``reg`` of about ``0.002`` there. For ``reg &lt; 1e-3`` with</span>
+<span class="sd">            ``normalize_cost=True``, the ``"sq_euclidean"`` and ``"euclidean"``</span>
+<span class="sd">            costs of float32 and half inputs are computed in float64 (except</span>
+<span class="sd">            on MPS) to keep near-ties, which can more than double the peak</span>
+<span class="sd">            memory.</span>
 <span class="sd">        num_iters (int): Number of log-domain Sinkhorn iterations. Defaults to</span>
 <span class="sd">            ``100``.</span>
 <span class="sd">        cost (str): Ground cost metric (``"sq_euclidean"``, ``"euclidean"``,</span>

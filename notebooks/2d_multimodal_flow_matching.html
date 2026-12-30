@@ -413,7 +413,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">tqdm</span><span class="w"> </span><span class="kn">import</span> <span class="n">tqdm</span>
 
 <span class="c1"># flow_matching</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.loss</span><span class="w"> </span><span class="kn">import</span> <span class="n">MixturePathGeneralizedKL</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.loss</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConditionalFlowMatchingLoss</span><span class="p">,</span> <span class="n">MixturePathGeneralizedKL</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">AffineProbPath</span><span class="p">,</span> <span class="n">MixtureDiscreteProbPath</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">CondOTScheduler</span><span class="p">,</span>
@@ -448,22 +448,13 @@
 Using GPU
 </pre></div></div>
 </div>
-<div class="nbinput docutils container">
+<div class="nbinput nblast docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[3]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="n">torch</span><span class="o">.</span><span class="n">manual_seed</span><span class="p">(</span><span class="mi">42</span><span class="p">)</span>
+<div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="n">_</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">manual_seed</span><span class="p">(</span><span class="mi">42</span><span class="p">)</span>
 </pre></div>
 </div>
-</div>
-<div class="nboutput nblast docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[3]:
-</pre></div>
-</div>
-<div class="output_area docutils container">
-<div class="highlight"><pre>
-&lt;torch._C.Generator at 0x7f1df1dadb90&gt;
-</pre></div></div>
 </div>
 </section>
 <section id="Coupled-multimodal-dataset">
@@ -710,7 +701,7 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 <span class="n">continuous_path</span> <span class="o">=</span> <span class="n">AffineProbPath</span><span class="p">(</span><span class="n">scheduler</span><span class="o">=</span><span class="n">CondOTScheduler</span><span class="p">())</span>
 
 <span class="n">discrete_loss_fn</span> <span class="o">=</span> <span class="n">MixturePathGeneralizedKL</span><span class="p">(</span><span class="n">path</span><span class="o">=</span><span class="n">discrete_path</span><span class="p">)</span>
-<span class="n">continuous_loss_fn</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">MSELoss</span><span class="p">()</span>
+<span class="n">continuous_loss_fn</span> <span class="o">=</span> <span class="n">ConditionalFlowMatchingLoss</span><span class="p">()</span>
 
 <span class="n">optimizer</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">Adam</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">lr</span><span class="o">=</span><span class="n">lr</span><span class="p">)</span>
 </pre></div>
@@ -756,7 +747,7 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
     <span class="n">loss_disc</span> <span class="o">=</span> <span class="n">discrete_loss_fn</span><span class="p">(</span>
         <span class="n">logits</span><span class="o">=</span><span class="n">logits_disc</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x1_disc</span><span class="p">,</span> <span class="n">x_t</span><span class="o">=</span><span class="n">disc_path_sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span>
     <span class="p">)</span>
-    <span class="n">loss_cont</span> <span class="o">=</span> <span class="n">continuous_loss_fn</span><span class="p">(</span><span class="n">pred_vel_cont</span><span class="p">,</span> <span class="n">cont_path_sample</span><span class="o">.</span><span class="n">dx_t</span><span class="p">)</span>
+    <span class="n">loss_cont</span> <span class="o">=</span> <span class="n">continuous_loss_fn</span><span class="p">(</span><span class="n">pred_vel_cont</span><span class="p">,</span> <span class="n">cont_path_sample</span><span class="p">)</span>
     <span class="n">loss</span> <span class="o">=</span> <span class="n">loss_disc</span> <span class="o">+</span> <span class="n">loss_cont</span>
 
     <span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
@@ -777,14 +768,14 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-| iter   1000 | 17.73 ms/step | loss   8.126 (disc  4.279, cont  3.846)
-| iter   2000 | 17.84 ms/step | loss   6.972 (disc  3.379, cont  3.594)
-| iter   3000 | 16.72 ms/step | loss   7.153 (disc  3.527, cont  3.626)
-| iter   4000 | 17.22 ms/step | loss   7.659 (disc  3.729, cont  3.930)
-| iter   5000 | 17.04 ms/step | loss   6.604 (disc  3.250, cont  3.355)
-| iter   6000 | 16.84 ms/step | loss   7.331 (disc  3.518, cont  3.813)
-| iter   7000 | 17.22 ms/step | loss   7.084 (disc  3.396, cont  3.688)
-| iter   8000 | 17.45 ms/step | loss   7.098 (disc  3.482, cont  3.616)
+| iter   1000 | 18.33 ms/step | loss   7.889 (disc  4.005, cont  3.885)
+| iter   2000 | 18.47 ms/step | loss   7.104 (disc  3.479, cont  3.625)
+| iter   3000 | 18.50 ms/step | loss   6.981 (disc  3.364, cont  3.617)
+| iter   4000 | 17.84 ms/step | loss   7.497 (disc  3.558, cont  3.939)
+| iter   5000 | 20.50 ms/step | loss   6.606 (disc  3.237, cont  3.369)
+| iter   6000 | 20.09 ms/step | loss   7.632 (disc  3.798, cont  3.835)
+| iter   7000 | 19.25 ms/step | loss   7.100 (disc  3.407, cont  3.694)
+| iter   8000 | 19.77 ms/step | loss   6.913 (disc  3.308, cont  3.606)
 </pre></div></div>
 </div>
 </section>
@@ -1013,7 +1004,7 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 </div>
 <div class="output_area stderr docutils container">
 <div class="highlight"><pre>
-NFE: 100: 100%|██████████| 100/100 [00:01&lt;00:00, 91.16it/s]
+NFE: 100: 100%|██████████| 100/100 [00:01&lt;00:00, 88.65it/s]
 </pre></div></div>
 </div>
 </section>
@@ -1165,8 +1156,8 @@ NFE: 100: 100%|██████████| 100/100 [00:01&lt;00:00, 91.16it/
     <span class="n">cmap</span><span class="o">=</span><span class="s2">"viridis"</span><span class="p">,</span>
 <span class="p">)</span>
 <span class="n">axs</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">set_title</span><span class="p">(</span><span class="s2">"Continuous modality samples (2-D density)"</span><span class="p">)</span>
-<span class="n">axs</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">set_xlabel</span><span class="p">(</span><span class="s2">"x₁"</span><span class="p">)</span>
-<span class="n">axs</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">set_ylabel</span><span class="p">(</span><span class="s2">"x₂"</span><span class="p">)</span>
+<span class="n">axs</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">set_xlabel</span><span class="p">(</span><span class="sa">r</span><span class="s2">"$x_1$"</span><span class="p">)</span>
+<span class="n">axs</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">set_ylabel</span><span class="p">(</span><span class="sa">r</span><span class="s2">"$x_2$"</span><span class="p">)</span>
 <span class="n">axs</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">set_aspect</span><span class="p">(</span><span class="s2">"equal"</span><span class="p">)</span>
 <span class="n">fig</span><span class="o">.</span><span class="n">colorbar</span><span class="p">(</span><span class="n">quad_cont</span><span class="p">,</span> <span class="n">ax</span><span class="o">=</span><span class="n">axs</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">label</span><span class="o">=</span><span class="s2">"Count"</span><span class="p">)</span>
 
@@ -1185,8 +1176,8 @@ NFE: 100: 100%|██████████| 100/100 [00:01&lt;00:00, 91.16it/
 <span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_xlim</span><span class="p">(</span><span class="o">-</span><span class="mi">5</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
 <span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_ylim</span><span class="p">(</span><span class="o">-</span><span class="mi">5</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
 <span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_aspect</span><span class="p">(</span><span class="s2">"equal"</span><span class="p">)</span>
-<span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_xlabel</span><span class="p">(</span><span class="s2">"x₁"</span><span class="p">)</span>
-<span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_ylabel</span><span class="p">(</span><span class="s2">"x₂"</span><span class="p">)</span>
+<span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_xlabel</span><span class="p">(</span><span class="sa">r</span><span class="s2">"$x_1$"</span><span class="p">)</span>
+<span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_ylabel</span><span class="p">(</span><span class="sa">r</span><span class="s2">"$x_2$"</span><span class="p">)</span>
 <span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_title</span><span class="p">(</span>
     <span class="sa">f</span><span class="s2">"Continuous colored by paired discrete cell</span><span class="se">\n</span><span class="s2">"</span>
     <span class="sa">f</span><span class="s2">"(in-support: </span><span class="si">{</span><span class="n">in_support_match</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">%, all-pair: </span><span class="si">{</span><span class="n">all_pair_match</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">% "</span>
@@ -1203,7 +1194,7 @@ NFE: 100: 100%|██████████| 100/100 [00:01&lt;00:00, 91.16it/
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-In-support cross-modal cell agreement: 90.14% (all-pair cell agreement: 90.20% | uniform 1/8 reference: 12.50%, shuffled-marginal baseline: 11.39%) | Mean normalized L2 distance: 0.0225
+In-support cross-modal cell agreement: 93.38% (all-pair cell agreement: 93.44% | uniform 1/8 reference: 12.50%, shuffled-marginal baseline: 11.78%) | Mean normalized L2 distance: 0.0164
 </pre></div></div>
 </div>
 <div class="nboutput nblast docutils container">

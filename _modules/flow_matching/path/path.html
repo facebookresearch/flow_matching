@@ -372,14 +372,166 @@
 <span class="c1"># This source code is licensed under the CC-by-NC license found in the</span>
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">ABC</span><span class="p">,</span> <span class="n">abstractmethod</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Generic</span><span class="p">,</span> <span class="n">TypeVar</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">Generic</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">TypeVar</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path_sample</span><span class="w"> </span><span class="kn">import</span> <span class="n">DiscretePathSample</span><span class="p">,</span> <span class="n">PathSample</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">CondOTScheduler</span><span class="p">,</span>
+    <span class="n">CosineScheduler</span><span class="p">,</span>
+    <span class="n">LinearVPScheduler</span><span class="p">,</span>
+    <span class="n">PolynomialConvexScheduler</span><span class="p">,</span>
+    <span class="n">VPScheduler</span><span class="p">,</span>
+<span class="p">)</span>
 
 <span class="n">PathSampleT</span> <span class="o">=</span> <span class="n">TypeVar</span><span class="p">(</span><span class="s2">"PathSampleT"</span><span class="p">,</span> <span class="n">PathSample</span><span class="p">,</span> <span class="n">DiscretePathSample</span><span class="p">)</span>
+
+<span class="n">_COMPILER_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_compiling</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True when executing inside a ``torch.compile`` trace."""</span>
+    <span class="k">if</span> <span class="n">_COMPILER_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">_COMPILER_IS_COMPILING</span><span class="p">())</span>
+    <span class="k">if</span> <span class="s2">"torch._dynamo"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">())</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_guard_or_false</span><span class="p">(</span><span class="n">cond</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Evaluate a boolean or backed SymBool via a branch (traceable on PyTorch 2.1+)."""</span>
+    <span class="k">return</span> <span class="kc">True</span> <span class="k">if</span> <span class="n">cond</span> <span class="k">else</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_align_sample_axes</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Align event axes of batched sample endpoints (both have verified batch axis 0)."""</span>
+    <span class="k">while</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">while</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="n">y</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span>
+
+
+<span class="n">_ReprFieldSpec</span> <span class="o">=</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">type</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">],</span> <span class="o">...</span><span class="p">]],</span> <span class="o">...</span><span class="p">]</span>
+
+<span class="c1"># Exact built-in schedulers whose numeric settings a path ``__repr__`` prints,</span>
+<span class="c1"># as (class, ((label, stored attribute), ...)) pairs scanned by identity.</span>
+<span class="n">_SCHEDULER_REPR_FIELDS</span><span class="p">:</span> <span class="n">_ReprFieldSpec</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="p">(</span><span class="n">CondOTScheduler</span><span class="p">,</span> <span class="p">()),</span>
+    <span class="p">(</span><span class="n">CosineScheduler</span><span class="p">,</span> <span class="p">()),</span>
+    <span class="p">(</span><span class="n">LinearVPScheduler</span><span class="p">,</span> <span class="p">()),</span>
+    <span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">,</span> <span class="p">((</span><span class="s2">"n"</span><span class="p">,</span> <span class="s2">"n"</span><span class="p">),)),</span>
+    <span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="p">((</span><span class="s2">"beta_min"</span><span class="p">,</span> <span class="s2">"beta_min"</span><span class="p">),</span> <span class="p">(</span><span class="s2">"beta_max"</span><span class="p">,</span> <span class="s2">"beta_max"</span><span class="p">))),</span>
+<span class="p">)</span>
+<span class="n">_DYNAMIC_ATTR</span> <span class="o">=</span> <span class="nb">object</span><span class="p">()</span>
+<span class="n">_MISSING_ATTR</span> <span class="o">=</span> <span class="nb">object</span><span class="p">()</span>
+<span class="c1"># C-level getters of ``type``: they bypass metaclass ``__getattribute__`` and</span>
+<span class="c1"># metaclass descriptors (such as a ``__name__`` property).</span>
+<span class="n">_MRO_GET</span> <span class="o">=</span> <span class="nb">type</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="s2">"__mro__"</span><span class="p">]</span><span class="o">.</span><span class="fm">__get__</span>
+<span class="n">_TYPE_DICT_GET</span> <span class="o">=</span> <span class="nb">type</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="s2">"__dict__"</span><span class="p">]</span><span class="o">.</span><span class="fm">__get__</span>
+<span class="n">_TYPE_NAME_GET</span> <span class="o">=</span> <span class="nb">type</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="s2">"__name__"</span><span class="p">]</span><span class="o">.</span><span class="fm">__get__</span>
+<span class="n">_GETSET_DESCRIPTOR</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="nb">type</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="s2">"__dict__"</span><span class="p">])</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_lookup_type_attr</span><span class="p">(</span><span class="bp">cls</span><span class="p">:</span> <span class="nb">type</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Look up ``name`` along ``cls.__mro__`` via raw class dicts without calling metaclass hooks."""</span>
+    <span class="k">for</span> <span class="n">base</span> <span class="ow">in</span> <span class="n">_MRO_GET</span><span class="p">(</span><span class="bp">cls</span><span class="p">):</span>
+        <span class="n">base_dict</span> <span class="o">=</span> <span class="n">_TYPE_DICT_GET</span><span class="p">(</span><span class="n">base</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">base_dict</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">base_dict</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+    <span class="k">return</span> <span class="n">_MISSING_ATTR</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_static_instance_dict</span><span class="p">(</span><span class="n">obj</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return the instance ``__dict__`` through its C-level descriptor, or ``None``.</span>
+
+<span class="sd">    A ``__dict__`` that a class overrides (for example with a property) is skipped,</span>
+<span class="sd">    so no user code runs.</span>
+<span class="sd">    """</span>
+    <span class="k">for</span> <span class="n">base</span> <span class="ow">in</span> <span class="n">_MRO_GET</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">obj</span><span class="p">)):</span>
+        <span class="n">descr</span> <span class="o">=</span> <span class="n">_TYPE_DICT_GET</span><span class="p">(</span><span class="n">base</span><span class="p">)</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"__dict__"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">descr</span><span class="p">)</span> <span class="ow">is</span> <span class="n">_GETSET_DESCRIPTOR</span><span class="p">:</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="k">return</span> <span class="n">descr</span><span class="o">.</span><span class="fm">__get__</span><span class="p">(</span><span class="n">obj</span><span class="p">)</span>
+            <span class="k">except</span> <span class="ne">TypeError</span><span class="p">:</span>  <span class="c1"># a getset of another type stored as ``__dict__``</span>
+                <span class="k">continue</span>
+    <span class="k">return</span> <span class="kc">None</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_static_raw_attr</span><span class="p">(</span><span class="n">obj</span><span class="p">:</span> <span class="nb">object</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Look up ``name`` in instance ``__dict__`` or class MRO without descriptors or metaclass hooks.</span>
+
+<span class="sd">    For a ``torch.nn.Module`` it then reads ``_parameters``, ``_buffers`` and</span>
+<span class="sd">    ``_modules`` (in ``Module.__getattr__`` order), where modules keep such attributes.</span>
+<span class="sd">    """</span>
+    <span class="n">raw_dict</span> <span class="o">=</span> <span class="n">_static_instance_dict</span><span class="p">(</span><span class="n">obj</span><span class="p">)</span>
+    <span class="n">inst_dict</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="n">raw_dict</span> <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">raw_dict</span><span class="p">)</span> <span class="ow">is</span> <span class="nb">dict</span> <span class="k">else</span> <span class="p">{}</span>
+    <span class="k">if</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">inst_dict</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">inst_dict</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+    <span class="n">val</span> <span class="o">=</span> <span class="n">_lookup_type_attr</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">obj</span><span class="p">),</span> <span class="n">name</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">val</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">_MISSING_ATTR</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">val</span>
+    <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">base</span> <span class="ow">is</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span> <span class="k">for</span> <span class="n">base</span> <span class="ow">in</span> <span class="n">_MRO_GET</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">obj</span><span class="p">))):</span>
+        <span class="k">for</span> <span class="n">store_name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"_parameters"</span><span class="p">,</span> <span class="s2">"_buffers"</span><span class="p">,</span> <span class="s2">"_modules"</span><span class="p">):</span>
+            <span class="n">store</span><span class="p">:</span> <span class="n">Any</span> <span class="o">=</span> <span class="n">inst_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">store_name</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">base</span> <span class="ow">is</span> <span class="nb">dict</span> <span class="k">for</span> <span class="n">base</span> <span class="ow">in</span> <span class="n">_MRO_GET</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">store</span><span class="p">))):</span>
+                <span class="k">if</span> <span class="nb">dict</span><span class="o">.</span><span class="fm">__contains__</span><span class="p">(</span><span class="n">store</span><span class="p">,</span> <span class="n">name</span><span class="p">):</span>
+                    <span class="k">return</span> <span class="nb">dict</span><span class="o">.</span><span class="fm">__getitem__</span><span class="p">(</span><span class="n">store</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span>
+    <span class="k">return</span> <span class="kc">None</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_static_type_name</span><span class="p">(</span><span class="n">obj</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return the class name of ``obj`` as a plain ``str`` without metaclass hooks."""</span>
+    <span class="k">return</span> <span class="nb">str</span><span class="o">.</span><span class="fm">__str__</span><span class="p">(</span><span class="n">_TYPE_NAME_GET</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">obj</span><span class="p">)))</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_static_attr</span><span class="p">(</span><span class="n">obj</span><span class="p">:</span> <span class="nb">object</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Read ``obj.name`` without running properties, descriptors, ``__getattr__``/``__getattribute__``, or metaclass hooks.</span>
+
+<span class="sd">    Returns ``None`` when the attribute is unset and a marker when the class defines</span>
+<span class="sd">    ``name`` as a descriptor (such as a property), whose value is not computed.</span>
+<span class="sd">    """</span>
+    <span class="n">cls_val</span> <span class="o">=</span> <span class="n">_lookup_type_attr</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">obj</span><span class="p">),</span> <span class="n">name</span><span class="p">)</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="n">cls_val</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">_MISSING_ATTR</span>
+        <span class="ow">and</span> <span class="n">_lookup_type_attr</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">cls_val</span><span class="p">),</span> <span class="s2">"__get__"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">_MISSING_ATTR</span>
+    <span class="p">):</span>
+        <span class="k">return</span> <span class="n">_DYNAMIC_ATTR</span>
+    <span class="k">return</span> <span class="n">_static_raw_attr</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_static_repr</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">fields</span><span class="p">:</span> <span class="n">_ReprFieldSpec</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Summarize ``value`` for a path ``__repr__`` without running any of its code.</span>
+
+<span class="sd">    Exact types in ``fields`` print as ``Name(label=number, ...)`` with their plain</span>
+<span class="sd">    ``int``/``float`` settings; every other object prints as its type name. No</span>
+<span class="sd">    ``__repr__``, property, ``__getattr__``/``__getattribute__``, overridden</span>
+<span class="sd">    ``__dict__``, or metaclass hook (``__hash__``, ``__eq__``, ``__name__``) runs.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">"None"</span>
+    <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="n">_DYNAMIC_ATTR</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">"&lt;property&gt;"</span>
+    <span class="n">val_type</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="n">_static_type_name</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+    <span class="n">spec</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="k">for</span> <span class="bp">cls</span><span class="p">,</span> <span class="n">keys</span> <span class="ow">in</span> <span class="n">fields</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">val_type</span> <span class="ow">is</span> <span class="bp">cls</span><span class="p">:</span>
+            <span class="n">spec</span> <span class="o">=</span> <span class="n">keys</span>
+            <span class="k">break</span>
+    <span class="k">if</span> <span class="n">spec</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">name</span>
+    <span class="n">parts</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">label</span><span class="p">,</span> <span class="n">attr</span> <span class="ow">in</span> <span class="n">spec</span><span class="p">:</span>
+        <span class="n">number</span> <span class="o">=</span> <span class="n">_static_raw_attr</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">attr</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">number</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">int</span> <span class="ow">and</span> <span class="nb">type</span><span class="p">(</span><span class="n">number</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">float</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">name</span>
+        <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s2">=</span><span class="si">{</span><span class="n">number</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">(</span><span class="si">{</span><span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span><span class="si">}</span><span class="s2">)"</span>
 
 
 <div class="viewcode-block" id="ProbPath">
@@ -405,7 +557,7 @@
 <span class="sd">            path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)</span>
 
 <span class="sd">            # Optimizes the model. The loss function varies, depending on model and path.</span>
-<span class="sd">            loss(path_sample, my_model(path_sample.x_t, path_sample.t)).backward()</span>
+<span class="sd">            loss(my_model(path_sample.x_t, path_sample.t), path_sample).backward()</span>
 
 <span class="sd">    """</span>
 
@@ -452,7 +604,8 @@
             <span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]):</span>
             <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"Time t dimension must match the batch size [</span><span class="si">{</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">]. Got </span><span class="si">{</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span>
+                <span class="sa">f</span><span class="s2">"Leading batch sizes of x_0, x_1, and t must match. "</span>
+                <span class="sa">f</span><span class="s2">"Got x_0=</span><span class="si">{</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">, x_1=</span><span class="si">{</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">, t=</span><span class="si">{</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span></div>
 </div>
 

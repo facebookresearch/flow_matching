@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>Riemannian Flow Matching on a Product Manifold (\(S^2 \times S^1\)) &#8212; Flow Matching  documentation</title>
+    <title>Riemannian Flow Matching on a Product Manifold (S² × S¹) &#8212; Flow Matching  documentation</title>
   
   
   
@@ -365,7 +365,7 @@
         <i class="fa-solid fa-home"></i>
       </a>
     </li>
-    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Riemannian Flow Matching on a Product Manifold (<span class="math">\(S^2 \times S^1\)</span>)</span></li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Riemannian Flow Matching on a Product Manifold (S² × S¹)</span></li>
   </ul>
 </nav>
 </div>
@@ -382,8 +382,8 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section id="Riemannian-Flow-Matching-on-a-Product-Manifold-(S^2-\times-S^1)">
-<h1>Riemannian Flow Matching on a Product Manifold (<span class="math">\(S^2 \times S^1\)</span>)<a class="headerlink" href="#Riemannian-Flow-Matching-on-a-Product-Manifold-(S^2-\times-S^1)" title="Link to this heading">#</a></h1>
+  <section id="Riemannian-Flow-Matching-on-a-Product-Manifold-(S²-×-S¹)">
+<h1>Riemannian Flow Matching on a Product Manifold (S² × S¹)<a class="headerlink" href="#Riemannian-Flow-Matching-on-a-Product-Manifold-(S²-×-S¹)" title="Link to this heading">#</a></h1>
 <p>This notebook demonstrates Riemannian Flow Matching on a Cartesian product manifold using <code class="docutils literal notranslate"><span class="pre">ProductManifold((Sphere(),</span> <span class="pre">3),</span> <span class="pre">(FlatTorus(),</span> <span class="pre">1))</span></code>, <code class="docutils literal notranslate"><span class="pre">GeodesicProbPath(scheduler=CondOTScheduler(),</span> <span class="pre">manifold=manifold)</span></code>, and <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code>.</p>
 <ul class="simple">
 <li><p><strong>Manifold:</strong> <span class="math">\(\mathcal{M} = S^2 \times S^1\)</span>, represented by four coordinates: a unit 3-vector <code class="docutils literal notranslate"><span class="pre">[0:3]</span></code> on the sphere <span class="math">\(\|x_S\|_2 = 1\)</span> and one periodic angle <code class="docutils literal notranslate"><span class="pre">[3:4]</span></code> (<span class="math">\(\theta \in [0, 2\pi)\)</span> modulo <span class="math">\(2\pi\)</span>) on the 1D flat torus <span class="math">\(S^1\)</span>.</p></li>
@@ -398,19 +398,16 @@
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">warnings</span>
-
 <span class="kn">import</span><span class="w"> </span><span class="nn">matplotlib.pyplot</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">plt</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">nn</span><span class="p">,</span> <span class="n">Tensor</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.loss</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConditionalFlowMatchingLoss</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">GeodesicProbPath</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">CondOTScheduler</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">RiemannianODESolver</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds</span><span class="w"> </span><span class="kn">import</span> <span class="n">FlatTorus</span><span class="p">,</span> <span class="n">ProductManifold</span><span class="p">,</span> <span class="n">Sphere</span>
-
-<span class="n">warnings</span><span class="o">.</span><span class="n">filterwarnings</span><span class="p">(</span><span class="s2">"ignore"</span><span class="p">,</span> <span class="n">category</span><span class="o">=</span><span class="ne">FutureWarning</span><span class="p">,</span> <span class="n">module</span><span class="o">=</span><span class="sa">r</span><span class="s2">"torch\.(_decomp|jit)"</span><span class="p">)</span>
 
 <span class="n">device</span> <span class="o">=</span> <span class="s2">"cuda:0"</span> <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_available</span><span class="p">()</span> <span class="k">else</span> <span class="s2">"cpu"</span>
 <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Using device: </span><span class="si">{</span><span class="n">device</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
@@ -427,8 +424,8 @@ Using device: cuda:0
 </pre></div></div>
 </div>
 </section>
-<section id="Product-Manifold-and-Coupled-S^2-\times-S^1-Dataset">
-<h2>Product Manifold and Coupled <span class="math">\(S^2 \times S^1\)</span> Dataset<a class="headerlink" href="#Product-Manifold-and-Coupled-S^2-\times-S^1-Dataset" title="Link to this heading">#</a></h2>
+<section id="Product-Manifold-and-Coupled-S²-×-S¹-Dataset">
+<h2>Product Manifold and Coupled S² × S¹ Dataset<a class="headerlink" href="#Product-Manifold-and-Coupled-S²-×-S¹-Dataset" title="Link to this heading">#</a></h2>
 <div class="nbinput nblast docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[2]:
 </pre></div>
@@ -499,8 +496,8 @@ Using device: cuda:0
 </div>
 </div>
 </section>
-<section id="Train-Riemannian-Flow-Matching-on-S^2-\times-S^1">
-<h2>Train Riemannian Flow Matching on <span class="math">\(S^2 \times S^1\)</span><a class="headerlink" href="#Train-Riemannian-Flow-Matching-on-S^2-\times-S^1" title="Link to this heading">#</a></h2>
+<section id="Train-Riemannian-Flow-Matching-on-S²-×-S¹">
+<h2>Train Riemannian Flow Matching on S² × S¹<a class="headerlink" href="#Train-Riemannian-Flow-Matching-on-S²-×-S¹" title="Link to this heading">#</a></h2>
 <div class="nbinput docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[4]:
 </pre></div>
@@ -511,6 +508,7 @@ Using device: cuda:0
 <span class="n">print_every</span> <span class="o">=</span> <span class="mi">500</span>
 
 <span class="n">velocity_model</span> <span class="o">=</span> <span class="n">ProductTangentMLP</span><span class="p">(</span><span class="n">manifold</span><span class="o">=</span><span class="n">manifold</span><span class="p">,</span> <span class="n">hidden_dim</span><span class="o">=</span><span class="mi">256</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+<span class="n">loss_fn</span> <span class="o">=</span> <span class="n">ConditionalFlowMatchingLoss</span><span class="p">(</span><span class="n">manifold</span><span class="o">=</span><span class="n">manifold</span><span class="p">)</span>
 <span class="n">optimizer</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">AdamW</span><span class="p">(</span><span class="n">velocity_model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">lr</span><span class="o">=</span><span class="n">lr</span><span class="p">,</span> <span class="n">weight_decay</span><span class="o">=</span><span class="mf">1e-5</span><span class="p">)</span>
 <span class="n">lr_scheduler</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">lr_scheduler</span><span class="o">.</span><span class="n">CosineAnnealingLR</span><span class="p">(</span>
     <span class="n">optimizer</span><span class="p">,</span> <span class="n">T_max</span><span class="o">=</span><span class="n">iterations</span><span class="p">,</span> <span class="n">eta_min</span><span class="o">=</span><span class="mf">1e-5</span>
@@ -526,7 +524,7 @@ Using device: cuda:0
 
     <span class="n">sample</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
     <span class="n">u_pred</span> <span class="o">=</span> <span class="n">velocity_model</span><span class="p">(</span><span class="n">sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">sample</span><span class="o">.</span><span class="n">t</span><span class="p">)</span>
-    <span class="n">loss</span> <span class="o">=</span> <span class="p">(</span><span class="n">u_pred</span> <span class="o">-</span> <span class="n">sample</span><span class="o">.</span><span class="n">dx_t</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">()</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+    <span class="n">loss</span> <span class="o">=</span> <span class="n">loss_fn</span><span class="p">(</span><span class="n">u_pred</span><span class="p">,</span> <span class="n">sample</span><span class="p">)</span>
 
     <span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
     <span class="n">optimizer</span><span class="o">.</span><span class="n">step</span><span class="p">()</span>
@@ -543,11 +541,11 @@ Using device: cuda:0
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-step  500/2500 | loss=3.3201 | elapsed=8.7s
-step 1000/2500 | loss=3.2093 | elapsed=16.5s
-step 1500/2500 | loss=3.0138 | elapsed=23.9s
-step 2000/2500 | loss=2.9793 | elapsed=31.3s
-step 2500/2500 | loss=3.4102 | elapsed=38.4s
+step  500/2500 | loss=3.3201 | elapsed=5.3s
+step 1000/2500 | loss=3.2093 | elapsed=9.7s
+step 1500/2500 | loss=3.0138 | elapsed=14.1s
+step 2000/2500 | loss=2.9793 | elapsed=18.8s
+step 2500/2500 | loss=3.4102 | elapsed=23.8s
 </pre></div></div>
 </div>
 </section>
@@ -603,14 +601,14 @@ step 2500/2500 | loss=3.4102 | elapsed=38.4s
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Max sphere unit-norm error: 1.19e-07
+Max sphere unit-norm error: 5.96e-08
 Torus coordinate range: [0.019, 6.125] (expected in [0, 2*pi])
 Cross-factor S^2 &lt;-&gt; S^1 coupling accuracy (|d_T| &lt; 0.7 rad): 97.93%
 </pre></div></div>
 </div>
 </section>
-<section id="Visualize-Generated-S^2-\times-S^1-Distribution">
-<h2>Visualize Generated <span class="math">\(S^2 \times S^1\)</span> Distribution<a class="headerlink" href="#Visualize-Generated-S^2-\times-S^1-Distribution" title="Link to this heading">#</a></h2>
+<section id="Visualize-Generated-S²-×-S¹-Distribution">
+<h2>Visualize Generated S² × S¹ Distribution<a class="headerlink" href="#Visualize-Generated-S²-×-S¹-Distribution" title="Link to this heading">#</a></h2>
 <div class="nbinput docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[6]:
 </pre></div>
@@ -685,11 +683,11 @@ Cross-factor S^2 &lt;-&gt; S^1 coupling accuracy (|d_T| &lt; 0.7 rad): 97.93%
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Imports-and-Device-Setup">Imports and Device Setup</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Product-Manifold-and-Coupled-S^2-\times-S^1-Dataset">Product Manifold and Coupled <span class="math">\(S^2 \times S^1\)</span> Dataset</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Product-Manifold-and-Coupled-S²-×-S¹-Dataset">Product Manifold and Coupled S² × S¹ Dataset</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Tangent-Velocity-Network">Tangent Velocity Network</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Train-Riemannian-Flow-Matching-on-S^2-\times-S^1">Train Riemannian Flow Matching on <span class="math">\(S^2 \times S^1\)</span></a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Train-Riemannian-Flow-Matching-on-S²-×-S¹">Train Riemannian Flow Matching on S² × S¹</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Sample-with-RiemannianODESolver-and-Verify-Manifold-Constraints">Sample with <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code> and Verify Manifold Constraints</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Visualize-Generated-S^2-\times-S^1-Distribution">Visualize Generated <span class="math">\(S^2 \times S^1\)</span> Distribution</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Visualize-Generated-S²-×-S¹-Distribution">Visualize Generated S² × S¹ Distribution</a></li>
 </ul>
   </nav></div>
 

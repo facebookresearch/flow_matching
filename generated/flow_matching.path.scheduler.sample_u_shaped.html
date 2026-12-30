@@ -474,8 +474,11 @@ uniform distribution; for <span class="math">\(\alpha &gt; 1\)</span>, concentra
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>shape</strong> (<em>ShapeLike</em>) – Output tensor shape (an <code class="docutils literal notranslate"><span class="pre">int</span></code> or sequence of
-non-negative integers).</p></li>
+<li><p><strong>shape</strong> (<em>ShapeLike</em>) – Output tensor shape: an <code class="docutils literal notranslate"><span class="pre">int</span></code> or a
+<code class="docutils literal notranslate"><span class="pre">Sequence[int]</span></code> of non-negative integers, such as <code class="docutils literal notranslate"><span class="pre">tuple</span></code>,
+<code class="docutils literal notranslate"><span class="pre">list</span></code>, <code class="docutils literal notranslate"><span class="pre">torch.Size</span></code>, or <code class="docutils literal notranslate"><span class="pre">range</span></code> (<code class="docutils literal notranslate"><span class="pre">range</span></code> is not
+traceable under <code class="docutils literal notranslate"><span class="pre">torch.compile(fullgraph=True)</span></code>). <code class="docutils literal notranslate"><span class="pre">str</span></code>,
+<code class="docutils literal notranslate"><span class="pre">bytes</span></code>, <code class="docutils literal notranslate"><span class="pre">bytearray</span></code>, and <code class="docutils literal notranslate"><span class="pre">memoryview</span></code> raise <code class="docutils literal notranslate"><span class="pre">TypeError</span></code>.</p></li>
 <li><p><strong>alpha</strong> (<em>float</em>) – Symmetric Beta concentration parameter (must be <code class="docutils literal notranslate"><span class="pre">&gt;</span> <span class="pre">0</span></code>).
 Defaults to <code class="docutils literal notranslate"><span class="pre">0.5</span></code> (U-shaped arcsine distribution).</p></li>
 <li><p><strong>device</strong> (<em>Optional</em><em>[</em><em>Union</em><em>[</em><em>torch.device</em><em>, </em><em>str</em><em>]</em><em>]</em>) – Target device. Defaults to

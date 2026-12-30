@@ -379,6 +379,8 @@
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds</span><span class="w"> </span><span class="kn">import</span> <span class="n">Manifold</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.manifold</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">_all_finite_eager</span><span class="p">,</span>
+    <span class="n">_can_cpu_data_branch</span><span class="p">,</span>
     <span class="n">_euclidean_half_disp</span><span class="p">,</span>
     <span class="n">_euclidean_interp</span><span class="p">,</span>
     <span class="n">_promoted_float_dtype</span><span class="p">,</span>
@@ -507,12 +509,38 @@
             <span class="p">)</span>
             <span class="n">x0_e</span> <span class="o">=</span> <span class="n">start_point</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span>
             <span class="n">x1_e</span> <span class="o">=</span> <span class="n">end_point</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span>
+            <span class="n">t_e</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span>
+            <span class="n">t_grad</span> <span class="o">=</span> <span class="n">t_e</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">()</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">t_grad</span> <span class="ow">and</span> <span class="n">_can_cpu_data_branch</span><span class="p">(</span><span class="n">x0_e</span><span class="p">,</span> <span class="n">x1_e</span><span class="p">,</span> <span class="n">t_e</span><span class="p">):</span>
+                <span class="n">u_e</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">deferred_disp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="k">else</span> <span class="p">(</span><span class="n">x1_e</span> <span class="o">-</span> <span class="n">x0_e</span><span class="p">)</span>
+                <span class="p">)</span>
+                <span class="k">if</span> <span class="n">_all_finite_eager</span><span class="p">(</span><span class="n">u_e</span><span class="p">):</span>
+                    <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                        <span class="k">if</span> <span class="nb">bool</span><span class="p">((</span><span class="n">t_e</span> <span class="o">&gt;</span> <span class="mf">0.5</span><span class="p">)</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
+                            <span class="n">out_e</span> <span class="o">=</span> <span class="n">x1_e</span> <span class="o">+</span> <span class="p">(</span><span class="n">t_e</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">)</span> <span class="o">*</span> <span class="n">u_e</span>
+                        <span class="k">else</span><span class="p">:</span>
+                            <span class="n">out_e</span> <span class="o">=</span> <span class="n">x0_e</span> <span class="o">+</span> <span class="n">t_e</span> <span class="o">*</span> <span class="n">u_e</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="n">t_col</span> <span class="o">=</span> <span class="n">t_e</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+                        <span class="n">near_end</span> <span class="o">=</span> <span class="n">t_col</span> <span class="o">&gt;</span> <span class="mf">0.5</span>
+                        <span class="n">base</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">near_end</span><span class="p">,</span> <span class="n">x1_e</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="n">x0_e</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">)</span>
+                        <span class="p">)</span>
+                        <span class="n">coef</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_end</span><span class="p">,</span> <span class="n">t_col</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">,</span> <span class="n">t_col</span><span class="p">)</span>
+                        <span class="n">out_e</span> <span class="o">=</span> <span class="n">base</span> <span class="o">+</span> <span class="n">coef</span> <span class="o">*</span> <span class="n">u_e</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">)</span>
+                    <span class="k">return</span> <span class="p">(</span>
+                        <span class="n">out_e</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_euc_dtype</span><span class="p">)</span>
+                        <span class="k">if</span> <span class="n">out_e</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">out_euc_dtype</span>
+                        <span class="k">else</span> <span class="n">out_e</span>
+                    <span class="p">)</span>
             <span class="n">half_e</span> <span class="o">=</span> <span class="p">(</span>
                 <span class="n">deferred_disp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span> <span class="o">*</span> <span class="mf">0.5</span>
                 <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
                 <span class="k">else</span> <span class="n">_euclidean_half_disp</span><span class="p">(</span><span class="n">x0_e</span><span class="p">,</span> <span class="n">x1_e</span><span class="p">)</span>
             <span class="p">)</span>
-            <span class="n">t_e</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
                 <span class="n">out_e</span> <span class="o">=</span> <span class="n">_euclidean_interp</span><span class="p">(</span><span class="n">x0_e</span><span class="p">,</span> <span class="n">x1_e</span><span class="p">,</span> <span class="n">t_e</span><span class="p">,</span> <span class="n">half_e</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>

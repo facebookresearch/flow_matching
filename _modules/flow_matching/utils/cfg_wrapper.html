@@ -372,11 +372,13 @@
 <span class="c1"># This source code is licensed under the CC-by-NC license found in the</span>
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">numbers</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">FrozenSet</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">,</span> <span class="n">Tuple</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">FrozenSet</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">,</span> <span class="n">Tuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">nn</span><span class="p">,</span> <span class="n">Tensor</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">torch.fx.experimental</span><span class="w"> </span><span class="kn">import</span> <span class="n">proxy_tensor</span> <span class="k">as</span> <span class="n">_proxy_tensor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.manifold</span><span class="w"> </span><span class="kn">import</span> <span class="n">_is_compiling</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.so3</span><span class="w"> </span><span class="kn">import</span> <span class="n">_TORCH_MAJOR_MINOR</span>
@@ -387,6 +389,10 @@
 <span class="n">_IS_BATCHED_TENSOR</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
     <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="p">,</span> <span class="s2">"_functorch"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_batchedtensor"</span><span class="p">,</span> <span class="kc">None</span>
 <span class="p">)</span>
+<span class="n">_JIT_IS_TRACING</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[[],</span> <span class="nb">bool</span><span class="p">]]</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="p">,</span> <span class="s2">"is_tracing"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="n">_GET_PROXY_MODE</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[[],</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+    <span class="n">_proxy_tensor</span><span class="p">,</span> <span class="s2">"get_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span>
+<span class="p">)</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">_proxy_tensor</span><span class="p">,</span> <span class="s2">"get_innermost_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_is_finite_real</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
@@ -422,6 +428,67 @@
     <span class="k">if</span> <span class="n">d1</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">d2</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
     <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_cpu_flushes_denormals</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True if the host CPU thread currently flushes subnormals to zero."""</span>
+    <span class="k">return</span> <span class="p">(</span><span class="mf">2.0</span><span class="o">**-</span><span class="mi">1022</span><span class="p">)</span> <span class="o">*</span> <span class="mf">0.5</span> <span class="o">==</span> <span class="mf">0.0</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_log_prob_floor</span><span class="p">(</span>
+    <span class="n">in_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Return the smallest positive value of ``in_dtype`` and its natural log.</span>
+
+<span class="sd">    Non-floating ``in_dtype`` uses ``acc_dtype``. The log is computed in Python, so</span>
+<span class="sd">    it stays finite when CPU flush-to-zero would turn the subnormal value into 0.</span>
+<span class="sd">    """</span>
+    <span class="n">finfo</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">in_dtype</span> <span class="k">if</span> <span class="n">in_dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="k">else</span> <span class="n">acc_dtype</span><span class="p">)</span>
+    <span class="n">floor</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">finfo</span><span class="o">.</span><span class="n">tiny</span><span class="p">)</span> <span class="o">*</span> <span class="nb">float</span><span class="p">(</span><span class="n">finfo</span><span class="o">.</span><span class="n">eps</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">floor</span><span class="p">,</span> <span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">finfo</span><span class="o">.</span><span class="n">tiny</span><span class="p">))</span> <span class="o">+</span> <span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">finfo</span><span class="o">.</span><span class="n">eps</span><span class="p">))</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_traced_for_replay</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True when this call is recorded into a graph that is replayed later.</span>
+
+<span class="sd">    ``torch.compile``, ``torch.jit.trace`` and ``make_fx`` (real, fake or symbolic,</span>
+<span class="sd">    with or without ``pre_dispatch``) record the branch taken here, so the recorded</span>
+<span class="sd">    graph must not depend on eager-only state: autograd flags, forward-AD tangents</span>
+<span class="sd">    or the CPU flush-to-zero mode.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">_is_compiling</span><span class="p">()</span> <span class="ow">or</span> <span class="p">(</span><span class="n">_JIT_IS_TRACING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">_JIT_IS_TRACING</span><span class="p">()):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">if</span> <span class="n">_GET_PROXY_MODE</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">_GET_PROXY_MODE</span><span class="p">()</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="c1"># Pre-dispatch make_fx tracing on PyTorch 2.1-2.4 keeps its proxy mode off the</span>
+    <span class="c1"># regular mode stack; its dispatch key is in the thread-local include set.</span>
+    <span class="c1"># The PyTorch 2.1 type stubs do not declare DispatchKey.PreDispatch.</span>
+    <span class="n">pre_dispatch_key</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">DispatchKey</span><span class="p">,</span> <span class="s2">"PreDispatch"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">pre_dispatch_key</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_dispatch_tls_is_dispatch_key_included</span><span class="p">(</span><span class="n">pre_dispatch_key</span><span class="p">)</span>
+    <span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_needs_log_prob_subnormal_detach</span><span class="p">(</span><span class="n">uc</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">uu</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True when reverse- or forward-mode AD may differentiate through ``log``."""</span>
+    <span class="k">if</span> <span class="n">uc</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">or</span> <span class="n">uu</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">if</span> <span class="n">_is_traced_for_replay</span><span class="p">():</span>
+        <span class="c1"># Recorded graphs are replayed later, possibly under autograd or forward AD</span>
+        <span class="c1"># (also inside torch.no_grad()): keep the detach (Inductor fuses it).</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="c1"># Check functorch wrappers BEFORE unpack_dual: jvp(vmap(...)) passes a</span>
+    <span class="c1"># BatchedTensor for which aten::_unpack_dual has no batching rule.</span>
+    <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span>
+        <span class="n">uc</span>
+    <span class="p">)</span> <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span><span class="n">uu</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">uc</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span>  <span class="c1"># type: ignore[no-untyped-call]</span>
+        <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">uu</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span>  <span class="c1"># type: ignore[no-untyped-call]</span>
+        <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+    <span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_blend_cfg</span><span class="p">(</span>
@@ -465,16 +532,41 @@
         <span class="n">pref_has_pos</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">pref_zero</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="n">mask_zero</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">pref_has_pos</span><span class="p">,</span> <span class="n">pref_zero</span><span class="p">,</span> <span class="n">both_zero</span> <span class="o">&amp;</span> <span class="n">union_has_pos</span><span class="p">)</span>
         <span class="n">tiny</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">acc_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">tiny</span><span class="p">)</span>
-        <span class="n">tiny_t</span> <span class="o">=</span> <span class="n">uc</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="n">tiny</span><span class="p">)</span>
-        <span class="c1"># (u &lt;= 0.0) is False for NaN so NaNs propagate; valid positive subnormals</span>
-        <span class="c1"># keep exact log values while exact zeros keep a bounded finite placeholder</span>
-        <span class="c1"># so float32 softmax underflowed tail tokens never hijack guided mass.</span>
-        <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uc</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">tiny_t</span><span class="p">,</span> <span class="n">uc</span><span class="p">))</span>
-        <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uu</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">tiny_t</span><span class="p">,</span> <span class="n">uu</span><span class="p">))</span>
-        <span class="c1"># Detach subnormal log entries (&lt; finfo.tiny) so 1/p does not overflow fp32</span>
-        <span class="c1"># backward into NaN while keeping forward outputs bitwise identical.</span>
-        <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uc</span> <span class="o">&gt;=</span> <span class="n">tiny</span><span class="p">,</span> <span class="n">log_c</span><span class="p">,</span> <span class="n">log_c</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
-        <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uu</span> <span class="o">&gt;=</span> <span class="n">tiny</span><span class="p">,</span> <span class="n">log_u</span><span class="p">,</span> <span class="n">log_u</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
+        <span class="c1"># Clamp at the smallest positive value of each input dtype: every positive</span>
+        <span class="c1"># (including subnormal) probability keeps its exact log, NaNs propagate,</span>
+        <span class="c1"># and an exact zero (an underflowed value, e.g. float16 softmax &lt; 2^-25)</span>
+        <span class="c1"># never ranks above a positive entry or hijacks guided mass (FTZ-safe).</span>
+        <span class="c1"># The tensor ops stay in this frame: torch.compile would compile a helper</span>
+        <span class="c1"># on its own after a forward-AD graph break and reuse it for dual inputs.</span>
+        <span class="n">floor_c</span><span class="p">,</span> <span class="n">log_floor_c</span> <span class="o">=</span> <span class="n">_log_prob_floor</span><span class="p">(</span><span class="n">u_cond</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">)</span>
+        <span class="n">floor_u</span><span class="p">,</span> <span class="n">log_floor_u</span> <span class="o">=</span> <span class="n">_log_prob_floor</span><span class="p">(</span><span class="n">u_uncond</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">)</span>
+        <span class="c1"># CPU flush-to-zero turns a subnormal floor into 0.0; recorded graphs may be</span>
+        <span class="c1"># replayed in that mode, so they use the log-space placeholder.</span>
+        <span class="n">ftz_safe</span> <span class="o">=</span> <span class="n">uc</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span> <span class="ow">and</span> <span class="p">(</span>
+            <span class="n">_is_traced_for_replay</span><span class="p">()</span> <span class="ow">or</span> <span class="n">_cpu_flushes_denormals</span><span class="p">()</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">ftz_safe</span> <span class="ow">and</span> <span class="n">floor_c</span> <span class="o">&lt;</span> <span class="n">tiny</span><span class="p">:</span>
+            <span class="n">zc</span> <span class="o">=</span> <span class="n">uc</span> <span class="o">&lt;=</span> <span class="mf">0.0</span>
+            <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">zc</span><span class="p">,</span>
+                <span class="n">uc</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="n">log_floor_c</span><span class="p">),</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zc</span><span class="p">,</span> <span class="n">uc</span><span class="o">.</span><span class="n">new_ones</span><span class="p">(()),</span> <span class="n">uc</span><span class="p">)),</span>
+            <span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">uc</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">floor_c</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">ftz_safe</span> <span class="ow">and</span> <span class="n">floor_u</span> <span class="o">&lt;</span> <span class="n">tiny</span><span class="p">:</span>
+            <span class="n">zu</span> <span class="o">=</span> <span class="n">uu</span> <span class="o">&lt;=</span> <span class="mf">0.0</span>
+            <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">zu</span><span class="p">,</span>
+                <span class="n">uu</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="n">log_floor_u</span><span class="p">),</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zu</span><span class="p">,</span> <span class="n">uu</span><span class="o">.</span><span class="n">new_ones</span><span class="p">(()),</span> <span class="n">uu</span><span class="p">)),</span>
+            <span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">uu</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">floor_u</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">_needs_log_prob_subnormal_detach</span><span class="p">(</span><span class="n">uc</span><span class="p">,</span> <span class="n">uu</span><span class="p">):</span>
+            <span class="c1"># 1 / p overflows float32 backward/forward AD below finfo.tiny.</span>
+            <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uc</span> <span class="o">&gt;=</span> <span class="n">tiny</span><span class="p">,</span> <span class="n">log_c</span><span class="p">,</span> <span class="n">log_c</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
+            <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uu</span> <span class="o">&gt;=</span> <span class="n">tiny</span><span class="p">,</span> <span class="n">log_u</span><span class="p">,</span> <span class="n">log_u</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
         <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">log_u</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">log_c</span> <span class="o">-</span> <span class="n">log_u</span><span class="p">)</span>
         <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
             <span class="n">mask_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">guided_logits</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)),</span> <span class="n">guided_logits</span>
@@ -639,12 +731,14 @@
 <span class="sd">            Defaults to ``True``.</span>
 <span class="sd">        mode (str): Guidance combination mode: ``"linear"`` (for continuous</span>
 <span class="sd">            velocities or logits) or ``"log_prob"`` (for discrete probability</span>
-<span class="sd">            posteriors on the simplex). For ``"log_prob"`` on subnormal</span>
-<span class="sd">            ``float32`` probabilities (e.g. ``softmax(-100)``), intermediate</span>
-<span class="sd">            probability derivatives ``1 / p`` exceed ``float32`` range; callers</span>
-<span class="sd">            needing gradients in that regime should return ``float64``</span>
-<span class="sd">            probabilities from the model or apply ``"linear"`` guidance directly</span>
-<span class="sd">            to logits. Defaults to ``"linear"``.</span>
+<span class="sd">            posteriors on the simplex). For ``"log_prob"``, pass probabilities</span>
+<span class="sd">            in the dtype they were computed in so exact zeros clamp at that</span>
+<span class="sd">            dtype's underflow floor; probabilities below</span>
+<span class="sd">            ``torch.finfo(torch.float32).tiny`` (for example ``softmax(-100)``)</span>
+<span class="sd">            contribute no gradient because ``1 / p`` overflows ``float32``—</span>
+<span class="sd">            return ``float64`` probabilities from the model or apply</span>
+<span class="sd">            ``"linear"`` guidance to logits when those gradients matter.</span>
+<span class="sd">            Defaults to ``"linear"``.</span>
 <span class="sd">        batched_extras (Optional[Sequence[str]]): Optional names of unreplaced</span>
 <span class="sd">            non-scalar tensor extras whose leading dimension ``0`` is batch-aligned</span>
 <span class="sd">            and safe to concatenate along dimension ``0`` when ``batched=True``.</span>
@@ -762,9 +856,10 @@
                 <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="n">bname</span><span class="p">,</span> <span class="n">node</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">clone</span><span class="p">(),</span> <span class="n">persistent</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
                 <span class="k">return</span> <span class="n">_BufferRef</span><span class="p">(</span><span class="n">bname</span><span class="p">)</span>
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-                <span class="c1"># Register leaf buffers in canonical sorted-key order so</span>
-                <span class="c1"># state_dict() / load_state_dict() stay insertion-order</span>
-                <span class="c1"># independent, then rebuild the template in caller order.</span>
+                <span class="c1"># Register leaf buffers in canonical sorted-key order so DDP</span>
+                <span class="c1"># non-persistent buffer broadcast slots stay identical across</span>
+                <span class="c1"># ranks regardless of dict insertion order, then rebuild the</span>
+                <span class="c1"># template in caller order.</span>
                 <span class="n">refs</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
                 <span class="k">for</span> <span class="n">dk</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">node</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span> <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">x</span><span class="p">))):</span>
                     <span class="n">refs</span><span class="p">[</span><span class="n">dk</span><span class="p">]</span> <span class="o">=</span> <span class="n">_reg_leaf</span><span class="p">(</span><span class="n">node</span><span class="p">[</span><span class="n">dk</span><span class="p">])</span>
@@ -796,6 +891,24 @@
                     <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_nested_templates</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_register_nested_uncond</span><span class="p">(</span>
                         <span class="n">key</span><span class="p">,</span> <span class="n">val</span>
                     <span class="p">)</span>
+
+<div class="viewcode-block" id="CFGModelWrapper.extra_repr">
+<a class="viewcode-back" href="../../../generated/flow_matching.utils.CFGModelWrapper.html#flow_matching.utils.CFGModelWrapper.extra_repr">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">extra_repr</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return a concise summary of the CFG wrapper configuration."""</span>
+        <span class="n">parts</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="sa">f</span><span class="s2">"guidance_scale=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">guidance_scale</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
+            <span class="sa">f</span><span class="s2">"mode=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">mode</span><span class="si">!r}</span><span class="s2">"</span><span class="p">,</span>
+        <span class="p">]</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">guidance_interval</span> <span class="o">!=</span> <span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">):</span>
+            <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"guidance_interval=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">guidance_interval</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">batched</span><span class="p">:</span>
+            <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s2">"batched=False"</span><span class="p">)</span>
+        <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"uncond_keys=</span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">uncond_kwargs</span><span class="o">.</span><span class="n">keys</span><span class="p">())</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_batched_extras</span><span class="p">:</span>
+            <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"batched_extras=</span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="nb">sorted</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_batched_extras</span><span class="p">))</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span></div>
+
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">uncond_kwargs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>

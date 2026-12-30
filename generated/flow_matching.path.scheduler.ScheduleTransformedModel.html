@@ -470,7 +470,9 @@ to a new scheduler function. It modifies the time
 dynamics of the model according to the new scheduler while maintaining
 the original model’s behavior.</p>
 <p>Example:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">CondOTScheduler</span><span class="p">,</span>
     <span class="n">CosineScheduler</span><span class="p">,</span>
@@ -483,7 +485,7 @@ the original model’s behavior.</p>
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Identity</span><span class="p">())</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">**</span><span class="n">extras</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">**</span><span class="n">extras</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
 
 <span class="c1"># Initialize the model and schedulers</span>
@@ -538,8 +540,18 @@ stop it just before such a final endpoint.</p>
 </dd>
 </dl>
 <dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.scheduler.ScheduleTransformedModel.extra_repr">
+<span class="sig-name descname"><span class="pre">extra_repr</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">str</span></span></span><a class="reference internal" href="../_modules/flow_matching/path/scheduler/schedule_transform.html#ScheduleTransformedModel.extra_repr"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.scheduler.ScheduleTransformedModel.extra_repr" title="Link to this definition">#</a></dt>
+<dd><p>Return the scheduler types for <code class="docutils literal notranslate"><span class="pre">repr(self)</span></code>.</p>
+<p>Schedulers are summarized without calling their <code class="docutils literal notranslate"><span class="pre">__repr__</span></code>, <code class="docutils literal notranslate"><span class="pre">__getattr__</span></code>
+or properties (see <code class="docutils literal notranslate"><span class="pre">_scheduler_summary</span></code>), so <code class="docutils literal notranslate"><span class="pre">repr</span></code> never raises and never
+recurses through a scheduler that refers back to this model.
+<code class="docutils literal notranslate"><span class="pre">nn.Module</span></code> schedulers are shown as child modules instead.</p>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.scheduler.ScheduleTransformedModel.forward">
-<span class="sig-name descname"><span class="pre">forward</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">extras</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/path/scheduler/schedule_transform.html#ScheduleTransformedModel.forward"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.scheduler.ScheduleTransformedModel.forward" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">forward</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">extras</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/path/scheduler/schedule_transform.html#ScheduleTransformedModel.forward"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.scheduler.ScheduleTransformedModel.forward" title="Link to this definition">#</a></dt>
 <dd><p>Compute the transformed marginal velocity field for a new scheduler.
 This method implements a post-training velocity scheduler change for
 affine conditional flows. It transforms a generating marginal velocity
@@ -581,7 +593,7 @@ schedulers; distinct custom scheduler instances use the general transform. Reass
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>x</strong> (<em>Tensor</em>) – <span class="math">\(x_t\)</span>, the input tensor.</p></li>
 <li><p><strong>t</strong> (<em>Tensor</em>) – The time tensor (denoted as <span class="math">\(r\)</span> above).</p></li>
-<li><p><strong>**extras</strong> – Additional arguments for the model.</p></li>
+<li><p><strong>**extras</strong> (<em>Any</em>) – Additional arguments for the model.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
@@ -645,6 +657,7 @@ schedulers; distinct custom scheduler instances use the general transform. Reass
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.ScheduleTransformedModel"><code class="docutils literal notranslate"><span class="pre">ScheduleTransformedModel</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.ScheduleTransformedModel.extra_repr"><code class="docutils literal notranslate"><span class="pre">ScheduleTransformedModel.extra_repr()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.ScheduleTransformedModel.forward"><code class="docutils literal notranslate"><span class="pre">ScheduleTransformedModel.forward()</span></code></a></li>
 </ul>
 </li>

@@ -428,6 +428,9 @@
 
 <span class="n">_CAN_QUERY_COMPILED_FUNCTORCH_DEPTH</span> <span class="o">=</span> <span class="n">_torch_major_minor</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
 <span class="n">_TORCH_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="c1"># The omitted time_grid keeps the default dtype seen at import time, as the</span>
+<span class="c1"># former module-level default tensor did.</span>
+<span class="n">_DEFAULT_TIME_GRID_DTYPE</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">()</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_is_abstract_or_proxy</span><span class="p">(</span><span class="n">tensor</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
@@ -484,7 +487,7 @@
         <span class="n">projx</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="n">proju</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
-        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">]),</span>
+        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
@@ -500,7 +503,7 @@
 <span class="sd">            projx (bool): Whether to project the point onto the manifold at each step. Defaults to True.</span>
 <span class="sd">            proju (bool): Whether to project the vector field onto the tangent plane at each step. Defaults to True.</span>
 <span class="sd">            method (str): One of ["euler", "midpoint", "rk4"]. Defaults to "euler".</span>
-<span class="sd">            time_grid (Tensor, optional): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).</span>
+<span class="sd">            time_grid (Optional[Tensor], optional): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which uses ``torch.tensor([0.0, 1.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).</span>
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.</span>
 <span class="sd">            verbose (bool, optional): Whether to print progress bars. Defaults to False.</span>
 <span class="sd">            enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.</span>
@@ -524,7 +527,7 @@
 <span class="sd">            ImportError: To run in verbose mode, tqdm must be installed.</span>
 <span class="sd">            TypeError: If ``x_init`` is not a real numeric ``Tensor``, any boolean</span>
 <span class="sd">                flag is not a ``bool``, ``preserve_time_dtype`` is neither ``bool``</span>
-<span class="sd">                nor ``None``, ``time_grid`` has a boolean or complex dtype, or</span>
+<span class="sd">                nor ``None``, ``time_grid`` is neither ``None`` nor a real numeric ``Tensor``, or</span>
 <span class="sd">                ``step_size`` is a boolean or not a real number.</span>
 <span class="sd">            ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing</span>
 <span class="sd">                dimensions, or contains non-finite values where finite bounds are</span>
@@ -611,6 +614,14 @@
                 <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span>
 
         <span class="c1"># --- Factor this out.</span>
+        <span class="k">if</span> <span class="n">time_grid</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">time_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span>
+                <span class="p">[</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">],</span> <span class="n">dtype</span><span class="o">=</span><span class="n">_DEFAULT_TIME_GRID_DTYPE</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span>
+            <span class="p">)</span>
+        <span class="k">elif</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"time_grid must be a Tensor or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
         <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"time_grid must have a real numeric dtype, got </span><span class="si">{</span><span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>

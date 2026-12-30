@@ -693,7 +693,8 @@
             <span class="p">)</span>
 
         <span class="k">if</span> <span class="p">(</span>
-            <span class="n">resolved_weight</span> <span class="o">==</span> <span class="s2">"velocity_equivalent"</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">resolved_weight</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="n">resolved_weight</span> <span class="o">==</span> <span class="s2">"velocity_equivalent"</span>
             <span class="ow">and</span> <span class="n">prediction_type</span> <span class="o">!=</span> <span class="s2">"velocity"</span>
             <span class="ow">and</span> <span class="n">path</span> <span class="ow">is</span> <span class="kc">None</span>
         <span class="p">):</span>
@@ -701,7 +702,11 @@
                 <span class="s2">"loss_weight='velocity_equivalent' with prediction_type="</span>
                 <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">prediction_type</span><span class="si">!r}</span><span class="s2"> requires an AffineProbPath instance."</span>
             <span class="p">)</span>
-        <span class="k">if</span> <span class="n">resolved_weight</span> <span class="o">==</span> <span class="s2">"min_snr"</span> <span class="ow">and</span> <span class="n">path</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">resolved_weight</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="n">resolved_weight</span> <span class="o">==</span> <span class="s2">"min_snr"</span>
+            <span class="ow">and</span> <span class="n">path</span> <span class="ow">is</span> <span class="kc">None</span>
+        <span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="s2">"loss_weight='min_snr' requires an AffineProbPath instance."</span>
             <span class="p">)</span>
@@ -800,6 +805,16 @@
             <span class="sa">f</span><span class="s2">"loss_weight=</span><span class="si">{</span><span class="n">weight_repr</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
             <span class="sa">f</span><span class="s2">"reduction=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">reduction</span><span class="si">!r}</span><span class="s2">"</span><span class="p">,</span>
         <span class="p">]</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">loss_weight</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">loss_weight</span> <span class="o">==</span> <span class="s2">"min_snr"</span><span class="p">:</span>
+                <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"min_snr_gamma=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">min_snr_gamma</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+            <span class="c1"># eps only clamps the velocity_equivalent x_1 / x_0 denominators.</span>
+            <span class="k">if</span> <span class="p">(</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">loss_weight</span> <span class="o">==</span> <span class="s2">"velocity_equivalent"</span>
+                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">prediction_type</span> <span class="o">!=</span> <span class="s2">"velocity"</span>
+                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">eps</span> <span class="o">!=</span> <span class="mf">1e-5</span>
+            <span class="p">):</span>
+                <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"eps=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">eps</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">manifold</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"manifold=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">return</span> <span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span></div>

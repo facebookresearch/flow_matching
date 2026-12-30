@@ -392,7 +392,7 @@
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_is_compiling</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
     <span class="k">if</span> <span class="n">_TORCH_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">_TORCH_IS_COMPILING</span><span class="p">()</span>
+        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">_TORCH_IS_COMPILING</span><span class="p">())</span>
     <span class="c1"># PyTorch &lt; 2.3: compilation implies torch._dynamo is already imported.</span>
     <span class="k">return</span> <span class="s2">"torch._dynamo"</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">()</span>
 
@@ -410,23 +410,59 @@
     <span class="n">pt_mod</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">exp_mod</span><span class="p">,</span> <span class="s2">"proxy_tensor"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">exp_mod</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
     <span class="k">if</span> <span class="n">pt_mod</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">False</span>
-    <span class="k">for</span> <span class="n">getter_name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"get_proxy_mode"</span><span class="p">,</span> <span class="s2">"get_innermost_proxy_mode"</span><span class="p">):</span>
-        <span class="n">getter</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">pt_mod</span><span class="p">,</span> <span class="n">getter_name</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">getter</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">getter</span><span class="p">()</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="c1"># On PyTorch &gt;= 2.5, get_proxy_mode() covers both regular and pre-dispatch</span>
+    <span class="c1"># PROXY infra modes and respects disable_proxy_modes_tracing().</span>
+    <span class="n">get_proxy_mode</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">pt_mod</span><span class="p">,</span> <span class="s2">"get_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">get_proxy_mode</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">get_proxy_mode</span><span class="p">()</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">proxy_cls</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">pt_mod</span><span class="p">,</span> <span class="s2">"ProxyTorchDispatchMode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">pd</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"utils"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"_python_dispatch"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">get_stack</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">pd</span><span class="p">,</span> <span class="s2">"_get_current_dispatch_mode_stack"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="n">proxy_cls</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">and</span> <span class="n">get_stack</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="n">proxy_cls</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="s2">"enable_tracing"</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">m</span> <span class="ow">in</span> <span class="n">get_stack</span><span class="p">()</span>
+        <span class="p">)</span>
+    <span class="p">):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="c1"># PyTorch 2.1-2.4 pre-dispatch tracing keeps its proxy mode off the regular</span>
+    <span class="c1"># stack and pushes a PreDispatchTorchFunctionMode.</span>
+    <span class="n">pre_cls</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">pt_mod</span><span class="p">,</span> <span class="s2">"PreDispatchTorchFunctionMode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">get_tf</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+        <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"overrides"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"_get_current_function_mode_stack"</span><span class="p">,</span> <span class="kc">None</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="n">pre_cls</span> <span class="ow">is</span> <span class="kc">None</span>
+        <span class="ow">or</span> <span class="n">get_tf</span> <span class="ow">is</span> <span class="kc">None</span>
+        <span class="ow">or</span> <span class="ow">not</span> <span class="nb">any</span><span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="n">pre_cls</span><span class="p">)</span> <span class="k">for</span> <span class="n">m</span> <span class="ow">in</span> <span class="n">get_tf</span><span class="p">())</span>
+    <span class="p">):</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="c1"># PyTorch 2.4 disable_proxy_modes_tracing() unsets the pre-dispatch PROXY</span>
+    <span class="c1"># mode; PyTorch 2.1 has no such slot and keeps tracing inside it.</span>
+    <span class="n">get_pre</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+        <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"_ops"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"_get_dispatch_mode_pre_dispatch"</span><span class="p">,</span> <span class="kc">None</span>
+    <span class="p">)</span>
+    <span class="n">mode_keys</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="p">,</span> <span class="s2">"_TorchDispatchModeKey"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">proxy_key</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">mode_keys</span><span class="p">,</span> <span class="s2">"PROXY"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">get_pre</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">proxy_key</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">get_pre</span><span class="p">(</span><span class="n">proxy_key</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="kc">True</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_in_transform</span><span class="p">(</span><span class="o">*</span><span class="n">tensors</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">_is_compiling</span><span class="p">()</span> <span class="ow">or</span> <span class="n">_has_active_proxy_mode</span><span class="p">()</span> <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">():</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">for</span> <span class="n">tensor</span> <span class="ow">in</span> <span class="n">tensors</span><span class="p">:</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">tensor</span><span class="o">.</span><span class="n">is_meta</span>
+            <span class="ow">or</span> <span class="n">_is_fake_tensor</span><span class="p">(</span><span class="n">tensor</span><span class="p">)</span>
+            <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span><span class="n">tensor</span><span class="p">)</span>
+            <span class="ow">or</span> <span class="p">(</span><span class="n">tensor</span><span class="o">.</span><span class="n">is_cuda</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_current_stream_capturing</span><span class="p">())</span>
+        <span class="p">):</span>
             <span class="k">return</span> <span class="kc">True</span>
     <span class="k">return</span> <span class="kc">False</span>
-
-
-<span class="k">def</span><span class="w"> </span><span class="nf">_is_in_transform</span><span class="p">(</span><span class="n">tensor</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-    <span class="k">if</span> <span class="n">_is_compiling</span><span class="p">()</span> <span class="ow">or</span> <span class="n">_has_active_proxy_mode</span><span class="p">():</span>
-        <span class="k">return</span> <span class="kc">True</span>
-    <span class="k">return</span> <span class="p">(</span>
-        <span class="n">tensor</span><span class="o">.</span><span class="n">is_meta</span>
-        <span class="ow">or</span> <span class="n">_is_fake_tensor</span><span class="p">(</span><span class="n">tensor</span><span class="p">)</span>
-        <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-        <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span><span class="n">tensor</span><span class="p">)</span>
-        <span class="ow">or</span> <span class="p">(</span><span class="n">tensor</span><span class="o">.</span><span class="n">is_cuda</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_current_stream_capturing</span><span class="p">())</span>
-    <span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_exact_abs_diff_f64</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>

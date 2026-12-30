@@ -374,13 +374,21 @@
 
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Optional</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">ProbPath</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">_align_sample_axes</span><span class="p">,</span>
+    <span class="n">_guard_or_false</span><span class="p">,</span>
+    <span class="n">_is_compiling</span><span class="p">,</span>
+    <span class="n">_SCHEDULER_REPR_FIELDS</span><span class="p">,</span>
+    <span class="n">_static_attr</span><span class="p">,</span>
+    <span class="n">_static_repr</span><span class="p">,</span>
+    <span class="n">_static_type_name</span><span class="p">,</span>
+    <span class="n">ProbPath</span><span class="p">,</span>
+<span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path_sample</span><span class="w"> </span><span class="kn">import</span> <span class="n">PathSample</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">CondOTScheduler</span><span class="p">,</span>
@@ -405,15 +413,6 @@
 <span class="n">_CAN_QUERY_COMPILED_FUNCTORCH</span> <span class="o">=</span> <span class="n">_torch_major_minor</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
 <span class="c1"># TorchDynamo compares tensor identity (``a is b``) from PyTorch 2.2 on.</span>
 <span class="n">_CAN_COMPARE_COMPILED_IDENTITY</span> <span class="o">=</span> <span class="n">_torch_major_minor</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-<span class="n">_COMPILER_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-
-
-<span class="k">def</span><span class="w"> </span><span class="nf">_is_compiling</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-    <span class="k">if</span> <span class="n">_COMPILER_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">_COMPILER_IS_COMPILING</span><span class="p">())</span>
-    <span class="k">if</span> <span class="s2">"torch._dynamo"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="p">:</span>
-        <span class="k">return</span> <span class="kc">False</span>
-    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">())</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_builtin_kind</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
@@ -441,18 +440,19 @@
     <span class="k">return</span> <span class="s2">""</span>
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_guard_or_false</span><span class="p">(</span><span class="n">cond</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Evaluate a boolean or backed SymBool via a branch (traceable on PyTorch 2.1+)."""</span>
-    <span class="k">return</span> <span class="kc">True</span> <span class="k">if</span> <span class="n">cond</span> <span class="k">else</span> <span class="kc">False</span>
-
-
-<span class="k">def</span><span class="w"> </span><span class="nf">_align_sample_axes</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Align event axes of batched sample endpoints (both have verified batch axis 0)."""</span>
-    <span class="k">while</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
-    <span class="k">while</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
-        <span class="n">y</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
-    <span class="k">return</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_float_and_work_time</span><span class="p">(</span><span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Promote integer ``t`` to default float dtype and half-precision ``t`` to ``float32``."""</span>
+    <span class="n">t_f</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">t</span>
+        <span class="k">if</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
+        <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">())</span>
+    <span class="p">)</span>
+    <span class="n">t_w</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">t_f</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">t_f</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
+        <span class="k">else</span> <span class="n">t_f</span>
+    <span class="p">)</span>
+    <span class="k">return</span> <span class="n">t_f</span><span class="p">,</span> <span class="n">t_w</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_scalar_time_on_device</span><span class="p">(</span><span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">ref</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
@@ -510,11 +510,31 @@
 <span class="k">try</span><span class="p">:</span>
     <span class="kn">import</span><span class="w"> </span><span class="nn">torch.fx.experimental.proxy_tensor</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">_proxy_tensor_mod</span>
 
-    <span class="n">_GET_PROXY_MODE</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">_proxy_tensor_mod</span><span class="p">,</span> <span class="s2">"get_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span>
-        <span class="n">_proxy_tensor_mod</span><span class="p">,</span> <span class="s2">"get_innermost_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span>
+    <span class="n">_GET_PROXY_MODE</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">_proxy_tensor_mod</span><span class="p">,</span> <span class="s2">"get_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">_PROXY_DISPATCH_MODE_CLS</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+        <span class="n">_proxy_tensor_mod</span><span class="p">,</span> <span class="s2">"ProxyTorchDispatchMode"</span><span class="p">,</span> <span class="kc">None</span>
+    <span class="p">)</span>
+    <span class="n">_PRE_DISPATCH_MODE_CLS</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+        <span class="n">_proxy_tensor_mod</span><span class="p">,</span> <span class="s2">"PreDispatchTorchFunctionMode"</span><span class="p">,</span> <span class="kc">None</span>
     <span class="p">)</span>
 <span class="k">except</span> <span class="ne">ImportError</span><span class="p">:</span>
     <span class="n">_GET_PROXY_MODE</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">_PROXY_DISPATCH_MODE_CLS</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">_PRE_DISPATCH_MODE_CLS</span> <span class="o">=</span> <span class="kc">None</span>
+
+<span class="c1"># PyTorch 2.3-2.4 keep the pre-dispatch PROXY mode in a separate infra-mode slot,</span>
+<span class="c1"># which disable_proxy_modes_tracing() clears (get_proxy_mode() reads it on &gt;= 2.5).</span>
+<span class="n">_GET_PRE_DISPATCH_MODE</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_ops</span><span class="p">,</span> <span class="s2">"_get_dispatch_mode_pre_dispatch"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="n">_PROXY_MODE_KEY</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+    <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="p">,</span> <span class="s2">"_TorchDispatchModeKey"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"PROXY"</span><span class="p">,</span> <span class="kc">None</span>
+<span class="p">)</span>
+<span class="n">_LEN_TF_STACK</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">overrides</span><span class="p">,</span> <span class="s2">"_len_torch_function_stack"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="n">_GET_TF_STACK</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">overrides</span><span class="p">,</span> <span class="s2">"_get_current_function_mode_stack"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="n">_GET_DM_STACK</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+    <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"utils"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"_python_dispatch"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+    <span class="s2">"_get_current_dispatch_mode_stack"</span><span class="p">,</span>
+    <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_has_forward_ad_tangent</span><span class="p">(</span><span class="o">*</span><span class="n">tensors</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
@@ -532,7 +552,26 @@
             <span class="n">_FAKE_TENSOR_CLS</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="n">_FAKE_TENSOR_CLS</span><span class="p">)</span>
         <span class="p">):</span>
             <span class="k">return</span> <span class="kc">True</span>
-    <span class="k">if</span> <span class="n">_GET_PROXY_MODE</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">_GET_PROXY_MODE</span><span class="p">()</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">_GET_PROXY_MODE</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">_GET_PROXY_MODE</span><span class="p">()</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">_PROXY_DISPATCH_MODE_CLS</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">_GET_DM_STACK</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="nb">any</span><span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="n">_PROXY_DISPATCH_MODE_CLS</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="s2">"enable_tracing"</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">m</span> <span class="ow">in</span> <span class="n">_GET_DM_STACK</span><span class="p">()</span>
+        <span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">if</span> <span class="n">_GET_PRE_DISPATCH_MODE</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">_PROXY_MODE_KEY</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_GET_PRE_DISPATCH_MODE</span><span class="p">(</span><span class="n">_PROXY_MODE_KEY</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+    <span class="c1"># PyTorch 2.1-2.2: the pre-dispatch proxy mode is not an infra mode and keeps</span>
+    <span class="c1"># recording inside disable_proxy_modes_tracing(); detect its function mode.</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="n">_PRE_DISPATCH_MODE_CLS</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">and</span> <span class="n">_LEN_TF_STACK</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">and</span> <span class="n">_GET_TF_STACK</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">and</span> <span class="n">_LEN_TF_STACK</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">0</span>
+        <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="n">_PRE_DISPATCH_MODE_CLS</span><span class="p">)</span> <span class="k">for</span> <span class="n">m</span> <span class="ow">in</span> <span class="n">_GET_TF_STACK</span><span class="p">())</span>
+    <span class="p">):</span>
         <span class="k">return</span> <span class="kc">True</span>
     <span class="k">return</span> <span class="kc">False</span>
 
@@ -698,13 +737,7 @@
     <span class="n">use_row</span> <span class="o">=</span> <span class="n">pos_still_inf</span> <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">half</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
     <span class="n">half</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_row</span><span class="p">,</span> <span class="n">half</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">half</span><span class="p">))</span>
     <span class="k">if</span> <span class="n">_needs_grad</span><span class="p">(</span><span class="n">t_r</span><span class="p">):</span>
-        <span class="k">if</span> <span class="p">(</span>
-            <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_proxy_or_fake</span><span class="p">(</span><span class="n">diff_x</span><span class="p">,</span> <span class="n">half</span><span class="p">)</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_forward_ad_tangent</span><span class="p">(</span><span class="n">diff_x</span><span class="p">,</span> <span class="n">half</span><span class="p">)</span>
-        <span class="p">):</span>
+        <span class="k">if</span> <span class="n">_is_plain_eager</span><span class="p">(</span><span class="n">diff_x</span><span class="p">,</span> <span class="n">half</span><span class="p">):</span>
             <span class="n">scaled_dx</span> <span class="o">=</span> <span class="n">_SubnormalHalfSquareMulFn</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="n">diff_x</span><span class="p">,</span> <span class="n">half</span><span class="p">,</span> <span class="n">use_row</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">mid_det</span> <span class="o">=</span> <span class="n">diff_x</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">*</span> <span class="n">half</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
@@ -729,9 +762,7 @@
 <span class="w">    </span><span class="sd">"""Multiply ``(B, 1, ...)`` scale by ``x`` with zero-extra-HBM singular-row masking."""</span>
 
     <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>  <span class="c1"># type: ignore[override]</span>
-        <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">scale_r</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">skip_inf_mask</span><span class="p">:</span> <span class="nb">bool</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">scale_r</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">skip_inf_mask</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
         <span class="n">out</span> <span class="o">=</span> <span class="n">scale_r</span> <span class="o">*</span> <span class="n">x</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">skip_inf_mask</span><span class="p">:</span>
             <span class="n">mask</span> <span class="o">=</span> <span class="n">x</span> <span class="o">==</span> <span class="mi">0</span>
@@ -746,7 +777,7 @@
         <span class="k">return</span> <span class="n">out</span>
 
     <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span>  <span class="c1"># type: ignore[override]</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span>
         <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">grad_out</span><span class="p">:</span> <span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="kc">None</span><span class="p">]:</span>
         <span class="n">scale_r</span><span class="p">,</span> <span class="n">saved_x</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">saved_tensors</span>
@@ -797,14 +828,12 @@
 <span class="sd">    """</span>
 
     <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>  <span class="c1"># type: ignore[override]</span>
-        <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">scale</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">scale64</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">scale</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">scale64</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
         <span class="n">ctx</span><span class="o">.</span><span class="n">save_for_backward</span><span class="p">(</span><span class="n">scale</span><span class="p">,</span> <span class="n">scale64</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">scale</span> <span class="o">*</span> <span class="n">x</span>
 
     <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span>  <span class="c1"># type: ignore[override]</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span>
         <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">grad_out</span><span class="p">:</span> <span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]]:</span>
         <span class="n">scale</span><span class="p">,</span> <span class="n">scale64</span><span class="p">,</span> <span class="n">x</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">saved_tensors</span>
@@ -840,15 +869,13 @@
 <span class="w">    </span><span class="sd">"""Compute ``(x * half) * half`` isolating overflowing elements from ``grad_half``."""</span>
 
     <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>  <span class="c1"># type: ignore[override]</span>
-        <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">half</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">use_row</span><span class="p">:</span> <span class="n">Tensor</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">half</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">use_row</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
         <span class="n">out</span> <span class="o">=</span> <span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">half</span><span class="p">)</span> <span class="o">*</span> <span class="n">half</span>
         <span class="n">ctx</span><span class="o">.</span><span class="n">save_for_backward</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">half</span><span class="p">,</span> <span class="n">use_row</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">out</span>
 
     <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span>  <span class="c1"># type: ignore[override]</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span>
         <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">grad_out</span><span class="p">:</span> <span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="kc">None</span><span class="p">]:</span>
         <span class="n">x</span><span class="p">,</span> <span class="n">half</span><span class="p">,</span> <span class="n">use_row</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">saved_tensors</span>
@@ -906,6 +933,17 @@
     <span class="n">safe_d_det</span> <span class="o">=</span> <span class="n">safe_d</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
     <span class="n">live</span> <span class="o">=</span> <span class="p">(</span><span class="n">safe_num</span> <span class="o">/</span> <span class="n">safe_d_det</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="n">safe_d</span> <span class="o">/</span> <span class="n">safe_d_det</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">bad_q</span><span class="p">,</span> <span class="n">q_det</span><span class="p">,</span> <span class="n">live</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_plain_eager</span><span class="p">(</span><span class="o">*</span><span class="n">tensors</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True outside compile, functorch, JIT trace, proxy/fake, and forward AD."""</span>
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
+        <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
+        <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+        <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_proxy_or_fake</span><span class="p">(</span><span class="o">*</span><span class="n">tensors</span><span class="p">)</span>
+        <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_forward_ad_tangent</span><span class="p">(</span><span class="o">*</span><span class="n">tensors</span><span class="p">)</span>
+    <span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_needs_grad</span><span class="p">(</span><span class="o">*</span><span class="n">tensors</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
@@ -1184,13 +1222,7 @@
         <span class="n">d2</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_ratio</span><span class="p">,</span> <span class="n">one</span><span class="p">,</span> <span class="n">d_w</span><span class="p">)</span>
         <span class="n">raw_diff</span> <span class="o">=</span> <span class="n">x_w</span> <span class="o">-</span> <span class="n">y_w</span>
         <span class="n">split</span> <span class="o">=</span> <span class="n">use_ratio</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">scale_raw</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">)</span>
-        <span class="n">can_inplace</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_proxy_or_fake</span><span class="p">(</span><span class="n">raw_diff</span><span class="p">,</span> <span class="n">scale_raw</span><span class="p">)</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_forward_ad_tangent</span><span class="p">(</span><span class="n">raw_diff</span><span class="p">,</span> <span class="n">scale_raw</span><span class="p">,</span> <span class="n">mult</span><span class="p">,</span> <span class="n">d2</span><span class="p">,</span> <span class="n">x_w</span><span class="p">,</span> <span class="n">y_w</span><span class="p">)</span>
-        <span class="p">)</span>
+        <span class="n">can_inplace</span> <span class="o">=</span> <span class="n">_is_plain_eager</span><span class="p">(</span><span class="n">raw_diff</span><span class="p">,</span> <span class="n">scale_raw</span><span class="p">,</span> <span class="n">mult</span><span class="p">,</span> <span class="n">d2</span><span class="p">,</span> <span class="n">x_w</span><span class="p">,</span> <span class="n">y_w</span><span class="p">)</span>
         <span class="k">if</span> <span class="p">(</span>
             <span class="n">can_inplace</span>
             <span class="ow">and</span> <span class="n">raw_diff</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span>
@@ -1316,6 +1348,12 @@
     <span class="k">return</span> <span class="n">res</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dt</span><span class="p">)</span> <span class="k">if</span> <span class="n">out_dt</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">res</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_static_affine_scheduler</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return the stored scheduler of an affine path without calling path or scheduler code."""</span>
+    <span class="n">uses_default</span> <span class="o">=</span> <span class="n">_static_attr</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="s2">"_uses_default_scheduler_property"</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">_static_attr</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="s2">"_scheduler"</span> <span class="k">if</span> <span class="n">uses_default</span> <span class="k">else</span> <span class="s2">"scheduler"</span><span class="p">)</span>
+
+
 <div class="viewcode-block" id="AffineProbPath">
 <a class="viewcode-back" href="../../../generated/flow_matching.path.AffineProbPath.html#flow_matching.path.AffineProbPath">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">AffineProbPath</span><span class="p">(</span><span class="n">ProbPath</span><span class="p">[</span><span class="n">PathSample</span><span class="p">]):</span>
@@ -1402,12 +1440,23 @@
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">scheduler</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Scheduler</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Scheduler defining the affine path coefficients ``(alpha_t, sigma_t)``."""</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_scheduler</span>
 
     <span class="nd">@scheduler</span><span class="o">.</span><span class="n">setter</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">scheduler</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_scheduler</span> <span class="o">=</span> <span class="n">value</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_builtin_scheduler_kind</span> <span class="o">=</span> <span class="n">_builtin_kind</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__repr__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return ``Name(scheduler=...)`` from attributes read statically.</span>
+
+<span class="sd">        Built-in schedulers print with their settings, other schedulers as their</span>
+<span class="sd">        type name, and an overridden ``scheduler`` property as ``&lt;property&gt;``</span>
+<span class="sd">        (it is not called).</span>
+<span class="sd">        """</span>
+        <span class="n">sched</span> <span class="o">=</span> <span class="n">_static_repr</span><span class="p">(</span><span class="n">_static_affine_scheduler</span><span class="p">(</span><span class="bp">self</span><span class="p">),</span> <span class="n">_SCHEDULER_REPR_FIELDS</span><span class="p">)</span>
+        <span class="k">return</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">_static_type_name</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span><span class="si">}</span><span class="s2">(scheduler=</span><span class="si">{</span><span class="n">sched</span><span class="si">}</span><span class="s2">)"</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">__setstate__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">state</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">state</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">state</span><span class="p">)</span>
@@ -1458,27 +1507,14 @@
         <span class="k">def</span><span class="w"> </span><span class="nf">_can_inplace_sample</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="c1"># Evaluated only on masked branches (not direct CondOT/Cosine/Poly(n&gt;=1))</span>
             <span class="c1"># so default CondOT sample() keeps 1.00x host speed on CPU and CUDA.</span>
-            <span class="k">return</span> <span class="p">(</span>
-                <span class="ow">not</span> <span class="n">_needs_grad</span><span class="p">(</span><span class="n">sigma_t</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">)</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_proxy_or_fake</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_forward_ad_tangent</span><span class="p">(</span>
-                    <span class="n">sigma_t</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span>
-                <span class="p">)</span>
-            <span class="p">)</span>
+            <span class="k">return</span> <span class="ow">not</span> <span class="n">_needs_grad</span><span class="p">(</span>
+                <span class="n">sigma_t</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span>
+            <span class="p">)</span> <span class="ow">and</span> <span class="n">_is_plain_eager</span><span class="p">(</span><span class="n">sigma_t</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">)</span>
 
         <span class="k">def</span><span class="w"> </span><span class="nf">_can_sync_skip_subnormal</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="c1"># Eager CPU only: a host check that no row needs the subnormal recovery is</span>
             <span class="c1"># free and skips it (values and gradients are identical when no row does).</span>
-            <span class="k">return</span> <span class="p">(</span>
-                <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_proxy_or_fake</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_forward_ad_tangent</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
-            <span class="p">)</span>
+            <span class="k">return</span> <span class="n">_is_plain_eager</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
 
         <span class="n">x_t</span> <span class="o">=</span> <span class="n">sigma_t</span> <span class="o">*</span> <span class="n">x0</span> <span class="o">+</span> <span class="n">alpha_t</span> <span class="o">*</span> <span class="n">x1</span>
         <span class="k">if</span> <span class="p">(</span>
@@ -1516,11 +1552,7 @@
                 <span class="n">_needs_grad</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
                 <span class="ow">and</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span>
                 <span class="ow">and</span> <span class="n">t</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">!=</span> <span class="s2">"mps"</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_proxy_or_fake</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_forward_ad_tangent</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                <span class="ow">and</span> <span class="n">_is_plain_eager</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
             <span class="p">)</span>
             <span class="k">if</span> <span class="p">(</span>
                 <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
@@ -1617,6 +1649,14 @@
                     <span class="n">safe_da64</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_sing</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">da64_r</span><span class="p">),</span> <span class="n">da64_r</span><span class="p">)</span>
                 <span class="k">elif</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">:</span>
                     <span class="n">da_r_p</span><span class="p">,</span> <span class="n">is_sing</span> <span class="o">=</span> <span class="n">_poly_safe_da_sub1</span><span class="p">(</span><span class="n">t_r_p</span><span class="p">,</span> <span class="n">da_raw_r</span><span class="p">,</span> <span class="n">n_poly</span><span class="p">)</span>
+                <span class="k">elif</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
+                    <span class="c1"># Complex t with real endpoints: evaluate n * t**(n - 1) at a safe</span>
+                    <span class="c1"># input so t = 0 rows add no NaN to shared t-gradients.</span>
+                    <span class="n">t_zero</span> <span class="o">=</span> <span class="n">t_r_p</span> <span class="o">==</span> <span class="mi">0</span>
+                    <span class="n">da_r_p</span> <span class="o">=</span> <span class="n">n_poly</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                        <span class="n">t_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t_r_p</span><span class="p">),</span> <span class="n">t_r_p</span>
+                    <span class="p">)</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">n_poly</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">)</span>
+                    <span class="n">is_sing</span> <span class="o">=</span> <span class="n">t_zero</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">da_r_p</span><span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">da_r_p</span> <span class="o">=</span> <span class="n">da_raw_r</span>
                     <span class="n">is_sing</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_r_p</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">)</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">da_r_p</span><span class="p">)</span>
@@ -1626,8 +1666,9 @@
                 <span class="n">x0_f</span> <span class="o">=</span> <span class="n">x0</span> <span class="k">if</span> <span class="n">x0</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">dx_promo</span> <span class="k">else</span> <span class="n">x0</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">dx_promo</span><span class="p">)</span>
                 <span class="n">x1_f</span> <span class="o">=</span> <span class="n">x1</span> <span class="k">if</span> <span class="n">x1</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">dx_promo</span> <span class="k">else</span> <span class="n">x1</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">dx_promo</span><span class="p">)</span>
                 <span class="n">diff_x</span> <span class="o">=</span> <span class="n">x1_f</span> <span class="o">-</span> <span class="n">x0_f</span>
-                <span class="n">ov_diff</span> <span class="o">=</span> <span class="n">diff_x</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">isinf</span><span class="p">()</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">safe_da</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">_needs_grad</span><span class="p">(</span><span class="n">da_r_p</span><span class="p">,</span> <span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">):</span>
+                <span class="c1"># Complex t takes the split form in both grad modes: the no-grad</span>
+                <span class="c1"># ``safe_da &lt; 1.0`` test below is undefined for a complex slope.</span>
+                <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span> <span class="ow">or</span> <span class="n">_needs_grad</span><span class="p">(</span><span class="n">da_r_p</span><span class="p">,</span> <span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">):</span>
                     <span class="n">ov_diff_grad</span> <span class="o">=</span> <span class="p">(</span>
                         <span class="n">diff_x</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">isinf</span><span class="p">()</span>
                         <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">x0_f</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
@@ -1653,6 +1694,7 @@
                             <span class="n">safe_da</span> <span class="o">*</span> <span class="n">safe_diff</span><span class="p">,</span>
                         <span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
+                    <span class="n">ov_diff</span> <span class="o">=</span> <span class="n">diff_x</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">isinf</span><span class="p">()</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">safe_da</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">)</span>
                     <span class="n">finite_dx</span> <span class="o">=</span> <span class="n">safe_da</span> <span class="o">*</span> <span class="n">diff_x</span>
                     <span class="k">if</span> <span class="n">_can_inplace_sample</span><span class="p">()</span> <span class="ow">and</span> <span class="n">diff_x</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span><span class="p">:</span>
                         <span class="k">if</span> <span class="nb">bool</span><span class="p">(</span><span class="n">ov_diff</span><span class="o">.</span><span class="n">any</span><span class="p">()):</span>
@@ -1723,13 +1765,8 @@
                 <span class="n">da_small</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span>
             <span class="n">ds_r</span> <span class="o">=</span> <span class="n">ds_small</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="p">(</span><span class="n">x0</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)))</span>
             <span class="n">da_r</span> <span class="o">=</span> <span class="n">da_small</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="p">(</span><span class="n">x1</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)))</span>
-            <span class="n">can_eager_cpu</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">x0</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_proxy_or_fake</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">ds_small</span><span class="p">,</span> <span class="n">da_small</span><span class="p">)</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_forward_ad_tangent</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">ds_small</span><span class="p">,</span> <span class="n">da_small</span><span class="p">)</span>
+            <span class="n">can_eager_cpu</span> <span class="o">=</span> <span class="n">x0</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span> <span class="ow">and</span> <span class="n">_is_plain_eager</span><span class="p">(</span>
+                <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">ds_small</span><span class="p">,</span> <span class="n">da_small</span>
             <span class="p">)</span>
             <span class="k">if</span> <span class="n">_needs_grad</span><span class="p">(</span><span class="n">ds_r</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">da_r</span><span class="p">,</span> <span class="n">x1</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span>
                 <span class="n">ds_r</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span> <span class="ow">or</span> <span class="n">da_r</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
@@ -1742,11 +1779,7 @@
                     <span class="n">dx_t</span> <span class="o">=</span> <span class="n">ds_r</span> <span class="o">*</span> <span class="n">x0</span> <span class="o">+</span> <span class="n">da_r</span> <span class="o">*</span> <span class="n">x1</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">can_custom_fn</span> <span class="o">=</span> <span class="p">(</span>
-                        <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
-                        <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
-                        <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-                        <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_proxy_or_fake</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">ds_small</span><span class="p">,</span> <span class="n">da_small</span><span class="p">)</span>
-                        <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_forward_ad_tangent</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">ds_small</span><span class="p">,</span> <span class="n">da_small</span><span class="p">)</span>
+                        <span class="n">_is_plain_eager</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">ds_small</span><span class="p">,</span> <span class="n">da_small</span><span class="p">)</span>
                         <span class="ow">and</span> <span class="ow">not</span> <span class="n">x0</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
                         <span class="ow">and</span> <span class="ow">not</span> <span class="n">x1</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
                     <span class="p">)</span>
@@ -1886,16 +1919,7 @@
             <span class="c1"># velocity = (d_alpha_t / sigma_t) * (x_1 - x_t). Factoring (x_1 - x_t)</span>
             <span class="c1"># avoids catastrophic cancellation and mixed-half overflow (e.g. BF16</span>
             <span class="c1"># x_1 + FP16 x_t near t = 1).</span>
-            <span class="n">t_f</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t</span>
-                <span class="k">if</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">())</span>
-            <span class="p">)</span>
-            <span class="n">t_w</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t_f</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">t_f</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t_f</span>
-            <span class="p">)</span>
+            <span class="n">t_f</span><span class="p">,</span> <span class="n">t_w</span> <span class="o">=</span> <span class="n">_float_and_work_time</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">kind</span> <span class="o">==</span> <span class="s2">"condot"</span><span class="p">:</span>
                 <span class="k">return</span> <span class="n">_condot_diff_div</span><span class="p">(</span><span class="n">x_1</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_w</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">half_source</span><span class="o">=</span><span class="n">t_f</span><span class="p">)</span>
             <span class="n">sched_out</span> <span class="o">=</span> <span class="n">sched</span><span class="p">(</span><span class="n">t_w</span><span class="p">)</span>
@@ -1974,16 +1998,7 @@
             <span class="c1"># so small-t alpha_t = t^n underflow (e.g. Poly(4) FP16 t=2^-7, Poly(128)</span>
             <span class="c1"># FP64 t=2^-10) and CondOT FP16 1/t overflow never produce 0/0 or inf-inf NaN,</span>
             <span class="c1"># while preserving exact t == 0 singular semantics.</span>
-            <span class="n">t_f</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t</span>
-                <span class="k">if</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">())</span>
-            <span class="p">)</span>
-            <span class="n">t_w</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t_f</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">t_f</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t_f</span>
-            <span class="p">)</span>
+            <span class="n">t_f</span><span class="p">,</span> <span class="n">t_w</span> <span class="o">=</span> <span class="n">_float_and_work_time</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">kind</span> <span class="o">==</span> <span class="s2">"condot"</span><span class="p">:</span>
                 <span class="k">return</span> <span class="n">_condot_diff_div</span><span class="p">(</span><span class="n">x_t</span><span class="p">,</span> <span class="n">epsilon</span><span class="p">,</span> <span class="n">t_w</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">half_source</span><span class="o">=</span><span class="n">t_f</span><span class="p">)</span>
             <span class="n">n</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">sched</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>  <span class="c1"># type: ignore[attr-defined]</span>
@@ -2277,16 +2292,7 @@
             <span class="c1"># a_t = t, b_t = 1 - t^2 (exact slope db/dt = -2 at t = 1).</span>
             <span class="c1"># Promote half-precision t to float32 through _combine so small-t</span>
             <span class="c1"># derivatives and scaled fp16 gradients do not underflow/overflow.</span>
-            <span class="n">t_f</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t</span>
-                <span class="k">if</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">())</span>
-            <span class="p">)</span>
-            <span class="n">t_w</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t_f</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">t_f</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t_f</span>
-            <span class="p">)</span>
+            <span class="n">t_f</span><span class="p">,</span> <span class="n">t_w</span> <span class="o">=</span> <span class="n">_float_and_work_time</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
             <span class="n">a_t</span> <span class="o">=</span> <span class="n">t_w</span>
             <span class="n">b_t</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_w</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="n">t_w</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span>
@@ -2536,16 +2542,7 @@
             <span class="c1"># CondOT uses the short classical fast path (with float32 promotion for half</span>
             <span class="c1"># inputs); Poly uses _combine_convex_div (split residual for denom &lt; 0.05,</span>
             <span class="c1"># e.g. Poly(2) FP16 t=2^-7).</span>
-            <span class="n">t_f</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t</span>
-                <span class="k">if</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">())</span>
-            <span class="p">)</span>
-            <span class="n">t_w</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t_f</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">t_f</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t_f</span>
-            <span class="p">)</span>
+            <span class="n">t_f</span><span class="p">,</span> <span class="n">t_w</span> <span class="o">=</span> <span class="n">_float_and_work_time</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">kind</span> <span class="o">==</span> <span class="s2">"condot"</span><span class="p">:</span>
                 <span class="k">return</span> <span class="n">_condot_convex_div</span><span class="p">(</span>
                     <span class="n">epsilon</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_w</span><span class="p">,</span> <span class="n">t_w</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">half_source</span><span class="o">=</span><span class="n">t_f</span>
@@ -2806,16 +2803,7 @@
             <span class="c1"># CondOT uses the short classical fast path (with float32 promotion for half</span>
             <span class="c1"># inputs); Poly uses _combine_convex_div (split residual for denom &lt; 0.05,</span>
             <span class="c1"># e.g. Poly(0.25) t=1-2^-24).</span>
-            <span class="n">t_f</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t</span>
-                <span class="k">if</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">())</span>
-            <span class="p">)</span>
-            <span class="n">t_w</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">t_f</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">t_f</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">t_f</span>
-            <span class="p">)</span>
+            <span class="n">t_f</span><span class="p">,</span> <span class="n">t_w</span> <span class="o">=</span> <span class="n">_float_and_work_time</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">kind</span> <span class="o">==</span> <span class="s2">"condot"</span><span class="p">:</span>
                 <span class="k">return</span> <span class="n">_condot_convex_div</span><span class="p">(</span><span class="n">x_1</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">t_w</span><span class="p">,</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_w</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">half_source</span><span class="o">=</span><span class="n">t_f</span><span class="p">)</span>
             <span class="n">out_w</span> <span class="o">=</span> <span class="n">sched</span><span class="p">(</span><span class="n">t_w</span><span class="p">)</span>
@@ -2856,7 +2844,14 @@
 <span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">CondOTScheduler</span><span class="p">())</span></div>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">CondOTScheduler</span><span class="p">())</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__repr__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return ``CondOTProbPath()`` unless another scheduler was assigned."""</span>
+        <span class="n">sched</span> <span class="o">=</span> <span class="n">_static_affine_scheduler</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">sched</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="nb">type</span><span class="p">(</span><span class="n">sched</span><span class="p">)</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span><span class="p">:</span>
+            <span class="k">return</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">_static_type_name</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span><span class="si">}</span><span class="s2">()"</span>
+        <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__repr__</span><span class="p">()</span></div>
 
 </pre></div>
 

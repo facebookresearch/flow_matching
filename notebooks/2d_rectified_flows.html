@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>2D Reflow for Few-Step Generation &#8212; Flow Matching  documentation</title>
+    <title>2D Reflow and Minibatch OT Coupling for Few-Step Generation &#8212; Flow Matching  documentation</title>
   
   
   
@@ -365,7 +365,7 @@
         <i class="fa-solid fa-home"></i>
       </a>
     </li>
-    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">2D Reflow for Few-Step Generation</span></li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">2D Reflow and Minibatch OT Coupling for Few-Step Generation</span></li>
   </ul>
 </nav>
 </div>
@@ -382,9 +382,9 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section id="2D-Reflow-for-Few-Step-Generation">
-<h1>2D Reflow for Few-Step Generation<a class="headerlink" href="#2D-Reflow-for-Few-Step-Generation" title="Link to this heading">#</a></h1>
-<p>Reflow: <a class="reference external" href="https://arxiv.org/abs/2209.03003">Liu et al. (2022)</a>, Algorithm 1 of <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a>. End-to-end execution takes roughly one minute on a GPU (and several minutes on CPU).</p>
+  <section id="2D-Reflow-and-Minibatch-OT-Coupling-for-Few-Step-Generation">
+<h1>2D Reflow and Minibatch OT Coupling for Few-Step Generation<a class="headerlink" href="#2D-Reflow-and-Minibatch-OT-Coupling-for-Few-Step-Generation" title="Link to this heading">#</a></h1>
+<p>This notebook compares independent Flow Matching (1-RF), Reflow (2-RF: <a class="reference external" href="https://arxiv.org/abs/2209.03003">Liu et al., 2022</a>; Algorithm 1 of <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al., 2024</a>) trained with arcsine (U-shaped) time sampling, and simulation-free minibatch optimal-transport coupling (<code class="docutils literal notranslate"><span class="pre">sample_ot_coupling</span></code>, <a class="reference external" href="https://arxiv.org/abs/2302.00482">Tong et al., 2024</a>). End-to-end execution takes roughly 1–2 minutes on a GPU (and several minutes on CPU).</p>
 <div class="nbinput docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[1]:
 </pre></div>
@@ -395,8 +395,9 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">nn</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">AffineProbPath</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">CondOTScheduler</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.loss</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConditionalFlowMatchingLoss</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">AffineProbPath</span><span class="p">,</span> <span class="n">sample_ot_coupling</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">CondOTScheduler</span><span class="p">,</span> <span class="n">sample_u_shaped</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">ODESolver</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span>
 
@@ -468,12 +469,13 @@ Device: cuda:0
 
 
 <span class="n">path</span> <span class="o">=</span> <span class="n">AffineProbPath</span><span class="p">(</span><span class="n">scheduler</span><span class="o">=</span><span class="n">CondOTScheduler</span><span class="p">())</span>
+<span class="n">loss_fn</span> <span class="o">=</span> <span class="n">ConditionalFlowMatchingLoss</span><span class="p">()</span>
 <span class="n">batch_size</span> <span class="o">=</span> <span class="mi">2048</span>
 <span class="n">iterations</span> <span class="o">=</span> <span class="mi">6000</span>
 <span class="n">hidden_dim</span> <span class="o">=</span> <span class="mi">512</span>
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">train</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">sample_pairs</span><span class="p">,</span> <span class="n">label</span><span class="p">):</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">train</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">sample_pairs</span><span class="p">,</span> <span class="n">label</span><span class="p">,</span> <span class="n">sample_time</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
     <span class="n">model</span><span class="o">.</span><span class="n">train</span><span class="p">()</span>
     <span class="n">optimizer</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">Adam</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">lr</span><span class="o">=</span><span class="mf">3e-3</span><span class="p">)</span>
     <span class="n">scheduler</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">lr_scheduler</span><span class="o">.</span><span class="n">CosineAnnealingLR</span><span class="p">(</span>
@@ -482,11 +484,15 @@ Device: cuda:0
 
     <span class="k">for</span> <span class="n">step</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">iterations</span> <span class="o">+</span> <span class="mi">1</span><span class="p">):</span>
         <span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span> <span class="o">=</span> <span class="n">sample_pairs</span><span class="p">(</span><span class="n">batch_size</span><span class="p">)</span>
-        <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">t</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">sample_time</span> <span class="ow">is</span> <span class="kc">None</span>
+            <span class="k">else</span> <span class="n">sample_time</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+        <span class="p">)</span>
         <span class="n">sample</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
 
         <span class="n">optimizer</span><span class="o">.</span><span class="n">zero_grad</span><span class="p">(</span><span class="n">set_to_none</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-        <span class="n">loss</span> <span class="o">=</span> <span class="p">(</span><span class="n">model</span><span class="p">(</span><span class="n">sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">sample</span><span class="o">.</span><span class="n">t</span><span class="p">)</span> <span class="o">-</span> <span class="n">sample</span><span class="o">.</span><span class="n">dx_t</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">()</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+        <span class="n">loss</span> <span class="o">=</span> <span class="n">loss_fn</span><span class="p">(</span><span class="n">model</span><span class="p">(</span><span class="n">sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">sample</span><span class="o">.</span><span class="n">t</span><span class="p">),</span> <span class="n">sample</span><span class="p">)</span>
         <span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
         <span class="n">optimizer</span><span class="o">.</span><span class="n">step</span><span class="p">()</span>
         <span class="n">scheduler</span><span class="o">.</span><span class="n">step</span><span class="p">()</span>
@@ -557,6 +563,7 @@ Flow Matching | step  6000/6000 | loss 3.6838
 </section>
 <section id="Train-Reflow-(2-RF)">
 <h2>Train Reflow (2-RF)<a class="headerlink" href="#Train-Reflow-(2-RF)" title="Link to this heading">#</a></h2>
+<p><a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a> (Sec. 4.1) train 2-RF with their own U-shaped time distribution. Here we use a different U-shaped distribution, the arcsine distribution <span class="math">\(\mathrm{Beta}(1/2, 1/2)\)</span> from <code class="docutils literal notranslate"><span class="pre">sample_u_shaped(...,</span> <span class="pre">alpha=0.5)</span></code>, which also concentrates training times near <span class="math">\(t = 0\)</span> and <span class="math">\(t = 1\)</span>.</p>
 <div class="nbinput docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[6]:
 </pre></div>
@@ -565,9 +572,14 @@ Flow Matching | step  6000/6000 | loss 3.6838
     <span class="n">indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="n">n_pairs</span><span class="p">,</span> <span class="p">(</span><span class="n">n</span><span class="p">,),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">noise_pairs</span><span class="p">[</span><span class="n">indices</span><span class="p">],</span> <span class="n">data_pairs</span><span class="p">[</span><span class="n">indices</span><span class="p">]</span>
 
-<span class="n">model_reflow</span> <span class="o">=</span> <span class="n">train</span><span class="p">(</span><span class="n">MLP</span><span class="p">(</span><span class="n">hidden_dim</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">),</span> <span class="n">coupled_pairs</span><span class="p">,</span> <span class="s2">"Reflow"</span><span class="p">)</span>
+<span class="n">model_reflow</span> <span class="o">=</span> <span class="n">train</span><span class="p">(</span>
+    <span class="n">MLP</span><span class="p">(</span><span class="n">hidden_dim</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">),</span>
+    <span class="n">coupled_pairs</span><span class="p">,</span>
+    <span class="s2">"Reflow"</span><span class="p">,</span>
+    <span class="n">sample_time</span><span class="o">=</span><span class="k">lambda</span> <span class="n">n</span><span class="p">:</span> <span class="n">sample_u_shaped</span><span class="p">(</span><span class="n">n</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">),</span>
+<span class="p">)</span>
 <span class="n">solver_reflow</span> <span class="o">=</span> <span class="n">ODESolver</span><span class="p">(</span><span class="n">velocity_model</span><span class="o">=</span><span class="n">WrappedModel</span><span class="p">(</span><span class="n">model_reflow</span><span class="p">))</span>
-</pre></div>
+<br/></pre></div>
 </div>
 </div>
 <div class="nboutput nblast docutils container">
@@ -575,10 +587,10 @@ Flow Matching | step  6000/6000 | loss 3.6838
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Reflow | step  1500/6000 | loss 0.0011
-Reflow | step  3000/6000 | loss 0.0007
-Reflow | step  4500/6000 | loss 0.0002
-Reflow | step  6000/6000 | loss 0.0002
+Reflow | step  1500/6000 | loss 0.0015
+Reflow | step  3000/6000 | loss 0.0009
+Reflow | step  4500/6000 | loss 0.0004
+Reflow | step  6000/6000 | loss 0.0003
 </pre></div></div>
 </div>
 </section>
@@ -682,11 +694,11 @@ Flow Matching | NFE 2 | support accuracy: 0.666 | cell TV: 0.707
 Flow Matching | NFE 4 | support accuracy: 0.900 | cell TV: 0.344
 Flow Matching | NFE 8 | support accuracy: 0.939 | cell TV: 0.173
 Flow Matching | NFE 256 (midpoint) | support accuracy: 0.959 | cell TV: 0.043
-Reflow | NFE 1 | support accuracy: 0.912 | cell TV: 0.088
-Reflow | NFE 2 | support accuracy: 0.921 | cell TV: 0.079
-Reflow | NFE 4 | support accuracy: 0.929 | cell TV: 0.071
-Reflow | NFE 8 | support accuracy: 0.935 | cell TV: 0.065
-Reflow | NFE 256 (midpoint) | support accuracy: 0.946 | cell TV: 0.054
+Reflow | NFE 1 | support accuracy: 0.929 | cell TV: 0.071
+Reflow | NFE 2 | support accuracy: 0.936 | cell TV: 0.064
+Reflow | NFE 4 | support accuracy: 0.940 | cell TV: 0.060
+Reflow | NFE 8 | support accuracy: 0.944 | cell TV: 0.056
+Reflow | NFE 256 (midpoint) | support accuracy: 0.951 | cell TV: 0.049
 </pre></div></div>
 </div>
 <div class="nboutput nblast docutils container">
@@ -704,7 +716,7 @@ Reflow | NFE 256 (midpoint) | support accuracy: 0.946 | cell TV: 0.054
 
 \]</div>
 <p>Algorithm 1 of <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a> is written with <span class="math">\(x\)</span>-prediction, whereas this notebook predicts the velocity <span class="math">\(v_\theta(x_t, t)\)</span>. By Appendix A, Eq. (9) of <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a>, velocity MSE equals the weighted <span class="math">\(x\)</span>-prediction objective with <span class="math">\(\omega(t) = 1/(1-t)^2\)</span> under the CondOT path <span class="math">\(x_t = (1 - t)x_0 + t x_1\)</span> (after reversing Lee et al.’s data-to-noise time convention
-<span class="math">\(t \mapsto 1 - t\)</span>, where Eq. (9) writes <span class="math">\(1/t^2\)</span>).</p>
+<span class="math">\(t \mapsto 1 - t\)</span>, where Eq. (9) writes <span class="math">\(1/t^2\)</span>). In <code class="docutils literal notranslate"><span class="pre">flow_matching</span></code>, that weighted <span class="math">\(x_1\)</span>-prediction objective is also available directly (exact up to the <code class="docutils literal notranslate"><span class="pre">eps</span></code> clamp near <span class="math">\(t = 1\)</span>) via <code class="docutils literal notranslate"><span class="pre">ConditionalFlowMatchingLoss(prediction_type=&quot;x_1&quot;,</span> <span class="pre">path=path,</span> <span class="pre">loss_weight=&quot;velocity_equivalent&quot;)</span></code>.</p>
 <div class="nbinput docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[8]:
 </pre></div>
@@ -734,12 +746,7 @@ Reflow | NFE 256 (midpoint) | support accuracy: 0.946 | cell TV: 0.054
 
 <span class="n">plt</span><span class="o">.</span><span class="n">tight_layout</span><span class="p">()</span>
 <span class="n">plt</span><span class="o">.</span><span class="n">show</span><span class="p">()</span>
-
-<span class="k">if</span> <span class="n">device</span> <span class="o">==</span> <span class="s2">"cuda:0"</span><span class="p">:</span>
-    <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">synchronize</span><span class="p">()</span>
-
-<span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Total runtime (including training and evaluation): </span><span class="si">{</span><span class="n">time</span><span class="o">.</span><span class="n">perf_counter</span><span class="p">()</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="n">start_time</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">s"</span><span class="p">)</span>
-</pre></div>
+<br/></pre></div>
 </div>
 </div>
 <div class="nboutput docutils container">
@@ -748,14 +755,114 @@ Reflow | NFE 256 (midpoint) | support accuracy: 0.946 | cell TV: 0.054
 <div class="output_area docutils container">
 <div class="highlight"><pre>
 Flow Matching | mean squared chord deviation: 0.19781
-Reflow | mean squared chord deviation: 0.00002
+Reflow | mean squared chord deviation: 0.00001
+</pre></div></div>
+</div>
+<div class="nboutput nblast docutils container">
+<div class="prompt empty docutils container">
+</div>
+<div class="output_area docutils container">
+<img alt="../_images/notebooks_2d_rectified_flows_15_1.png" src="../_images/notebooks_2d_rectified_flows_15_1.png" />
+</div>
+</div>
+</section>
+<section id="Simulation-Free-Straightening-with-Minibatch-OT-Coupling-(sample_ot_coupling)">
+<h2>Simulation-Free Straightening with Minibatch OT Coupling (<code class="docutils literal notranslate"><span class="pre">sample_ot_coupling</span></code>)<a class="headerlink" href="#Simulation-Free-Straightening-with-Minibatch-OT-Coupling-(sample_ot_coupling)" title="Link to this heading">#</a></h2>
+<p>Reflow requires an expensive teacher ODE rollout to generate coupled pairs <code class="docutils literal notranslate"><span class="pre">(X_0,</span> <span class="pre">X_1)</span></code>. As a simulation-free alternative, <code class="docutils literal notranslate"><span class="pre">sample_ot_coupling</span></code> pairs noise and data within minibatches using entropic optimal transport (Sinkhorn) before training, straightening paths without a teacher model.</p>
+<div class="nbinput docutils container">
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[9]:
+</pre></div>
+</div>
+<div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="n">ot_batch_size</span> <span class="o">=</span> <span class="mi">512</span>
+<span class="n">ot_chunks_0</span><span class="p">,</span> <span class="n">ot_chunks_1</span> <span class="o">=</span> <span class="p">[],</span> <span class="p">[]</span>
+<span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
+    <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_pairs</span> <span class="o">//</span> <span class="n">ot_batch_size</span><span class="p">):</span>
+        <span class="n">z_0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="n">ot_batch_size</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">z_1</span> <span class="o">=</span> <span class="n">sample_checkerboard</span><span class="p">(</span><span class="n">ot_batch_size</span><span class="p">,</span> <span class="n">device</span><span class="p">)</span>
+        <span class="n">c_0</span><span class="p">,</span> <span class="n">c_1</span> <span class="o">=</span> <span class="n">sample_ot_coupling</span><span class="p">(</span><span class="n">z_0</span><span class="p">,</span> <span class="n">z_1</span><span class="p">,</span> <span class="n">reg</span><span class="o">=</span><span class="mf">0.05</span><span class="p">)</span>
+        <span class="n">ot_chunks_0</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">c_0</span><span class="p">)</span>
+        <span class="n">ot_chunks_1</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">c_1</span><span class="p">)</span>
+<span class="n">ot_noise_pairs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span><span class="n">ot_chunks_0</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+<span class="n">ot_data_pairs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span><span class="n">ot_chunks_1</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">ot_coupled_pairs</span><span class="p">(</span><span class="n">n</span><span class="p">):</span>
+    <span class="n">indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="n">ot_noise_pairs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="p">(</span><span class="n">n</span><span class="p">,),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">ot_noise_pairs</span><span class="p">[</span><span class="n">indices</span><span class="p">],</span> <span class="n">ot_data_pairs</span><span class="p">[</span><span class="n">indices</span><span class="p">]</span>
+
+<span class="n">model_ot</span> <span class="o">=</span> <span class="n">train</span><span class="p">(</span><span class="n">MLP</span><span class="p">(</span><span class="n">hidden_dim</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">),</span> <span class="n">ot_coupled_pairs</span><span class="p">,</span> <span class="s2">"OT-CFM"</span><span class="p">)</span>
+<span class="n">solver_ot</span> <span class="o">=</span> <span class="n">ODESolver</span><span class="p">(</span><span class="n">velocity_model</span><span class="o">=</span><span class="n">WrappedModel</span><span class="p">(</span><span class="n">model_ot</span><span class="p">))</span>
+
+<span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
+    <span class="n">ot_traj</span> <span class="o">=</span> <span class="n">solve</span><span class="p">(</span>
+        <span class="n">solver_ot</span><span class="p">,</span> <span class="n">eval_noise</span><span class="p">[:</span><span class="mi">512</span><span class="p">],</span> <span class="n">teacher_steps</span><span class="p">,</span> <span class="s2">"midpoint"</span><span class="p">,</span> <span class="n">return_intermediates</span><span class="o">=</span><span class="kc">True</span>
+    <span class="p">)</span>
+    <span class="n">t_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="n">teacher_steps</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)[:,</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">]</span>
+    <span class="n">ot_chord</span> <span class="o">=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t_grid</span><span class="p">)</span> <span class="o">*</span> <span class="n">ot_traj</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">+</span> <span class="n">t_grid</span> <span class="o">*</span> <span class="n">ot_traj</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+    <span class="n">ot_dev</span> <span class="o">=</span> <span class="p">(</span><span class="n">ot_traj</span> <span class="o">-</span> <span class="n">ot_chord</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">()</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"OT-CFM | mean squared chord deviation: </span><span class="si">{</span><span class="n">ot_dev</span><span class="si">:</span><span class="s2">.5f</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+
+    <span class="n">fig</span><span class="p">,</span> <span class="n">axes</span> <span class="o">=</span> <span class="n">plt</span><span class="o">.</span><span class="n">subplots</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">6</span><span class="p">,</span> <span class="n">figsize</span><span class="o">=</span><span class="p">(</span><span class="mi">15</span><span class="p">,</span> <span class="mf">2.8</span><span class="p">),</span> <span class="n">sharex</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">sharey</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">col</span><span class="p">,</span> <span class="n">nfe</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">nfe_values</span><span class="p">):</span>
+        <span class="n">samples</span> <span class="o">=</span> <span class="n">sample_eval</span><span class="p">(</span><span class="n">solver_ot</span><span class="p">,</span> <span class="n">nfe</span><span class="p">)</span>
+        <span class="n">acc</span> <span class="o">=</span> <span class="n">support_accuracy</span><span class="p">(</span><span class="n">samples</span><span class="p">)</span>
+        <span class="n">tv</span> <span class="o">=</span> <span class="n">cell_tv</span><span class="p">(</span><span class="n">samples</span><span class="p">,</span> <span class="n">target</span><span class="p">)</span>
+        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"OT-CFM | NFE </span><span class="si">{</span><span class="n">nfe</span><span class="si">}</span><span class="s2"> | support accuracy: </span><span class="si">{</span><span class="n">acc</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2"> | cell TV: </span><span class="si">{</span><span class="n">tv</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="n">axes</span><span class="p">[</span><span class="n">col</span><span class="p">]</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">*</span><span class="n">samples</span><span class="p">[:</span><span class="mi">4096</span><span class="p">]</span><span class="o">.</span><span class="n">T</span><span class="p">,</span> <span class="n">s</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.5</span><span class="p">)</span>
+        <span class="n">axes</span><span class="p">[</span><span class="n">col</span><span class="p">]</span><span class="o">.</span><span class="n">set_title</span><span class="p">(</span><span class="sa">f</span><span class="s2">"NFE </span><span class="si">{</span><span class="n">nfe</span><span class="si">}</span><span class="se">\n</span><span class="s2">TV=</span><span class="si">{</span><span class="n">tv</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+
+    <span class="n">samples_mp</span> <span class="o">=</span> <span class="n">sample_eval</span><span class="p">(</span><span class="n">solver_ot</span><span class="p">,</span> <span class="n">teacher_steps</span><span class="p">,</span> <span class="s2">"midpoint"</span><span class="p">)</span>
+    <span class="n">acc_mp</span> <span class="o">=</span> <span class="n">support_accuracy</span><span class="p">(</span><span class="n">samples_mp</span><span class="p">)</span>
+    <span class="n">tv_mp</span> <span class="o">=</span> <span class="n">cell_tv</span><span class="p">(</span><span class="n">samples_mp</span><span class="p">,</span> <span class="n">target</span><span class="p">)</span>
+    <span class="nb">print</span><span class="p">(</span>
+        <span class="sa">f</span><span class="s2">"OT-CFM | NFE </span><span class="si">{</span><span class="mi">2</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">teacher_steps</span><span class="si">}</span><span class="s2"> (midpoint) | "</span>
+        <span class="sa">f</span><span class="s2">"support accuracy: </span><span class="si">{</span><span class="n">acc_mp</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2"> | cell TV: </span><span class="si">{</span><span class="n">tv_mp</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2">"</span>
+    <span class="p">)</span>
+    <span class="n">axes</span><span class="p">[</span><span class="mi">4</span><span class="p">]</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">*</span><span class="n">samples_mp</span><span class="p">[:</span><span class="mi">4096</span><span class="p">]</span><span class="o">.</span><span class="n">T</span><span class="p">,</span> <span class="n">s</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.5</span><span class="p">)</span>
+    <span class="n">axes</span><span class="p">[</span><span class="mi">4</span><span class="p">]</span><span class="o">.</span><span class="n">set_title</span><span class="p">(</span><span class="sa">f</span><span class="s2">"NFE </span><span class="si">{</span><span class="mi">2</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">teacher_steps</span><span class="si">}</span><span class="s2"> (midpoint)</span><span class="se">\n</span><span class="s2">TV=</span><span class="si">{</span><span class="n">tv_mp</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+
+    <span class="n">pts_t</span> <span class="o">=</span> <span class="n">ot_traj</span><span class="p">[:,</span> <span class="p">:</span><span class="mi">24</span><span class="p">]</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
+    <span class="k">for</span> <span class="n">j</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">pts_t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]):</span>
+        <span class="n">line</span><span class="p">,</span> <span class="o">=</span> <span class="n">axes</span><span class="p">[</span><span class="mi">5</span><span class="p">]</span><span class="o">.</span><span class="n">plot</span><span class="p">(</span><span class="n">pts_t</span><span class="p">[:,</span> <span class="n">j</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span> <span class="n">pts_t</span><span class="p">[:,</span> <span class="n">j</span><span class="p">,</span> <span class="mi">1</span><span class="p">],</span> <span class="n">lw</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">0.8</span><span class="p">)</span>
+        <span class="n">axes</span><span class="p">[</span><span class="mi">5</span><span class="p">]</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">*</span><span class="n">pts_t</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="n">j</span><span class="p">],</span> <span class="n">color</span><span class="o">=</span><span class="n">line</span><span class="o">.</span><span class="n">get_color</span><span class="p">(),</span> <span class="n">marker</span><span class="o">=</span><span class="s2">"o"</span><span class="p">,</span> <span class="n">s</span><span class="o">=</span><span class="mi">15</span><span class="p">)</span>
+        <span class="n">axes</span><span class="p">[</span><span class="mi">5</span><span class="p">]</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">*</span><span class="n">pts_t</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">j</span><span class="p">],</span> <span class="n">color</span><span class="o">=</span><span class="n">line</span><span class="o">.</span><span class="n">get_color</span><span class="p">(),</span> <span class="n">marker</span><span class="o">=</span><span class="s2">"x"</span><span class="p">,</span> <span class="n">s</span><span class="o">=</span><span class="mi">30</span><span class="p">)</span>
+    <span class="n">axes</span><span class="p">[</span><span class="mi">5</span><span class="p">]</span><span class="o">.</span><span class="n">set_title</span><span class="p">(</span><span class="sa">f</span><span class="s2">"OT-CFM paths</span><span class="se">\n</span><span class="s2">dev=</span><span class="si">{</span><span class="n">ot_dev</span><span class="si">:</span><span class="s2">.2e</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="n">axes</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">set_ylabel</span><span class="p">(</span><span class="s2">"OT-CFM"</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">ax</span> <span class="ow">in</span> <span class="n">axes</span><span class="p">:</span>
+        <span class="n">ax</span><span class="o">.</span><span class="n">set_aspect</span><span class="p">(</span><span class="s2">"equal"</span><span class="p">)</span>
+        <span class="n">ax</span><span class="o">.</span><span class="n">set_xlim</span><span class="p">(</span><span class="o">-</span><span class="mi">5</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
+        <span class="n">ax</span><span class="o">.</span><span class="n">set_ylim</span><span class="p">(</span><span class="o">-</span><span class="mi">5</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
+<span class="n">plt</span><span class="o">.</span><span class="n">tight_layout</span><span class="p">()</span>
+<span class="n">plt</span><span class="o">.</span><span class="n">show</span><span class="p">()</span>
+
+<span class="k">if</span> <span class="n">device</span> <span class="o">==</span> <span class="s2">"cuda:0"</span><span class="p">:</span>
+    <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">synchronize</span><span class="p">()</span>
+
+<span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Total runtime (including training and evaluation): </span><span class="si">{</span><span class="n">time</span><span class="o">.</span><span class="n">perf_counter</span><span class="p">()</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="n">start_time</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">s"</span><span class="p">)</span>
+<br/></pre></div>
+</div>
+</div>
+<div class="nboutput docutils container">
+<div class="prompt empty docutils container">
+</div>
+<div class="output_area docutils container">
+<div class="highlight"><pre>
+OT-CFM | step  1500/6000 | loss 0.3324
+OT-CFM | step  3000/6000 | loss 0.3418
+OT-CFM | step  4500/6000 | loss 0.3340
+OT-CFM | step  6000/6000 | loss 0.3146
+OT-CFM | mean squared chord deviation: 0.00215
+OT-CFM | NFE 1 | support accuracy: 0.743 | cell TV: 0.257
+OT-CFM | NFE 2 | support accuracy: 0.887 | cell TV: 0.116
+OT-CFM | NFE 4 | support accuracy: 0.929 | cell TV: 0.076
+OT-CFM | NFE 8 | support accuracy: 0.944 | cell TV: 0.062
+OT-CFM | NFE 256 (midpoint) | support accuracy: 0.959 | cell TV: 0.047
 </pre></div></div>
 </div>
 <div class="nboutput docutils container">
 <div class="prompt empty docutils container">
 </div>
 <div class="output_area docutils container">
-<img alt="../_images/notebooks_2d_rectified_flows_15_1.png" src="../_images/notebooks_2d_rectified_flows_15_1.png" />
+<img alt="../_images/notebooks_2d_rectified_flows_17_1.png" src="../_images/notebooks_2d_rectified_flows_17_1.png" />
 </div>
 </div>
 <div class="nboutput nblast docutils container">
@@ -763,16 +870,17 @@ Reflow | mean squared chord deviation: 0.00002
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Total runtime (including training and evaluation): 48.2s
+Total runtime (including training and evaluation): 80.8s
 </pre></div></div>
 </div>
 </section>
 <section id="Interpreting-the-Results">
 <h2>Interpreting the Results<a class="headerlink" href="#Interpreting-the-Results" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p><strong>Few-step generation (1–8 NFE):</strong> Training 2-RF on teacher-coupled pairs straightens ODE trajectories (lowering mean squared chord deviation from <code class="docutils literal notranslate"><span class="pre">0.19781</span></code> to <code class="docutils literal notranslate"><span class="pre">0.00002</span></code>) and substantially reduces 1-NFE and 2-NFE checkerboard cell TV relative to 1-RF (<code class="docutils literal notranslate"><span class="pre">0.751</span></code> to <code class="docutils literal notranslate"><span class="pre">0.088</span></code> at 1 NFE).</p></li>
+<li><p><strong>Few-step generation with Reflow (2-RF + ``sample_u_shaped``, 1–8 NFE):</strong> Training 2-RF on teacher-coupled pairs with U-shaped time sampling straightens ODE trajectories (lowering mean squared chord deviation from <code class="docutils literal notranslate"><span class="pre">0.19781</span></code> to <code class="docutils literal notranslate"><span class="pre">0.00001</span></code>) and reduces 1-NFE checkerboard cell TV relative to 1-RF from <code class="docutils literal notranslate"><span class="pre">0.751</span></code> to <code class="docutils literal notranslate"><span class="pre">0.071</span></code> (support accuracy <code class="docutils literal notranslate"><span class="pre">0.929</span></code>).</p></li>
+<li><p><strong>Simulation-free straightening with minibatch OT (``sample_ot_coupling``):</strong> Pairing minibatches with Sinkhorn OT requires no teacher ODE rollout yet lowers mean squared chord deviation by ~92× (<code class="docutils literal notranslate"><span class="pre">0.19781</span></code> to <code class="docutils literal notranslate"><span class="pre">0.00215</span></code>), reducing 2-NFE cell TV from <code class="docutils literal notranslate"><span class="pre">0.707</span></code> to <code class="docutils literal notranslate"><span class="pre">0.116</span></code> and 8-NFE cell TV from <code class="docutils literal notranslate"><span class="pre">0.173</span></code> to <code class="docutils literal notranslate"><span class="pre">0.062</span></code> while keeping 256-NFE accuracy (<code class="docutils literal notranslate"><span class="pre">0.959</span></code>, TV <code class="docutils literal notranslate"><span class="pre">0.047</span></code>).</p></li>
 <li><p><strong>Cell TV vs. support accuracy:</strong> Total variation over the <span class="math">\(4 \times 4\)</span> checkerboard cells (plus an out-of-bounds bin) captures both off-support mass and mode balance across the 8 valid cells, whereas support accuracy alone ignores uneven mass across those cells.</p></li>
-<li><p><strong>High-NFE tradeoff (256 NFE):</strong> In this run at 256 NFE (128 midpoint steps), 2-RF attains slightly higher cell TV than 1-RF (<code class="docutils literal notranslate"><span class="pre">0.054</span></code> vs. <code class="docutils literal notranslate"><span class="pre">0.043</span></code>) while substantially improving 1–8 NFE generation.</p></li>
+<li><p><strong>High-NFE tradeoff (256 NFE):</strong> At 256 NFE (128 midpoint steps), 1-RF (<code class="docutils literal notranslate"><span class="pre">0.043</span></code>), OT-CFM (<code class="docutils literal notranslate"><span class="pre">0.047</span></code>), and 2-RF (<code class="docutils literal notranslate"><span class="pre">0.049</span></code>) all achieve low cell TV, while 2-RF and OT-CFM strongly improve 1–8 NFE generation.</p></li>
 </ul>
 </section>
 </section>
@@ -813,6 +921,7 @@ Total runtime (including training and evaluation): 48.2s
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Train-Reflow-(2-RF)">Train Reflow (2-RF)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Compare-Few-Step-Sampling-and-Visualize-Generated-Distributions">Compare Few-Step Sampling and Visualize Generated Distributions</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Compare-ODE-Trajectories-and-Straightness">Compare ODE Trajectories and Straightness</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Simulation-Free-Straightening-with-Minibatch-OT-Coupling-(sample_ot_coupling)">Simulation-Free Straightening with Minibatch OT Coupling (<code class="docutils literal notranslate"><span class="pre">sample_ot_coupling</span></code>)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Interpreting-the-Results">Interpreting the Results</a></li>
 </ul>
   </nav></div>

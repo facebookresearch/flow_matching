@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>A simple 2D Riemannian Flow Matching model on sphere &#8212; Flow Matching  documentation</title>
+    <title>A Simple 2D Riemannian Flow Matching Model on the Sphere &#8212; Flow Matching  documentation</title>
   
   
   
@@ -365,7 +365,7 @@
         <i class="fa-solid fa-home"></i>
       </a>
     </li>
-    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">A simple 2D Riemannian Flow Matching model on sphere</span></li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">A Simple 2D Riemannian Flow Matching Model on the Sphere</span></li>
   </ul>
 </nav>
 </div>
@@ -382,8 +382,9 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section id="A-simple-2D-Riemannian-Flow-Matching-model-on-sphere">
-<h1>A simple 2D Riemannian Flow Matching model on sphere<a class="headerlink" href="#A-simple-2D-Riemannian-Flow-Matching-model-on-sphere" title="Link to this heading">#</a></h1>
+  <section id="A-Simple-2D-Riemannian-Flow-Matching-Model-on-the-Sphere">
+<h1>A Simple 2D Riemannian Flow Matching Model on the Sphere<a class="headerlink" href="#A-Simple-2D-Riemannian-Flow-Matching-Model-on-the-Sphere" title="Link to this heading">#</a></h1>
+<p>This notebook trains and samples a 2D Riemannian Flow Matching model on the unit sphere <span class="math">\(S^2 \subset \mathbb{R}^3\)</span> using <code class="docutils literal notranslate"><span class="pre">Sphere()</span></code>, <code class="docutils literal notranslate"><span class="pre">GeodesicProbPath(scheduler=CondOTScheduler(),</span> <span class="pre">manifold=manifold)</span></code>, and <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code>.</p>
 <section id="Imports-and-init-device">
 <h2>Imports and init device<a class="headerlink" href="#Imports-and-init-device" title="Link to this heading">#</a></h2>
 <div class="nbinput nblast docutils container">
@@ -429,22 +430,13 @@
 Using gpu
 </pre></div></div>
 </div>
-<div class="nbinput docutils container">
+<div class="nbinput nblast docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[3]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="n">torch</span><span class="o">.</span><span class="n">manual_seed</span><span class="p">(</span><span class="mi">42</span><span class="p">)</span>
+<div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="n">_</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">manual_seed</span><span class="p">(</span><span class="mi">42</span><span class="p">)</span>
 </pre></div>
 </div>
-</div>
-<div class="nboutput nblast docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[3]:
-</pre></div>
-</div>
-<div class="output_area docutils container">
-<div class="highlight"><pre>
-&lt;torch._C.Generator at 0x7f8b8bfba490&gt;
-</pre></div></div>
 </div>
 </section>
 <section id="Dataset">
@@ -559,7 +551,7 @@ Using gpu
 <span class="n">hidden_dim</span> <span class="o">=</span> <span class="mi">512</span>
 
 <span class="c1"># velocity field model init</span>
-<span class="n">vf</span> <span class="o">=</span> <span class="n">ProjectToTangent</span><span class="p">(</span>  <span class="c1"># Ensures we can just use Euclidean divergence.</span>
+<span class="n">vf</span> <span class="o">=</span> <span class="n">ProjectToTangent</span><span class="p">(</span>  <span class="c1"># Ensures predicted vectors lie in the tangent space T_x M.</span>
     <span class="n">MLP</span><span class="p">(</span>  <span class="c1"># Vector field in the ambient space.</span>
         <span class="n">input_dim</span><span class="o">=</span><span class="n">dim</span><span class="p">,</span>
         <span class="n">hidden_dim</span><span class="o">=</span><span class="n">hidden_dim</span><span class="p">,</span>
@@ -581,13 +573,13 @@ Using gpu
 
     <span class="c1"># sample data (user's responsibility): in this case, (X_0,X_1) ~ pi(X_0,X_1) = N(X_0|0,I)q(X_1)</span>
     <span class="n">x_1</span> <span class="o">=</span> <span class="n">inf_train_gen</span><span class="p">(</span><span class="n">batch_size</span><span class="o">=</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span> <span class="c1"># sample data</span>
-    <span class="n">x_0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn_like</span><span class="p">(</span><span class="n">x_1</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">x_0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn_like</span><span class="p">(</span><span class="n">x_1</span><span class="p">)</span>
 
     <span class="n">x_1</span> <span class="o">=</span> <span class="n">wrap</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
     <span class="n">x_0</span> <span class="o">=</span> <span class="n">wrap</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
 
     <span class="c1"># sample time (user's responsibility)</span>
-    <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
 
     <span class="c1"># sample probability path</span>
     <span class="n">path_sample</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">)</span>
@@ -613,15 +605,16 @@ Using gpu
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-| iter   1000 |  9.15 ms/step | loss    0.281
-| iter   2000 | 10.01 ms/step | loss    0.278
-| iter   3000 |  8.14 ms/step | loss    0.277
-| iter   4000 |  7.99 ms/step | loss    0.272
-| iter   5000 |  8.06 ms/step | loss    0.286
+| iter   1000 | 10.46 ms/step | loss    0.283
+| iter   2000 |  9.74 ms/step | loss    0.285
+| iter   3000 |  9.23 ms/step | loss    0.281
+| iter   4000 |  9.31 ms/step | loss    0.280
+| iter   5000 |  9.23 ms/step | loss    0.280
 </pre></div></div>
 </div>
-<section id="Sample-from-trained-model">
-<h3>Sample from trained model<a class="headerlink" href="#Sample-from-trained-model" title="Link to this heading">#</a></h3>
+</section>
+<section id="Sample-from-Trained-Model">
+<h2>Sample from Trained Model<a class="headerlink" href="#Sample-from-Trained-Model" title="Link to this heading">#</a></h2>
 <div class="nbinput nblast docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[7]:
 </pre></div>
@@ -666,11 +659,11 @@ Using gpu
 </div>
 <div class="output_area stderr docutils container">
 <div class="highlight"><pre>
-100%|██████████| 100/100 [00:01&lt;00:00, 95.11it/s]
+100%|██████████| 100/100 [00:01&lt;00:00, 90.30it/s]
 </pre></div></div>
 </div>
 <section id="Visualize-the-path">
-<h4>Visualize the path<a class="headerlink" href="#Visualize-the-path" title="Link to this heading">#</a></h4>
+<h3>Visualize the path<a class="headerlink" href="#Visualize-the-path" title="Link to this heading">#</a></h3>
 <div class="nbinput docutils container">
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[9]:
 </pre></div>
@@ -734,7 +727,6 @@ Using gpu
 </section>
 </section>
 </section>
-</section>
 
 
                 </article>
@@ -768,11 +760,9 @@ Using gpu
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Imports-and-init-device">Imports and init device</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Dataset">Dataset</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Model">Model</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Train-Velocity-Flow-Matching-model">Train Velocity Flow Matching model</a><ul class="nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#Sample-from-trained-model">Sample from trained model</a><ul class="nav section-nav flex-column">
-<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#Visualize-the-path">Visualize the path</a></li>
-</ul>
-</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Train-Velocity-Flow-Matching-model">Train Velocity Flow Matching model</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Sample-from-Trained-Model">Sample from Trained Model</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#Visualize-the-path">Visualize the path</a></li>
 </ul>
 </li>
 </ul>

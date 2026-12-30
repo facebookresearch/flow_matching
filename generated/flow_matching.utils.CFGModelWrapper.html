@@ -522,12 +522,14 @@ replacement values are not batch-concatenable (for example <code class="docutils
 Defaults to <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
 <li><p><strong>mode</strong> (<em>str</em>) – Guidance combination mode: <code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code> (for continuous
 velocities or logits) or <code class="docutils literal notranslate"><span class="pre">&quot;log_prob&quot;</span></code> (for discrete probability
-posteriors on the simplex). For <code class="docutils literal notranslate"><span class="pre">&quot;log_prob&quot;</span></code> on subnormal
-<code class="docutils literal notranslate"><span class="pre">float32</span></code> probabilities (e.g. <code class="docutils literal notranslate"><span class="pre">softmax(-100)</span></code>), intermediate
-probability derivatives <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">/</span> <span class="pre">p</span></code> exceed <code class="docutils literal notranslate"><span class="pre">float32</span></code> range; callers
-needing gradients in that regime should return <code class="docutils literal notranslate"><span class="pre">float64</span></code>
-probabilities from the model or apply <code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code> guidance directly
-to logits. Defaults to <code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code>.</p></li>
+posteriors on the simplex). For <code class="docutils literal notranslate"><span class="pre">&quot;log_prob&quot;</span></code>, pass probabilities
+in the dtype they were computed in so exact zeros clamp at that
+dtype’s underflow floor; probabilities below
+<code class="docutils literal notranslate"><span class="pre">torch.finfo(torch.float32).tiny</span></code> (for example <code class="docutils literal notranslate"><span class="pre">softmax(-100)</span></code>)
+contribute no gradient because <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">/</span> <span class="pre">p</span></code> overflows <code class="docutils literal notranslate"><span class="pre">float32</span></code>—
+return <code class="docutils literal notranslate"><span class="pre">float64</span></code> probabilities from the model or apply
+<code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code> guidance to logits when those gradients matter.
+Defaults to <code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code>.</p></li>
 <li><p><strong>batched_extras</strong> (<em>Optional</em><em>[</em><em>Sequence</em><em>[</em><em>str</em><em>]</em><em>]</em>) – Optional names of unreplaced
 non-scalar tensor extras whose leading dimension <code class="docutils literal notranslate"><span class="pre">0</span></code> is batch-aligned
 and safe to concatenate along dimension <code class="docutils literal notranslate"><span class="pre">0</span></code> when <code class="docutils literal notranslate"><span class="pre">batched=True</span></code>.
@@ -552,6 +554,12 @@ whose length happens to equal <code class="docutils literal notranslate"><span c
 </ul>
 </dd>
 </dl>
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.CFGModelWrapper.extra_repr">
+<span class="sig-name descname"><span class="pre">extra_repr</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">str</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/cfg_wrapper.html#CFGModelWrapper.extra_repr"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.CFGModelWrapper.extra_repr" title="Link to this definition">#</a></dt>
+<dd><p>Return a concise summary of the CFG wrapper configuration.</p>
+</dd></dl>
+
 <dl class="py property">
 <dt class="sig sig-object py" id="flow_matching.utils.CFGModelWrapper.uncond_kwargs">
 <em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">uncond_kwargs</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">Dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Any</span><span class="p"><span class="pre">]</span></span></em><a class="headerlink" href="#flow_matching.utils.CFGModelWrapper.uncond_kwargs" title="Link to this definition">#</a></dt>
@@ -641,6 +649,7 @@ output.</p>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.CFGModelWrapper"><code class="docutils literal notranslate"><span class="pre">CFGModelWrapper</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.CFGModelWrapper.extra_repr"><code class="docutils literal notranslate"><span class="pre">CFGModelWrapper.extra_repr()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.CFGModelWrapper.uncond_kwargs"><code class="docutils literal notranslate"><span class="pre">CFGModelWrapper.uncond_kwargs</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.CFGModelWrapper.forward"><code class="docutils literal notranslate"><span class="pre">CFGModelWrapper.forward()</span></code></a></li>
 </ul>

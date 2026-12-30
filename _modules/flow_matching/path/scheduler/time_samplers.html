@@ -838,8 +838,11 @@
 <span class="sd">    samples toward noise (:math:`t \to 0`).</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        shape (ShapeLike): Output tensor shape (an ``int`` or sequence of</span>
-<span class="sd">            non-negative integers).</span>
+<span class="sd">        shape (ShapeLike): Output tensor shape: an ``int`` or a</span>
+<span class="sd">            ``Sequence[int]`` of non-negative integers, such as ``tuple``,</span>
+<span class="sd">            ``list``, ``torch.Size``, or ``range`` (``range`` is not</span>
+<span class="sd">            traceable under ``torch.compile(fullgraph=True)``). ``str``,</span>
+<span class="sd">            ``bytes``, ``bytearray``, and ``memoryview`` raise ``TypeError``.</span>
 <span class="sd">        mean (float): Mean of the underlying normal distribution. Defaults to</span>
 <span class="sd">            ``0.0``.</span>
 <span class="sd">        std (float): Standard deviation of the underlying normal distribution</span>
@@ -888,9 +891,17 @@
     <span class="c1"># than 64 standard deviations below the mean never occurs, so the default path</span>
     <span class="c1"># skips this branch and runs no extra full-size ops or peak memory.</span>
     <span class="n">flush_logit</span> <span class="o">=</span> <span class="o">-</span><span class="mf">700.0</span> <span class="k">if</span> <span class="n">work_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="o">-</span><span class="mf">80.0</span>
-    <span class="k">if</span> <span class="n">mean_f</span> <span class="o">-</span> <span class="mf">64.0</span> <span class="o">*</span> <span class="n">std_f</span> <span class="o">&lt;</span> <span class="n">flush_logit</span><span class="p">:</span>
+    <span class="n">neg_thresh</span> <span class="o">=</span> <span class="o">-</span><span class="mf">40.0</span> <span class="k">if</span> <span class="n">work_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="o">-</span><span class="mf">20.0</span>
+    <span class="c1"># With eps &gt;= 2 * exp(neg_thresh), both paths clamp every draw below neg_thresh</span>
+    <span class="c1"># to eps, so the subnormal branch cannot change an output and is skipped too.</span>
+    <span class="c1"># A float16 output rounds every draw below neg_thresh (&lt; 2.1e-9 &lt; 2^-25) to</span>
+    <span class="c1"># 0.0 on both paths, so float16 skips it for every eps.</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="n">out_dtype</span> <span class="o">!=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span>
+        <span class="ow">and</span> <span class="n">eps_f</span> <span class="o">&lt;</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">neg_thresh</span><span class="p">)</span>
+        <span class="ow">and</span> <span class="n">mean_f</span> <span class="o">-</span> <span class="mf">64.0</span> <span class="o">*</span> <span class="n">std_f</span> <span class="o">&lt;</span> <span class="n">flush_logit</span>
+    <span class="p">):</span>
         <span class="n">logits</span> <span class="o">=</span> <span class="n">z</span> <span class="o">*</span> <span class="n">std_f</span> <span class="o">+</span> <span class="n">mean_f</span>
-        <span class="n">neg_thresh</span> <span class="o">=</span> <span class="o">-</span><span class="mf">40.0</span> <span class="k">if</span> <span class="n">work_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="o">-</span><span class="mf">20.0</span>
         <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
             <span class="n">logits</span> <span class="o">&lt;</span> <span class="n">neg_thresh</span><span class="p">,</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">logits</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="n">neg_thresh</span><span class="p">)),</span>
@@ -934,8 +945,11 @@
 <span class="sd">    :math:`t = 0.5` (bell-shaped).</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        shape (ShapeLike): Output tensor shape (an ``int`` or sequence of</span>
-<span class="sd">            non-negative integers).</span>
+<span class="sd">        shape (ShapeLike): Output tensor shape: an ``int`` or a</span>
+<span class="sd">            ``Sequence[int]`` of non-negative integers, such as ``tuple``,</span>
+<span class="sd">            ``list``, ``torch.Size``, or ``range`` (``range`` is not</span>
+<span class="sd">            traceable under ``torch.compile(fullgraph=True)``). ``str``,</span>
+<span class="sd">            ``bytes``, ``bytearray``, and ``memoryview`` raise ``TypeError``.</span>
 <span class="sd">        alpha (float): Symmetric Beta concentration parameter (must be ``&gt; 0``).</span>
 <span class="sd">            Defaults to ``0.5`` (U-shaped arcsine distribution).</span>
 <span class="sd">        device (Optional[Union[torch.device, str]]): Target device. Defaults to</span>

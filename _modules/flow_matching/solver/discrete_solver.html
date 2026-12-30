@@ -395,6 +395,10 @@
 <span class="k">except</span> <span class="ne">ImportError</span><span class="p">:</span>
     <span class="n">TQDM_AVAILABLE</span> <span class="o">=</span> <span class="kc">False</span>
 
+<span class="c1"># The omitted time_grid keeps the default dtype seen at import time, as the</span>
+<span class="c1"># former module-level default tensor did.</span>
+<span class="n">_DEFAULT_TIME_GRID_DTYPE</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">()</span>
+
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_is_builtin_condot</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Return True when ``scheduler`` uses unmodified ``CondOTScheduler.__call__``."""</span>
@@ -601,6 +605,16 @@
                 <span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"source_distribution_p"</span><span class="p">,</span> <span class="n">source_distribution_p</span><span class="p">)</span>
+
+<div class="viewcode-block" id="MixtureDiscreteEulerSolver.extra_repr">
+<a class="viewcode-back" href="../../../generated/flow_matching.solver.MixtureDiscreteEulerSolver.html#flow_matching.solver.MixtureDiscreteEulerSolver.extra_repr">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">extra_repr</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return concise module attributes for ``repr(self)``."""</span>
+        <span class="n">size</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"vocabulary_size"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"vocabulary_size=</span><span class="si">{</span><span class="nb">int</span><span class="o">.</span><span class="fm">__repr__</span><span class="p">(</span><span class="n">size</span><span class="p">)</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="nb">isinstance</span><span class="p">(</span><span class="n">size</span><span class="p">,</span><span class="w"> </span><span class="nb">int</span><span class="p">)</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="kc">None</span><span class="si">}</span><span class="s2">"</span>
+        <span class="p">)</span></div>
+
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_sync_path_scheduler</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">modules</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"_modules"</span><span class="p">)</span>
@@ -821,7 +835,7 @@
             <span class="p">],</span>
         <span class="p">]</span> <span class="o">=</span> <span class="mf">0.0</span><span class="p">,</span>
         <span class="n">dtype_categorical</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">,</span>
-        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">]),</span>
+        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
@@ -862,7 +876,7 @@
 <span class="sd">            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): If float then time discretization is uniform with the given step size. If None then time discretization is set to be time_grid.</span>
 <span class="sd">            div_free (Union[float, np.floating, np.integer, np.ndarray, Tensor, Callable[[Tensor], Union[float, np.floating, np.integer, np.ndarray, Tensor]]]): The coefficient of the divergence-free term in the probability velocity. Can be either a float or a time dependent function receiving a 1-element time tensor. Defaults to 0.0.</span>
 <span class="sd">            dtype_categorical (torch.dtype): Precision to use for categorical sampler. Defaults to torch.float32.</span>
-<span class="sd">            time_grid (Tensor): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).</span>
+<span class="sd">            time_grid (Optional[Tensor]): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which uses ``torch.tensor([0.0, 1.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).</span>
 <span class="sd">            return_intermediates (bool): If True then return intermediate time steps according to time_grid. Defaults to False.</span>
 <span class="sd">            verbose (bool): Whether to print progress bars. Defaults to False.</span>
 <span class="sd">            **model_extras: Additional input for the model.</span>
@@ -898,8 +912,8 @@
 <span class="sd">            AssertionError: If ``div_free`` is positive without ``source_distribution_p``</span>
 <span class="sd">                or if ``step_size`` is not smaller than the integration interval.</span>
 <span class="sd">            ImportError: To run in verbose mode, tqdm must be installed.</span>
-<span class="sd">            TypeError: If ``return_intermediates`` or ``verbose`` is not a ``bool``,</span>
-<span class="sd">                ``time_grid`` is not a real numeric ``Tensor``, ``step_size`` is a</span>
+<span class="sd">            TypeError: If ``x_init`` is not a ``Tensor``, ``return_intermediates`` or ``verbose`` is not a ``bool``,</span>
+<span class="sd">                ``time_grid`` is neither ``None`` nor a real numeric ``Tensor``, ``step_size`` is a</span>
 <span class="sd">                boolean, non-real value, or empty/multi-element tensor or array, or</span>
 <span class="sd">                ``dtype_categorical`` is not a floating-point ``torch.dtype``, or</span>
 <span class="sd">                ``div_free`` (or a value returned by a ``div_free`` callable) is a</span>
@@ -913,6 +927,8 @@
 <span class="sd">                model output shape does not match ``(*x_t.shape, vocabulary_size)``,</span>
 <span class="sd">                or ``source_distribution_p`` is invalid when ``div_free &gt; 0``.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">x_init</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"x_init must be a Tensor, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">x_init</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">return_intermediates</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"return_intermediates must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">return_intermediates</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
@@ -926,9 +942,13 @@
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"dtype_categorical must be a floating-point torch.dtype, got </span><span class="si">{</span><span class="n">dtype_categorical</span><span class="si">!r}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">time_grid</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">time_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span>
+                <span class="p">[</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">],</span> <span class="n">dtype</span><span class="o">=</span><span class="n">_DEFAULT_TIME_GRID_DTYPE</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span>
+            <span class="p">)</span>
+        <span class="k">elif</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"time_grid must be a Tensor, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+                <span class="sa">f</span><span class="s2">"time_grid must be a Tensor or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
         <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>

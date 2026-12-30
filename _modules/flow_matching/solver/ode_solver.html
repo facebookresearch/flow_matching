@@ -393,6 +393,9 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">gradient</span><span class="p">,</span> <span class="n">ModelWrapper</span>
 
 <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span> <span class="o">=</span> <span class="mi">64</span>
+<span class="c1"># The omitted time_grid keeps the default dtype seen at import time, as the</span>
+<span class="c1"># former module-level default tensors did.</span>
+<span class="n">_DEFAULT_TIME_GRID_DTYPE</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">()</span>
 <span class="n">_ToleranceScalarOrTensor</span> <span class="o">=</span> <span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]</span>
 <span class="n">_Tolerance</span> <span class="o">=</span> <span class="n">Union</span><span class="p">[</span><span class="n">_ToleranceScalarOrTensor</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">_ToleranceScalarOrTensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]]</span>
 
@@ -1041,7 +1044,7 @@
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
-        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="o">...</span><span class="p">,</span>
+        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="o">...</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">log_p0</span><span class="p">:</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -1061,7 +1064,7 @@
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
-        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="o">...</span><span class="p">,</span>
+        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="o">...</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="o">*</span><span class="p">,</span>
@@ -1082,7 +1085,7 @@
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="n">_Tolerance</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="n">_Tolerance</span><span class="p">,</span>
-        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
         <span class="n">log_p0</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Tensor</span><span class="p">],</span>
@@ -1102,7 +1105,7 @@
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
-        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="o">...</span><span class="p">,</span>
+        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="o">...</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">log_p0</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Tensor</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -1123,7 +1126,7 @@
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
-        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">]),</span>
+        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">log_p0</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Tensor</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -1165,7 +1168,7 @@
 <span class="sd">            method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". Fixed-step Adams methods (``"explicit_adams"``, ``"implicit_adams"``, ``"fixed_adams"``) assume uniform step spacing evenly dividing the integration interval; nonuniform explicit grids or shortened final steps may lose order of accuracy under ``torchdiffeq``'s equal-step coefficients. For a complete list, see torchdiffeq.</span>
 <span class="sd">            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. When ``log_p0`` is None, a tuple of scalars becomes a 1-D tensor of shape ``(N,)`` that broadcasts against the last axis of ``x_init``, except that a tuple of same-shape 1-element arrays keeps the 1.0.10 conversion (shape ``(N, 1)`` for ``(1,)``-shaped arrays, one tolerance per batch row). When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).</span>
 <span class="sd">            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. Tuples follow the same rules as ``atol``. When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).</span>
-<span class="sd">            time_grid (Tensor): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).</span>
+<span class="sd">            time_grid (Optional[Tensor]): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to ``None``, which uses ``torch.tensor([0.0, 1.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).</span>
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.</span>
 <span class="sd">            enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.</span>
 <span class="sd">            log_p0 (Optional[Callable[[Tensor], Tensor]]): Optional log probability function of the source distribution at :math:`t=0`. When provided, returns ``(samples, log_likelihood)``. Defaults to None.</span>
@@ -1181,14 +1184,14 @@
 <span class="sd">            ``torch.compile(..., mode="reduce-overhead")``), return a fresh</span>
 <span class="sd">            tensor from each call (such as ``out.clone()``) when using</span>
 <span class="sd">            multi-stage methods that hold earlier stage outputs across calls</span>
-<span class="sd">            (for example ``"rk4"`` and ``"dopri5"``). Under ``python -O``, adaptive RK methods raise ``FloatingPointError`` on concrete eager calls if the step size underflows or the state becomes non-finite (the guard is disabled under ``torch.compile`` and functorch transforms).</span>
+<span class="sd">            (for example ``"rk4"`` and ``"dopri5"``). Under ``python -O``, adaptive RK methods raise ``FloatingPointError`` on concrete eager calls if the step size underflows or the state becomes non-finite (the guard is disabled under ``torch.compile`` and functorch transforms). When ``enable_grad=True`` or ``log_p0`` is provided, do not call ``sample`` inside ``torch.inference_mode()``, as inference mode disables autograd overrides.</span>
 
 <span class="sd">        Raises:</span>
 <span class="sd">            TypeError: If ``x_init`` is not a floating-point or complex ``Tensor`` (or is complex when ``log_p0`` is provided),</span>
 <span class="sd">                ``return_intermediates``, ``enable_grad``, ``exact_divergence``,</span>
 <span class="sd">                ``allow_unused_x``, ``batched_divergence``, or ``widen_model_input`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,</span>
 <span class="sd">                ``step_size`` is a ``bool``, non-real value, or empty/multi-element</span>
-<span class="sd">                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.</span>
+<span class="sd">                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` is neither ``None`` nor a floating-point ``Tensor``.</span>
 <span class="sd">            ValueError: If ``step_size`` is non-positive or non-finite, ``atol``</span>
 <span class="sd">                or ``rtol`` (for adaptive or implicit-Adams methods) is empty, negative, non-finite, or both are zero,</span>
 <span class="sd">                ``time_grid`` is empty, non-1D, non-finite, or not strictly</span>
@@ -1251,16 +1254,31 @@
             <span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span> <span class="mf">1e-5</span>
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="n">step_size_val</span> <span class="o">=</span> <span class="n">_validate_step_size</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"time_grid must be a non-empty 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="k">if</span> <span class="n">time_grid</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="c1"># A factory op: no host-to-device copy, and autocast does not apply</span>
+            <span class="c1"># (CPU autocast promotes torch.cat and rejects mixed half dtypes).</span>
+            <span class="n">time_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span>
+                <span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">_DEFAULT_TIME_GRID_DTYPE</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span>
             <span class="p">)</span>
-        <span class="n">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
+            <span class="n">default_time_grid</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"time_grid must be a Tensor or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
+            <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"time_grid must be a non-empty 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
+            <span class="n">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
+            <span class="n">default_time_grid</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="k">if</span> <span class="n">log_p0</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="c1"># Skip the data-dependent endpoint check only for empty states under</span>
-            <span class="c1"># transforms (no integration runs); keep it under torch.compile otherwise.</span>
-            <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span> <span class="ow">and</span> <span class="n">x_init</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span>
-                <span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span>
+            <span class="c1"># transforms (no integration runs) or default [0.0, 1.0]; keep it under torch.compile otherwise.</span>
+            <span class="k">if</span> <span class="p">(</span>
+                <span class="ow">not</span> <span class="n">default_time_grid</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span> <span class="ow">and</span> <span class="n">x_init</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">)</span>
             <span class="p">):</span>
                 <span class="n">msg</span> <span class="o">=</span> <span class="p">(</span>
                     <span class="s2">"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling."</span>
@@ -1422,7 +1440,7 @@
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="n">_Tolerance</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
-        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">1.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">]),</span>
+        <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">exact_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
@@ -1443,7 +1461,7 @@
 <span class="sd">            method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". Fixed-step Adams methods (``"explicit_adams"``, ``"implicit_adams"``, ``"fixed_adams"``) assume uniform step spacing evenly dividing the integration interval; nonuniform explicit grids or shortened final steps may lose order of accuracy under ``torchdiffeq``'s equal-step coefficients. For a complete list, see torchdiffeq.</span>
 <span class="sd">            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).</span>
 <span class="sd">            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).</span>
-<span class="sd">            time_grid (Tensor): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).</span>
+<span class="sd">            time_grid (Optional[Tensor]): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to ``None``, which uses ``torch.tensor([1.0, 0.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).</span>
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.</span>
 <span class="sd">            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.</span>
 <span class="sd">            enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.</span>
@@ -1457,7 +1475,7 @@
 <span class="sd">                ``return_intermediates``, ``enable_grad``, ``exact_divergence``,</span>
 <span class="sd">                ``allow_unused_x``, or ``batched_divergence`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,</span>
 <span class="sd">                ``step_size`` is a ``bool``, non-real value, or empty/multi-element</span>
-<span class="sd">                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.</span>
+<span class="sd">                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` is neither ``None`` nor a floating-point ``Tensor``.</span>
 <span class="sd">            ValueError: If ``step_size`` is non-positive or non-finite, ``atol``</span>
 <span class="sd">                or ``rtol`` (for adaptive or implicit-Adams methods) is empty, negative, non-finite, or both are zero,</span>
 <span class="sd">                ``time_grid`` is empty, non-1D, non-finite, or not strictly</span>
@@ -1505,13 +1523,26 @@
             <span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span> <span class="mf">1e-5</span>
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="n">step_size_val</span> <span class="o">=</span> <span class="n">_validate_step_size</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"time_grid must be a non-empty 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="k">if</span> <span class="n">time_grid</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">time_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span>
+                <span class="mf">1.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">_DEFAULT_TIME_GRID_DTYPE</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span>
             <span class="p">)</span>
-        <span class="n">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span> <span class="ow">and</span> <span class="n">x_1</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span>
-            <span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span>
+            <span class="n">default_time_grid</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"time_grid must be a Tensor or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
+            <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"time_grid must be a non-empty 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
+            <span class="n">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
+            <span class="n">default_time_grid</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="ow">not</span> <span class="n">default_time_grid</span>
+            <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span> <span class="ow">and</span> <span class="n">x_1</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">)</span>
         <span class="p">):</span>
             <span class="n">msg</span> <span class="o">=</span> <span class="p">(</span>
                 <span class="s2">"Time grid must start at 1.0 and end at 0.0."</span>
