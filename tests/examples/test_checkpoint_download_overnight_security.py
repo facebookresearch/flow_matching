@@ -139,9 +139,12 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
                 "redirect_request",
                 _py310_super_redirect,
             ):
-                handler.http_error_308(
-                    req_308, fp_308, 308, "Permanent Redirect", fp_308.headers
-                )
+                try:
+                    handler.http_error_308(
+                        req_308, fp_308, 308, "Permanent Redirect", fp_308.headers
+                    )
+                except urllib.error.HTTPError as exc:
+                    self.fail(f"HTTP 308 GET redirect was not followed: {exc}")
             self.assertTrue(fp_308.closed)
             self.assertEqual(seen_codes, [307])
             self.assertEqual(len(captured), 1)
@@ -198,6 +201,9 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
                 self.assertTrue(post_exc.exception.closed)
                 self.assertNotIn("POST_SECRET_99", str(post_exc.exception.url))
                 self.assertNotIn("POST_SECRET_99", str(post_exc.exception.filename))
+                self.assertNotIn(
+                    "POST_SECRET_99", str(getattr(post_exc.exception.fp, "url"))
+                )
 
             # Direct redirect_request with fp=None also closes the HTTPError stream.
             with self.assertRaises(urllib.error.HTTPError) as none_fp_exc:
@@ -212,6 +218,74 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             self.assertEqual(none_fp_exc.exception.code, 308)
             self.assertTrue(none_fp_exc.exception.closed)
             self.assertNotIn("POST_SECRET_99", str(none_fp_exc.exception.url))
+
+            # HTTPError.__init__ up to Python 3.10.10 skips the addinfourl base when fp is
+            # None (.url, .closed and .close() then raise KeyError): emulate it on every
+            # version so both empty-stream fallbacks stay covered.
+            class _LegacyHTTPError(urllib.error.HTTPError):
+                def __init__(
+                    self, url: str, code: int, msg: str, hdrs: Any, fp: Any
+                ) -> None:
+                    self.code = code
+                    self.msg = msg
+                    self.hdrs = hdrs
+                    self.fp = fp
+                    self.filename = url
+                    if fp is not None:
+                        urllib.response.addinfourl.__init__(self, fp, hdrs, url, code)
+
+            def _raised(fn: Any) -> BaseException:
+                try:
+                    fn()
+                except Exception as exc:  # the type is checked by the caller
+                    return exc
+                self.fail("no exception was raised")
+
+            legacy_fp, _ = _make_redirect_response(
+                "https://cdn.example.org/ckpt.pth?X-Amz-Signature=MISS_SECRET",
+                302,
+                "Found",
+                location=None,
+            )
+            with (
+                patch.object(urllib.request, "HTTPError", _LegacyHTTPError),
+                patch.object(urllib.error, "HTTPError", _LegacyHTTPError),
+            ):
+                legacy_cases = (
+                    (
+                        "redirect_request_fp_none",
+                        _raised(
+                            lambda: handler.redirect_request(
+                                post_req,
+                                None,
+                                308,
+                                "Permanent Redirect",
+                                post_fp.headers,
+                                "https://cdn.example.org/upload?sig=SIG_SECRET",
+                            )
+                        ),
+                    ),
+                    (
+                        "missing_location",
+                        _raised(
+                            lambda: handler.http_error_302(
+                                urllib.request.Request(
+                                    "https://cdn.example.org/ckpt.pth?X-Amz-Signature=MISS_SECRET"
+                                ),
+                                legacy_fp,
+                                302,
+                                "Found",
+                                legacy_fp.headers,
+                            )
+                        ),
+                    ),
+                )
+            for legacy_name, legacy_exc in legacy_cases:
+                with self.subTest(legacy_http_error=legacy_name):
+                    self.assertIsInstance(legacy_exc, _LegacyHTTPError)
+                    self.assertIn("file", vars(legacy_exc))
+                    self.assertTrue(getattr(legacy_exc, "closed"))
+                    self.assertNotIn("SECRET", str(getattr(legacy_exc, "url")))
 
             # 2. Enforce exact max_redirects via redacted ValueError even on repeated
             # URLs (5 hops must raise ValueError, not HTTPError from max_repeats=4,

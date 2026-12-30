@@ -118,18 +118,21 @@ def _is_disallowed_ip(
 
 def _validate_checkpoint_url(url: str, *, allow_query: bool = False) -> str:
     redacted = _redact_checkpoint_url(url, assume_url=True)
-    if "\\" in url or any(
-        unicodedata.category(ch) == "Cc" or ch.isspace() for ch in url
-    ):
+    if any(unicodedata.category(ch) == "Cc" or ch.isspace() for ch in url):
         raise ValueError(
-            "Checkpoint URL must not contain backslashes, whitespace, or control "
-            f"characters: {redacted!r}"
+            f"Checkpoint URL must not contain whitespace or control characters: {redacted!r}"
         )
     try:
         parsed = urlparse(url)
     except ValueError:
         # urllib's NFKC netloc error would echo the raw userinfo.
         raise ValueError(f"Checkpoint URL is malformed: {redacted!r}") from None
+    # WHATWG parsers (such as many proxies) end the authority at a backslash, urllib
+    # does not, so a backslash in urllib's netloc means the two disagree on the host.
+    if "\\" in parsed.netloc:
+        raise ValueError(
+            f"Checkpoint URL host must not contain backslashes: {redacted!r}"
+        )
     scheme = parsed.scheme.lower()
     if scheme != "https":
         raise ValueError(
@@ -199,6 +202,14 @@ def _validate_download_hop(url: str) -> str:
 
 def _expected_url_hash_prefix(url: str) -> Optional[str]:
     return _extract_hash_prefix(_extract_safe_filename(url))
+
+
+def _torch_load_mmap_requested() -> bool:
+    # torch.load(mmap=None) follows torch.utils.serialization.config.load.mmap on newer
+    # PyTorch, and an mmap load needs a file path (a file object raises ValueError).
+    serialization = getattr(torch.utils, "serialization", None)
+    load_config = getattr(getattr(serialization, "config", None), "load", None)
+    return bool(getattr(load_config, "mmap", False))
 
 
 def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
@@ -474,6 +485,9 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
         with _open_regular_checkpoint_readonly(
             Path(resume_str), follow_symlinks=True
         ) as local_fp:
+            if _torch_load_mmap_requested():
+                # The open file is a regular file; mmap loads still need its path.
+                return torch.load(resume_str, map_location="cpu", weights_only=True)
             return torch.load(local_fp, map_location="cpu", weights_only=True)
 
 
