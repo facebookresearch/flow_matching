@@ -2118,3 +2118,162 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 rec.seen,
                 {"r": 123, "r_orig": "ok", "s_r": 456, "lvp_sing": "tag"},
             )
+
+    def test_is_finite_real_avoids_bool_builtin_and_handles_symfloat(self) -> None:
+        """_is_finite_real avoids bool(SymBool) and guards non-finite/overflowing SymFloat values."""
+        import dis
+        import sys
+        from fractions import Fraction
+
+        from flow_matching.path.scheduler.schedule_transform import _is_finite_real
+
+        # Verify bytecode never invokes builtins.bool (which rejects SymBool on
+        # PyTorch 2.6/2.7 during warm VPScheduler beta recompilation).
+        loaded_globals = [
+            ins.argval
+            for ins in dis.get_instructions(_is_finite_real)
+            if ins.opname == "LOAD_GLOBAL"
+        ]
+        self.assertNotIn("bool", loaded_globals)
+
+        # Standard concrete scalar semantics.
+        for finite_val in (
+            0,
+            1,
+            -3,
+            0.0,
+            -0.0,
+            1.5,
+            -1e308,
+            1e-308,
+            sys.float_info.max,
+            -sys.float_info.max,
+            Fraction(1, 3),
+        ):
+            self.assertTrue(_is_finite_real(finite_val))
+        for nonfinite_val in (float("inf"), float("-inf"), float("nan")):
+            self.assertFalse(_is_finite_real(nonfinite_val))
+
+        torch_ver = tuple(
+            int(p) for p in torch.__version__.split("+")[0].split(".")[:2]
+        )
+
+        # Direct ShapeEnv SymFloat checks on PyTorch >= 2.6: SymPy simplifies
+        # abs(sym) < inf to True even for non-finite hints, whereas
+        # abs(sym) <= _FLOAT_MAX emits a real guard and returns False.
+        if torch_ver >= (2, 6):
+            from torch._dynamo.source import LocalSource
+            from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+            env = ShapeEnv()
+
+            def _make_symfloat(val: float, name: str) -> torch.SymFloat:
+                src = LocalSource(name)
+                sym = env.create_unspecified_symbol(
+                    val, src, dynamic_dim=DimDynamic.DYNAMIC
+                )
+                sf = env.create_symfloatnode(sym, hint=val, source=src)
+                if not isinstance(sf, torch.SymFloat):
+                    self.fail(f"Expected torch.SymFloat, got {type(sf).__name__}")
+                return sf
+
+            for idx, (val, expected) in enumerate(
+                [
+                    (0.0, True),
+                    (1.5, True),
+                    (sys.float_info.max, True),
+                    (-sys.float_info.max, True),
+                    (float("inf"), False),
+                    (float("-inf"), False),
+                    (float("nan"), False),
+                ]
+            ):
+                self.assertIs(_is_finite_real(_make_symfloat(val, f"v{idx}")), expected)
+            s_big = _make_symfloat(2e200, "s_big")
+            s_small = _make_symfloat(1e-150, "s_small")
+            self.assertFalse(_is_finite_real(s_big / s_small))
+
+        class _ConstVel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return torch.full_like(x, 2.0)
+
+        # Warm VPScheduler beta mutations under fullgraph torch.compile:
+        # 1) ordinary finite mutation (triggers SymBool on PyTorch 2.6/2.7),
+        # 2) Bn_so overflow at r=1.0, and 3) bn_over_bo overflow at r=1.0.
+        try:
+            model = _ConstVel()
+            orig_vp = VPScheduler(beta_min=0.1, beta_max=20.0)
+            new_vp = VPScheduler(beta_min=0.2, beta_max=10.0)
+            st = ScheduleTransformedModel(model, orig_vp, new_vp)
+
+            def _step(x: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
+                return st(x, r)
+
+            _run = torch.compile(_step, backend="aot_eager", fullgraph=True)
+            x = torch.tensor([[1.0, -0.5]], dtype=torch.float64)
+            r = torch.tensor([0.35], dtype=torch.float64)
+            torch.testing.assert_close(_run(x, r), st(x, r), rtol=0.0, atol=1e-12)
+            orig_vp.beta_min = 0.05
+            orig_vp.beta_max = 15.0
+            if torch_ver < (2, 4):
+                torch._dynamo.reset()
+            torch.testing.assert_close(_run(x, r), st(x, r), rtol=0.0, atol=1e-12)
+
+            # Bn_so overflow at r = 1.0 after warm mutation to (2e100, 2e200):
+            # eager returns finite 4e+260; unguarded < inf returned NaN.
+            torch._dynamo.reset()
+            orig_bn = VPScheduler(beta_min=1e-160, beta_max=1e-150)
+            new_bn = VPScheduler(beta_min=1e100, beta_max=1e100)
+            st_bn = ScheduleTransformedModel(_ConstVel(), orig_bn, new_bn)
+
+            def _step_bn(x_in: torch.Tensor, r_in: torch.Tensor) -> torch.Tensor:
+                return st_bn(x_in, r_in)
+
+            _run_bn = torch.compile(_step_bn, backend="aot_eager", fullgraph=True)
+            x_one = torch.ones((1, 2), dtype=torch.float64)
+            r_one = torch.tensor([1.0], dtype=torch.float64)
+            _ = _run_bn(x_one, r_one)
+            new_bn.beta_min = 2e100
+            new_bn.beta_max = 2e100
+            if torch_ver < (2, 4):
+                torch._dynamo.reset()
+            _ = _run_bn(x_one, r_one)
+            new_bn.beta_max = 2e200
+            if torch_ver < (2, 4):
+                torch._dynamo.reset()
+            out_bn = _run_bn(x_one, r_one)
+            ref_bn = st_bn(x_one, r_one)
+            self.assertTrue(bool(torch.isfinite(out_bn).all()))
+            torch.testing.assert_close(out_bn, ref_bn, rtol=1e-12, atol=0.0)
+
+            # bn_over_bo overflow at r = 1.0 (disparate VP): eager returns +inf;
+            # unguarded < inf reused the finite graph and returned NaN.
+            torch._dynamo.reset()
+            orig_bo = VPScheduler(beta_min=1e-200, beta_max=1e-100)
+            new_bo = VPScheduler(beta_min=1e100, beta_max=1e100)
+            st_bo = ScheduleTransformedModel(_ConstVel(), orig_bo, new_bo)
+
+            def _step_bo(x_in: torch.Tensor, r_in: torch.Tensor) -> torch.Tensor:
+                return st_bo(x_in, r_in)
+
+            _run_bo = torch.compile(_step_bo, backend="aot_eager", fullgraph=True)
+            _ = _run_bo(x_one, r_one)
+            new_bo.beta_min = 2e100
+            new_bo.beta_max = 2e100
+            if torch_ver < (2, 4):
+                torch._dynamo.reset()
+            _ = _run_bo(x_one, r_one)
+            new_bo.beta_min = 1e200
+            new_bo.beta_max = 1e200
+            if torch_ver < (2, 4):
+                torch._dynamo.reset()
+            out_bo = _run_bo(x_one, r_one)
+            ref_bo = st_bo(x_one, r_one)
+            self.assertTrue(torch.equal(out_bo, ref_bo))
+        finally:
+            torch._dynamo.reset()

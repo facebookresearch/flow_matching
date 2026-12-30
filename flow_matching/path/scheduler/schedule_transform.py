@@ -78,9 +78,17 @@ def _uses_default_convex_snr_inverse(scheduler: Scheduler) -> bool:
     )
 
 
+# Bound module-level float64 max (inline sys.float_info.max breaks Dynamo on
+# PyTorch 2.1.2, and comparing against float("inf") is simplified to True by
+# SymPy for ShapeEnv SymFloat symbols whose assumption is real=True).
+_FLOAT_MAX: float = sys.float_info.max
+
+
 def _is_finite_real(val: Any) -> bool:
-    """Return True if scalar ``val`` is finite without calling ``math.isfinite`` (SymFloat-safe)."""
-    return bool(val == val and abs(val) < float("inf"))
+    """Return True if scalar ``val`` is a finite float64-range real without calling ``math.isfinite`` or ``bool(SymBool)``."""
+    if val == val and abs(val) <= _FLOAT_MAX:
+        return True
+    return False
 
 
 def _two_prod_float(a: float, b: float) -> tuple[float, float]:
