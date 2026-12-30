@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import atexit
 import faulthandler
 import importlib
 import importlib.util
@@ -42,9 +43,15 @@ _HAS_PIL = importlib.util.find_spec("PIL") is not None
 _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 
 
+def _mark_gloo_worker_teardown(work_dir: str, rank: int) -> None:
+    # Runs only when the worker reaches interpreter teardown, which os._exit(0) skips.
+    (pathlib.Path(work_dir) / f"teardown_{rank}").write_text("1", encoding="utf-8")
+
+
 def _init_gloo_loopback_worker(rank: int, world_size: int, work_dir: str) -> None:
     # Print Python stacks of all threads on stderr if a native signal (e.g. SIGABRT) fires.
     faulthandler.enable(all_threads=True)
+    atexit.register(_mark_gloo_worker_teardown, work_dir, rank)
     torch.set_num_threads(1)
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     ready = pathlib.Path(work_dir) / f"ready_{rank}"
@@ -67,7 +74,9 @@ def _init_gloo_loopback_worker(rank: int, world_size: int, work_dir: str) -> Non
 
 
 def _exit_gloo_worker_cleanly() -> None:
-    """Exit a Gloo worker right after destroy_process_group() to avoid teardown SIGABRT.
+    """Exit a Gloo worker right after destroy_process_group() so that interpreter
+    teardown, where CI aborts (SIGABRT) were seen, cannot fail a worker that has
+    already reported its result.
 
     Only called on the normal completion path (never after an exception) so worker
     failures still propagate through torch.multiprocessing.spawn normally.
@@ -119,6 +128,12 @@ def _run_gloo_workers(
                 os.unlink(err_path)
             except FileNotFoundError:
                 pass
+    teardown = sorted(p.name for p in pathlib.Path(work_dir).glob("teardown_*"))
+    if teardown:
+        raise AssertionError(
+            f"Gloo worker {worker_fn.__name__} reached interpreter teardown "
+            f"instead of os._exit(0): {teardown}"
+        )
     return {
         str(rk): json.loads(
             (pathlib.Path(work_dir) / f"rank_{rk}.json").read_text(encoding="utf-8")
@@ -1104,20 +1119,36 @@ class TestImageReliabilityAndModels(unittest.TestCase):
 
     def test_gloo_worker_clean_exit_still_propagates_worker_exceptions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            # torch.multiprocessing creates the per-worker error files in
+            # tempfile.gettempdir(); point it at an empty directory to see leftovers.
+            err_files = pathlib.Path(td) / "error_files"
+            err_files.mkdir()
             ok_dir = pathlib.Path(td) / "ok"
             ok_dir.mkdir()
-            out = _run_gloo_workers(
-                _gloo_probe_worker, 1, str(ok_dir), extra_args=(False,)
-            )
+            with patch.object(tempfile, "tempdir", str(err_files)):
+                # Fails by assertion if the worker reaches interpreter teardown.
+                out = _run_gloo_workers(
+                    _gloo_probe_worker, 1, str(ok_dir), extra_args=(False,)
+                )
             self.assertEqual(out, {"0": "ok"})
 
             err_dir = pathlib.Path(td) / "err"
             err_dir.mkdir()
-            with self.assertRaises(mp.ProcessRaisedException) as cm:
-                _run_gloo_workers(
-                    _gloo_probe_worker, 1, str(err_dir), extra_args=(True,)
-                )
-            self.assertIn("expected-worker-failure-probe", str(cm.exception))
+            with patch.object(tempfile, "tempdir", str(err_files)):
+                try:
+                    _run_gloo_workers(
+                        _gloo_probe_worker, 1, str(err_dir), extra_args=(True,)
+                    )
+                except mp.ProcessRaisedException as exc:
+                    raised = str(exc)
+                except Exception as exc:
+                    self.fail(f"worker exception did not propagate: {exc!r}")
+                else:
+                    self.fail("worker exception was swallowed")
+            self.assertIn("expected-worker-failure-probe", raised)
+            # A failing worker leaves through spawn's error path, not os._exit(0).
+            self.assertTrue((err_dir / "teardown_0").exists())
+            self.assertEqual(sorted(os.listdir(err_files)), [])
 
 
 if __name__ == "__main__":
