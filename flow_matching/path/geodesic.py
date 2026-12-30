@@ -4,15 +4,40 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+
 import torch
 from torch import Tensor
 
-from flow_matching.path.path import ProbPath
+from flow_matching.path.path import (
+    _align_sample_axes,
+    _ReprFieldSpec,
+    _SCHEDULER_REPR_FIELDS,
+    _static_attr,
+    _static_repr,
+    _static_type_name,
+    ProbPath,
+)
 
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler import CondOTScheduler, ConvexScheduler
 from flow_matching.utils import unsqueeze_to_match
-from flow_matching.utils.manifolds import Manifold
+from flow_matching.utils.manifolds import (
+    Euclidean,
+    FlatTorus,
+    Manifold,
+    PoincareBall,
+    SO3,
+    Sphere,
+)
+
+# Exact built-in manifolds whose settings ``GeodesicProbPath.__repr__`` prints.
+_MANIFOLD_REPR_FIELDS: _ReprFieldSpec = (
+    (Euclidean, ()),
+    (FlatTorus, ()),
+    (PoincareBall, (("c", "_c"),)),
+    (SO3, ()),
+    (Sphere, ()),
+)
 
 
 def _is_unmodified_condot(scheduler: ConvexScheduler) -> bool:
@@ -57,7 +82,7 @@ class GeodesicProbPath(ProbPath[PathSample]):
             x_0 = manifold.projx(torch.randn_like(x_1))
 
             # Sets t to a random value in [0,1]
-            t = torch.rand(x_1.shape[0], device=x_1.device)
+            t = torch.rand(x_1.shape[0], device=x_1.device, dtype=x_1.dtype)
 
             # Samples the conditional path X_t ~ p_t(X_t | X_0, X_1)
             path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)
@@ -76,6 +101,12 @@ class GeodesicProbPath(ProbPath[PathSample]):
         self.scheduler = scheduler
         self.manifold = manifold
 
+    def __repr__(self) -> str:
+        """Return ``Name(scheduler=..., manifold=...)`` from attributes read statically."""
+        sched = _static_repr(_static_attr(self, "scheduler"), _SCHEDULER_REPR_FIELDS)
+        man = _static_repr(_static_attr(self, "manifold"), _MANIFOLD_REPR_FIELDS)
+        return f"{_static_type_name(self)}(scheduler={sched}, manifold={man})"
+
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSample:
         r"""Sample from the Riemannian probability path with geodesic interpolation:
 
@@ -88,18 +119,14 @@ class GeodesicProbPath(ProbPath[PathSample]):
             t (Tensor): times in [0,1], shape (batch_size).
 
         Returns:
-            PathSample: A conditional sample at :math:`X_t \sim p_t`.
+            PathSample: A conditional sample at :math:`X_t \sim p_t` (with ``t`` stored as shape ``(batch_size, 1)``).
         """
         self.assert_sample_shape(x_0=x_0, x_1=x_1, t=t)
         # Keep sample.t in the autograd graph of x_t and dx_t, and insert any
         # missing singleton event axes right after batch axis 0 so mixed-rank
         # endpoints broadcast per example without mixing batch entries.
         t_sample = t.unsqueeze(-1).clone()
-        x_0_aligned, x_1_aligned = x_0, x_1
-        while x_0_aligned.ndim < x_1_aligned.ndim:
-            x_0_aligned = x_0_aligned.unsqueeze(1)
-        while x_1_aligned.ndim < x_0_aligned.ndim:
-            x_1_aligned = x_1_aligned.unsqueeze(1)
+        x_0_aligned, x_1_aligned = _align_sample_axes(x_0, x_1)
         scheduler_output = self.scheduler(t_sample.squeeze(-1))
         alpha_t = unsqueeze_to_match(scheduler_output.alpha_t, x_0_aligned)
         d_alpha_t = unsqueeze_to_match(scheduler_output.d_alpha_t, x_0_aligned)

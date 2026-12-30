@@ -6,13 +6,21 @@
 
 
 import math
-import sys
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import torch
 from torch import Tensor
 
-from flow_matching.path.path import ProbPath
+from flow_matching.path.path import (
+    _align_sample_axes,
+    _guard_or_false,
+    _is_compiling,
+    _SCHEDULER_REPR_FIELDS,
+    _static_attr,
+    _static_repr,
+    _static_type_name,
+    ProbPath,
+)
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler.scheduler import (
     CondOTScheduler,
@@ -37,15 +45,6 @@ def _torch_major_minor() -> tuple[int, int]:
 _CAN_QUERY_COMPILED_FUNCTORCH = _torch_major_minor() >= (2, 5)
 # TorchDynamo compares tensor identity (``a is b``) from PyTorch 2.2 on.
 _CAN_COMPARE_COMPILED_IDENTITY = _torch_major_minor() >= (2, 2)
-_COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-
-
-def _is_compiling() -> bool:
-    if _COMPILER_IS_COMPILING is not None:
-        return bool(_COMPILER_IS_COMPILING())
-    if "torch._dynamo" not in sys.modules:
-        return False
-    return bool(torch._dynamo.is_compiling())
 
 
 def _builtin_kind(scheduler: Scheduler) -> str:
@@ -73,18 +72,19 @@ def _builtin_kind(scheduler: Scheduler) -> str:
     return ""
 
 
-def _guard_or_false(cond: Any) -> bool:
-    """Evaluate a boolean or backed SymBool via a branch (traceable on PyTorch 2.1+)."""
-    return True if cond else False
-
-
-def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
-    """Align event axes of batched sample endpoints (both have verified batch axis 0)."""
-    while x.ndim < y.ndim:
-        x = x.unsqueeze(1)
-    while y.ndim < x.ndim:
-        y = y.unsqueeze(1)
-    return x, y
+def _float_and_work_time(t: Tensor) -> Tuple[Tensor, Tensor]:
+    """Promote integer ``t`` to default float dtype and half-precision ``t`` to ``float32``."""
+    t_f = (
+        t
+        if (t.dtype.is_floating_point or t.dtype.is_complex)
+        else t.to(dtype=torch.get_default_dtype())
+    )
+    t_w = (
+        t_f.to(dtype=torch.float32)
+        if t_f.dtype in (torch.float16, torch.bfloat16)
+        else t_f
+    )
+    return t_f, t_w
 
 
 def _scalar_time_on_device(t: Tensor, ref: Tensor) -> Tensor:
@@ -142,11 +142,31 @@ except ImportError:
 try:
     import torch.fx.experimental.proxy_tensor as _proxy_tensor_mod
 
-    _GET_PROXY_MODE = getattr(_proxy_tensor_mod, "get_proxy_mode", None) or getattr(
-        _proxy_tensor_mod, "get_innermost_proxy_mode", None
+    _GET_PROXY_MODE = getattr(_proxy_tensor_mod, "get_proxy_mode", None)
+    _PROXY_DISPATCH_MODE_CLS = getattr(
+        _proxy_tensor_mod, "ProxyTorchDispatchMode", None
+    )
+    _PRE_DISPATCH_MODE_CLS = getattr(
+        _proxy_tensor_mod, "PreDispatchTorchFunctionMode", None
     )
 except ImportError:
     _GET_PROXY_MODE = None
+    _PROXY_DISPATCH_MODE_CLS = None
+    _PRE_DISPATCH_MODE_CLS = None
+
+# PyTorch 2.3-2.4 keep the pre-dispatch PROXY mode in a separate infra-mode slot,
+# which disable_proxy_modes_tracing() clears (get_proxy_mode() reads it on >= 2.5).
+_GET_PRE_DISPATCH_MODE = getattr(torch._ops, "_get_dispatch_mode_pre_dispatch", None)
+_PROXY_MODE_KEY = getattr(
+    getattr(torch._C, "_TorchDispatchModeKey", None), "PROXY", None
+)
+_LEN_TF_STACK = getattr(torch.overrides, "_len_torch_function_stack", None)
+_GET_TF_STACK = getattr(torch.overrides, "_get_current_function_mode_stack", None)
+_GET_DM_STACK = getattr(
+    getattr(getattr(torch, "utils", None), "_python_dispatch", None),
+    "_get_current_dispatch_mode_stack",
+    None,
+)
 
 
 def _has_forward_ad_tangent(*tensors: Tensor) -> bool:
@@ -164,7 +184,26 @@ def _is_proxy_or_fake(*tensors: Tensor) -> bool:
             _FAKE_TENSOR_CLS is not None and isinstance(item, _FAKE_TENSOR_CLS)
         ):
             return True
-    if _GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None:
+    if _GET_PROXY_MODE is not None:
+        return bool(_GET_PROXY_MODE() is not None)
+    if _PROXY_DISPATCH_MODE_CLS is not None and _GET_DM_STACK is not None:
+        if any(
+            isinstance(m, _PROXY_DISPATCH_MODE_CLS)
+            and getattr(m, "enable_tracing", True)
+            for m in _GET_DM_STACK()
+        ):
+            return True
+    if _GET_PRE_DISPATCH_MODE is not None and _PROXY_MODE_KEY is not None:
+        return _GET_PRE_DISPATCH_MODE(_PROXY_MODE_KEY) is not None
+    # PyTorch 2.1-2.2: the pre-dispatch proxy mode is not an infra mode and keeps
+    # recording inside disable_proxy_modes_tracing(); detect its function mode.
+    if (
+        _PRE_DISPATCH_MODE_CLS is not None
+        and _LEN_TF_STACK is not None
+        and _GET_TF_STACK is not None
+        and _LEN_TF_STACK() > 0
+        and any(isinstance(m, _PRE_DISPATCH_MODE_CLS) for m in _GET_TF_STACK())
+    ):
         return True
     return False
 
@@ -330,13 +369,7 @@ def _poly_scaled_subnormal_dx(
     use_row = pos_still_inf & torch.isfinite(half.detach())
     half = torch.where(use_row, half, torch.zeros_like(half))
     if _needs_grad(t_r):
-        if (
-            not _is_compiling()
-            and not torch._C._are_functorch_transforms_active()
-            and not torch.jit.is_tracing()
-            and not _is_proxy_or_fake(diff_x, half)
-            and not _has_forward_ad_tangent(diff_x, half)
-        ):
+        if _is_plain_eager(diff_x, half):
             scaled_dx = _SubnormalHalfSquareMulFn.apply(diff_x, half, use_row)
         else:
             mid_det = diff_x.detach() * half.detach()
@@ -361,9 +394,7 @@ class _ZeroSafeScaleMulSampleFn(torch.autograd.Function):
     """Multiply ``(B, 1, ...)`` scale by ``x`` with zero-extra-HBM singular-row masking."""
 
     @staticmethod
-    def forward(  # type: ignore[override]
-        ctx: Any, scale_r: Tensor, x: Tensor, skip_inf_mask: bool
-    ) -> Tensor:
+    def forward(ctx: Any, scale_r: Tensor, x: Tensor, skip_inf_mask: bool) -> Tensor:
         out = scale_r * x
         if not skip_inf_mask:
             mask = x == 0
@@ -378,7 +409,7 @@ class _ZeroSafeScaleMulSampleFn(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(  # type: ignore[override]
+    def backward(
         ctx: Any, grad_out: Tensor
     ) -> tuple[Optional[Tensor], Optional[Tensor], None]:
         scale_r, saved_x = ctx.saved_tensors
@@ -429,14 +460,12 @@ class _F64GradRowMulFn(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(  # type: ignore[override]
-        ctx: Any, scale: Tensor, scale64: Tensor, x: Tensor
-    ) -> Tensor:
+    def forward(ctx: Any, scale: Tensor, scale64: Tensor, x: Tensor) -> Tensor:
         ctx.save_for_backward(scale, scale64, x)
         return scale * x
 
     @staticmethod
-    def backward(  # type: ignore[override]
+    def backward(
         ctx: Any, grad_out: Tensor
     ) -> tuple[None, Optional[Tensor], Optional[Tensor]]:
         scale, scale64, x = ctx.saved_tensors
@@ -472,15 +501,13 @@ class _SubnormalHalfSquareMulFn(torch.autograd.Function):
     """Compute ``(x * half) * half`` isolating overflowing elements from ``grad_half``."""
 
     @staticmethod
-    def forward(  # type: ignore[override]
-        ctx: Any, x: Tensor, half: Tensor, use_row: Tensor
-    ) -> Tensor:
+    def forward(ctx: Any, x: Tensor, half: Tensor, use_row: Tensor) -> Tensor:
         out = (x * half) * half
         ctx.save_for_backward(x, half, use_row)
         return out
 
     @staticmethod
-    def backward(  # type: ignore[override]
+    def backward(
         ctx: Any, grad_out: Tensor
     ) -> tuple[Optional[Tensor], Optional[Tensor], None]:
         x, half, use_row = ctx.saved_tensors
@@ -538,6 +565,17 @@ def _safe_div_grad(num: Tensor, denom: Tensor) -> Tensor:
     safe_d_det = safe_d.detach()
     live = (safe_num / safe_d_det) / (safe_d / safe_d_det)
     return torch.where(bad_q, q_det, live)
+
+
+def _is_plain_eager(*tensors: Tensor) -> bool:
+    """Return True outside compile, functorch, JIT trace, proxy/fake, and forward AD."""
+    return (
+        not _is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and not torch.jit.is_tracing()
+        and not _is_proxy_or_fake(*tensors)
+        and not _has_forward_ad_tangent(*tensors)
+    )
 
 
 def _needs_grad(*tensors: Tensor) -> bool:
@@ -816,13 +854,7 @@ def _combine_diff_div(
         d2 = torch.where(use_ratio, one, d_w)
         raw_diff = x_w - y_w
         split = use_ratio & (scale_raw.abs() < 1.0)
-        can_inplace = (
-            not _is_compiling()
-            and not torch._C._are_functorch_transforms_active()
-            and not torch.jit.is_tracing()
-            and not _is_proxy_or_fake(raw_diff, scale_raw)
-            and not _has_forward_ad_tangent(raw_diff, scale_raw, mult, d2, x_w, y_w)
-        )
+        can_inplace = _is_plain_eager(raw_diff, scale_raw, mult, d2, x_w, y_w)
         if (
             can_inplace
             and raw_diff.device.type == "cpu"
@@ -948,6 +980,12 @@ def _combine_convex_div(
     return res.to(dtype=out_dt) if out_dt is not None else res
 
 
+def _static_affine_scheduler(path: object) -> Any:
+    """Return the stored scheduler of an affine path without calling path or scheduler code."""
+    uses_default = _static_attr(path, "_uses_default_scheduler_property")
+    return _static_attr(path, "_scheduler" if uses_default else "scheduler")
+
+
 class AffineProbPath(ProbPath[PathSample]):
     r"""The ``AffineProbPath`` class represents a specific type of probability path where the transformation between distributions is affine.
     An affine transformation can be represented as:
@@ -1032,12 +1070,23 @@ class AffineProbPath(ProbPath[PathSample]):
 
     @property
     def scheduler(self) -> Scheduler:
+        """Scheduler defining the affine path coefficients ``(alpha_t, sigma_t)``."""
         return self._scheduler
 
     @scheduler.setter
     def scheduler(self, value: Scheduler) -> None:
         self._scheduler = value
         self._builtin_scheduler_kind = _builtin_kind(value)
+
+    def __repr__(self) -> str:
+        """Return ``Name(scheduler=...)`` from attributes read statically.
+
+        Built-in schedulers print with their settings, other schedulers as their
+        type name, and an overridden ``scheduler`` property as ``<property>``
+        (it is not called).
+        """
+        sched = _static_repr(_static_affine_scheduler(self), _SCHEDULER_REPR_FIELDS)
+        return f"{_static_type_name(self)}(scheduler={sched})"
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         state = dict(state)
@@ -1086,27 +1135,14 @@ class AffineProbPath(ProbPath[PathSample]):
         def _can_inplace_sample() -> bool:
             # Evaluated only on masked branches (not direct CondOT/Cosine/Poly(n>=1))
             # so default CondOT sample() keeps 1.00x host speed on CPU and CUDA.
-            return (
-                not _needs_grad(sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1)
-                and not _is_compiling()
-                and not torch._C._are_functorch_transforms_active()
-                and not torch.jit.is_tracing()
-                and not _is_proxy_or_fake(x0, x1, d_sigma_t, d_alpha_t)
-                and not _has_forward_ad_tangent(
-                    sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1
-                )
-            )
+            return not _needs_grad(
+                sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1
+            ) and _is_plain_eager(sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1)
 
         def _can_sync_skip_subnormal() -> bool:
             # Eager CPU only: a host check that no row needs the subnormal recovery is
             # free and skips it (values and gradients are identical when no row does).
-            return (
-                not _is_compiling()
-                and not torch._C._are_functorch_transforms_active()
-                and not torch.jit.is_tracing()
-                and not _is_proxy_or_fake(x0, x1, t)
-                and not _has_forward_ad_tangent(x0, x1, t)
-            )
+            return _is_plain_eager(x0, x1, t)
 
         x_t = sigma_t * x0 + alpha_t * x1
         if (
@@ -1144,11 +1180,7 @@ class AffineProbPath(ProbPath[PathSample]):
                 _needs_grad(t)
                 and t.dtype.is_floating_point
                 and t.device.type != "mps"
-                and not _is_compiling()
-                and not torch._C._are_functorch_transforms_active()
-                and not torch.jit.is_tracing()
-                and not _is_proxy_or_fake(x0, x1, t)
-                and not _has_forward_ad_tangent(x0, x1, t)
+                and _is_plain_eager(x0, x1, t)
             )
             if (
                 t.dtype in (torch.float16, torch.bfloat16)
@@ -1245,6 +1277,14 @@ class AffineProbPath(ProbPath[PathSample]):
                     safe_da64 = torch.where(is_sing, torch.zeros_like(da64_r), da64_r)
                 elif t.dtype.is_floating_point:
                     da_r_p, is_sing = _poly_safe_da_sub1(t_r_p, da_raw_r, n_poly)
+                elif t.dtype.is_complex:
+                    # Complex t with real endpoints: evaluate n * t**(n - 1) at a safe
+                    # input so t = 0 rows add no NaN to shared t-gradients.
+                    t_zero = t_r_p == 0
+                    da_r_p = n_poly * torch.where(
+                        t_zero, torch.ones_like(t_r_p), t_r_p
+                    ).pow(n_poly - 1.0)
+                    is_sing = t_zero | torch.isinf(da_r_p)
                 else:
                     da_r_p = da_raw_r
                     is_sing = (t_r_p == 0.0) | torch.isinf(da_r_p)
@@ -1254,8 +1294,9 @@ class AffineProbPath(ProbPath[PathSample]):
                 x0_f = x0 if x0.dtype == dx_promo else x0.to(dtype=dx_promo)
                 x1_f = x1 if x1.dtype == dx_promo else x1.to(dtype=dx_promo)
                 diff_x = x1_f - x0_f
-                ov_diff = diff_x.detach().isinf() & (safe_da.detach() < 1.0)
-                if _needs_grad(da_r_p, d_sigma_t, x0, x1):
+                # Complex t takes the split form in both grad modes: the no-grad
+                # ``safe_da < 1.0`` test below is undefined for a complex slope.
+                if t.dtype.is_complex or _needs_grad(da_r_p, d_sigma_t, x0, x1):
                     ov_diff_grad = (
                         diff_x.detach().isinf()
                         & torch.isfinite(x0_f.detach())
@@ -1281,6 +1322,7 @@ class AffineProbPath(ProbPath[PathSample]):
                             safe_da * safe_diff,
                         )
                 else:
+                    ov_diff = diff_x.detach().isinf() & (safe_da.detach() < 1.0)
                     finite_dx = safe_da * diff_x
                     if _can_inplace_sample() and diff_x.device.type == "cpu":
                         if bool(ov_diff.any()):
@@ -1351,13 +1393,8 @@ class AffineProbPath(ProbPath[PathSample]):
                 da_small = scheduler_output.d_alpha_t
             ds_r = ds_small.reshape(-1, *([1] * (x0.ndim - 1)))
             da_r = da_small.reshape(-1, *([1] * (x1.ndim - 1)))
-            can_eager_cpu = (
-                x0.device.type == "cpu"
-                and not _is_compiling()
-                and not torch._C._are_functorch_transforms_active()
-                and not torch.jit.is_tracing()
-                and not _is_proxy_or_fake(x0, x1, ds_small, da_small)
-                and not _has_forward_ad_tangent(x0, x1, ds_small, da_small)
+            can_eager_cpu = x0.device.type == "cpu" and _is_plain_eager(
+                x0, x1, ds_small, da_small
             )
             if _needs_grad(ds_r, x0, da_r, x1) and not (
                 ds_r.dtype.is_complex or da_r.dtype.is_complex
@@ -1370,11 +1407,7 @@ class AffineProbPath(ProbPath[PathSample]):
                     dx_t = ds_r * x0 + da_r * x1
                 else:
                     can_custom_fn = (
-                        not _is_compiling()
-                        and not torch._C._are_functorch_transforms_active()
-                        and not torch.jit.is_tracing()
-                        and not _is_proxy_or_fake(x0, x1, ds_small, da_small)
-                        and not _has_forward_ad_tangent(x0, x1, ds_small, da_small)
+                        _is_plain_eager(x0, x1, ds_small, da_small)
                         and not x0.dtype.is_complex
                         and not x1.dtype.is_complex
                     )
@@ -1511,16 +1544,7 @@ class AffineProbPath(ProbPath[PathSample]):
             # velocity = (d_alpha_t / sigma_t) * (x_1 - x_t). Factoring (x_1 - x_t)
             # avoids catastrophic cancellation and mixed-half overflow (e.g. BF16
             # x_1 + FP16 x_t near t = 1).
-            t_f = (
-                t
-                if (t.dtype.is_floating_point or t.dtype.is_complex)
-                else t.to(dtype=torch.get_default_dtype())
-            )
-            t_w = (
-                t_f.to(dtype=torch.float32)
-                if t_f.dtype in (torch.float16, torch.bfloat16)
-                else t_f
-            )
+            t_f, t_w = _float_and_work_time(t)
             if kind == "condot":
                 return _condot_diff_div(x_1, x_t, 1.0 - t_w, t, half_source=t_f)
             sched_out = sched(t_w)
@@ -1596,16 +1620,7 @@ class AffineProbPath(ProbPath[PathSample]):
             # so small-t alpha_t = t^n underflow (e.g. Poly(4) FP16 t=2^-7, Poly(128)
             # FP64 t=2^-10) and CondOT FP16 1/t overflow never produce 0/0 or inf-inf NaN,
             # while preserving exact t == 0 singular semantics.
-            t_f = (
-                t
-                if (t.dtype.is_floating_point or t.dtype.is_complex)
-                else t.to(dtype=torch.get_default_dtype())
-            )
-            t_w = (
-                t_f.to(dtype=torch.float32)
-                if t_f.dtype in (torch.float16, torch.bfloat16)
-                else t_f
-            )
+            t_f, t_w = _float_and_work_time(t)
             if kind == "condot":
                 return _condot_diff_div(x_t, epsilon, t_w, t, half_source=t_f)
             n = float(sched.n)  # type: ignore[attr-defined]
@@ -1896,16 +1911,7 @@ class AffineProbPath(ProbPath[PathSample]):
             # a_t = t, b_t = 1 - t^2 (exact slope db/dt = -2 at t = 1).
             # Promote half-precision t to float32 through _combine so small-t
             # derivatives and scaled fp16 gradients do not underflow/overflow.
-            t_f = (
-                t
-                if (t.dtype.is_floating_point or t.dtype.is_complex)
-                else t.to(dtype=torch.get_default_dtype())
-            )
-            t_w = (
-                t_f.to(dtype=torch.float32)
-                if t_f.dtype in (torch.float16, torch.bfloat16)
-                else t_f
-            )
+            t_f, t_w = _float_and_work_time(t)
             a_t = t_w
             b_t = (1.0 - t_w) * (1.0 + t_w)
             return _combine(
@@ -2152,16 +2158,7 @@ class AffineProbPath(ProbPath[PathSample]):
             # CondOT uses the short classical fast path (with float32 promotion for half
             # inputs); Poly uses _combine_convex_div (split residual for denom < 0.05,
             # e.g. Poly(2) FP16 t=2^-7).
-            t_f = (
-                t
-                if (t.dtype.is_floating_point or t.dtype.is_complex)
-                else t.to(dtype=torch.get_default_dtype())
-            )
-            t_w = (
-                t_f.to(dtype=torch.float32)
-                if t_f.dtype in (torch.float16, torch.bfloat16)
-                else t_f
-            )
+            t_f, t_w = _float_and_work_time(t)
             if kind == "condot":
                 return _condot_convex_div(
                     epsilon, x_t, 1.0 - t_w, t_w, t, half_source=t_f
@@ -2416,16 +2413,7 @@ class AffineProbPath(ProbPath[PathSample]):
             # CondOT uses the short classical fast path (with float32 promotion for half
             # inputs); Poly uses _combine_convex_div (split residual for denom < 0.05,
             # e.g. Poly(0.25) t=1-2^-24).
-            t_f = (
-                t
-                if (t.dtype.is_floating_point or t.dtype.is_complex)
-                else t.to(dtype=torch.get_default_dtype())
-            )
-            t_w = (
-                t_f.to(dtype=torch.float32)
-                if t_f.dtype in (torch.float16, torch.bfloat16)
-                else t_f
-            )
+            t_f, t_w = _float_and_work_time(t)
             if kind == "condot":
                 return _condot_convex_div(x_1, x_t, t_w, 1.0 - t_w, t, half_source=t_f)
             out_w = sched(t_w)
@@ -2463,3 +2451,10 @@ class CondOTProbPath(AffineProbPath):
 
     def __init__(self) -> None:
         super().__init__(CondOTScheduler())
+
+    def __repr__(self) -> str:
+        """Return ``CondOTProbPath()`` unless another scheduler was assigned."""
+        sched = _static_affine_scheduler(self)
+        if sched is None or type(sched) is CondOTScheduler:
+            return f"{_static_type_name(self)}()"
+        return super().__repr__()
