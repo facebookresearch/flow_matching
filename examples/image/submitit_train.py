@@ -34,8 +34,9 @@ def _positive_int(raw: str) -> int:
 def parse_args() -> argparse.Namespace:
     trainer_parser = train.get_args_parser(add_help=False)
     parser = type(trainer_parser)(
-        "Submitit launcher for flow_matching image training",
+        description="Submitit SLURM launcher for flow_matching image training.",
         parents=[trainer_parser],
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
         "--ngpus",
@@ -101,7 +102,10 @@ def get_shared_folder(shared_dir: str) -> Path:
         p = base / user / "experiments"
         p.mkdir(parents=True, exist_ok=True)
         return p
-    raise RuntimeError(f"Shared folder does not exist: {shared_dir}")
+    raise RuntimeError(
+        f"Shared folder does not exist: {shared_dir}. "
+        f"Create it first (e.g. `mkdir -p {shared_dir}`) or pass an existing --shared_dir."
+    )
 
 
 def get_init_file(shared_dir: str) -> Path:
@@ -152,7 +156,6 @@ class Trainer:
         self.args.output_dir = str(self.args.output_dir).replace(
             "%j", str(job_env.job_id)
         )
-        self.args.log_dir = self.args.output_dir
         self.args.gpu = job_env.local_rank
         self.args.rank = job_env.global_rank
         self.args.world_size = job_env.num_tasks
@@ -219,7 +222,8 @@ def main() -> None:
                 os.environ.pop("PYTHONPATH", None)
             else:
                 os.environ["PYTHONPATH"] = prev_pp
-    logger.info("Submitted job %s", job.job_id)
+    resolved_out = str(args.output_dir).replace("%j", str(job.job_id))
+    logger.info("Submitted job %s (output_dir: %s)", job.job_id, resolved_out)
 
 
 if __name__ == "__main__":

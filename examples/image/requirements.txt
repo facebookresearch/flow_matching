@@ -1,3 +1,6 @@
+Pillow
 submitit
+torch>=2.5.0
+torchdiffeq>=0.2.4
 torchmetrics[image]
 torchvision

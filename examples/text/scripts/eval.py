@@ -8,6 +8,7 @@ import datetime
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -39,15 +40,29 @@ def run_eval(
     elbo_data: str,
     world_size: int,
     n_discretization: int = 1024,
+    cache_dir: Optional[str] = None,
 ) -> None:
     torch.manual_seed(seed + rank)
 
-    # Logging and configuration
-    work_dirs = checkpointing.get_work_dirs(work_dir=work_dir, rank=rank)
+    # Load experiment config before creating any output directories so a mistyped
+    # --work_dir does not leave empty directories behind.
+    try:
+        cfg = checkpointing.load_cfg_from_path(work_dir=work_dir)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Could not find a saved run config under {work_dir!r}. "
+            "Pass --work_dir pointing to a training output directory containing "
+            "checkpoints/run_config.yaml or .hydra/config.yaml (or a .pth checkpoint)."
+        ) from exc
 
+    work_dirs = checkpointing.get_work_dirs(work_dir=work_dir, rank=rank)
     device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
 
-    cfg = checkpointing.load_cfg_from_path(work_dir=work_dirs.checkpoint)
+    if not eval_perplexity and not eval_elbo and rank == 0:
+        print(
+            "Warning: neither --eval_elbo nor --eval_perplexity is enabled; "
+            "nothing to evaluate."
+        )
 
     # Data
     tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
@@ -108,6 +123,7 @@ def run_eval(
                     sequence_length=cfg.model.length,
                     sampling_steps=sampling_steps,
                     time_epsilon=time_epsilon,
+                    verbose=(rank == 0),
                 )
             )
             remaining -= cur_batch
@@ -140,7 +156,7 @@ def run_eval(
         data_state = data._get_dataset(
             name=elbo_data,
             mode="validation",
-            cache_dir=cfg.data.cache_dir,
+            cache_dir=cache_dir if cache_dir is not None else cfg.data.cache_dir,
             block_size=cfg.model.length,
             num_proc=cfg.data.num_workers,
             batch_size=batch_size * world_size,
@@ -168,6 +184,7 @@ def run_eval(
             device=device,
             batch_size=batch_size,
             path=path,
+            verbose=(rank == 0),
         )
         dist.barrier()
 
@@ -187,12 +204,19 @@ def run_eval(
 
 
 def setup(rank: int, world_size: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-
     use_cuda = torch.cuda.is_available()
     if use_cuda:
+        n_cuda = torch.cuda.device_count()
+        if world_size > n_cuda or not (0 <= rank < n_cuda):
+            raise RuntimeError(
+                f"Requested --ngpus {world_size} (rank={rank}), but only "
+                f"{n_cuda} CUDA device(s) are available; pass --ngpus {n_cuda} "
+                "(or fewer) for this host."
+            )
         torch.cuda.set_device(rank)
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
 
     timeout = datetime.timedelta(minutes=30)
     backend = "nccl" if use_cuda else "gloo"
@@ -227,6 +251,8 @@ def run_mp_eval(
     elbo_data: str,
     perplexity_n_samples: int,
     port: int,
+    n_discretization: int = 1024,
+    cache_dir: Optional[str] = None,
 ) -> None:
     prev_addr = os.environ.get("MASTER_ADDR")
     prev_port = os.environ.get("MASTER_PORT")
@@ -245,6 +271,8 @@ def run_mp_eval(
             elbo_data=elbo_data,
             world_size=world_size,
             perplexity_n_samples=perplexity_n_samples,
+            n_discretization=n_discretization,
+            cache_dir=cache_dir,
         )
     finally:
         if initialized_here:

@@ -107,6 +107,7 @@ def estimate_likelihood(
     device: torch.device,
     batch_size: int = 32,
     epsilon: float = 1e-3,
+    verbose: bool = True,
 ) -> Tuple[Tensor, Tensor]:
     if (
         isinstance(n_discretization, bool)
@@ -144,7 +145,7 @@ def estimate_likelihood(
     elbo = torch.zeros((1,), device=device, dtype=torch.float64)
     n_elements = torch.zeros((1,), device=device, dtype=torch.float64)
 
-    for x_1 in tqdm(dataloader, total=len(dataloader)):
+    for x_1 in tqdm(dataloader, total=len(dataloader), disable=not verbose):
         x_1 = x_1["input_ids"].to(device)
         cur_batch = x_1.shape[0]
 
