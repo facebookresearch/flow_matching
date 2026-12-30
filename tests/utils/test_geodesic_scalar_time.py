@@ -12,7 +12,9 @@ from flow_matching.utils.manifolds import (
     Euclidean,
     FlatTorus,
     geodesic,
+    PoincareBall,
     ProductManifold,
+    SO3,
     Sphere,
 )
 
@@ -112,6 +114,66 @@ class TestGeodesicScalarTime(unittest.TestCase):
                     atol=1e-2,
                 )
                 torch.testing.assert_close(g0, g1.squeeze(0), rtol=0.0, atol=0.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_scalar_cpu_time_on_cuda_matches_cuda_time_across_manifolds(self) -> None:
+        eye9 = torch.eye(3, dtype=torch.float64).reshape(1, 9)
+        rot9 = torch.tensor(
+            [[0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=torch.float64
+        )
+        cases = (
+            (
+                "Euclidean",
+                Euclidean(),
+                torch.tensor([[1.0, -2.0, 0.5]], dtype=torch.float64),
+                torch.tensor([[-1.0, 3.0, 2.5]], dtype=torch.float64),
+            ),
+            (
+                "Sphere",
+                Sphere(),
+                torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64),
+                torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float64),
+            ),
+            (
+                "FlatTorus",
+                FlatTorus(),
+                torch.tensor([[0.2, 6.1]], dtype=torch.float64),
+                torch.tensor([[0.8, 0.2]], dtype=torch.float64),
+            ),
+            ("SO3", SO3(), eye9, rot9),
+            (
+                "PoincareBall",
+                PoincareBall(),
+                torch.tensor([[0.0, 0.0, 0.0]], dtype=torch.float64),
+                torch.tensor([[0.2, -0.1, 0.15]], dtype=torch.float64),
+            ),
+            (
+                "ProductManifold",
+                ProductManifold((Sphere(), 3), (FlatTorus(), 2)),
+                torch.tensor([[1.0, 0.0, 0.0, 0.2, 6.1]], dtype=torch.float64),
+                torch.tensor([[0.0, 1.0, 0.0, 0.8, 0.2]], dtype=torch.float64),
+            ),
+        )
+        for name, manifold, x0, x1 in cases:
+            with self.subTest(manifold=name):
+                x0_c = x0.cuda()
+                x1_c = x1.cuda()
+                curve = geodesic(manifold, x0_c, x1_c)
+                t_cpu = torch.tensor(0.35, dtype=torch.float64, requires_grad=True)
+                t_cuda = torch.tensor(
+                    0.35, device="cuda", dtype=torch.float64, requires_grad=True
+                )
+                p_cpu = curve(t_cpu)
+                p_cuda = curve(t_cuda)
+                self.assertEqual(p_cpu.device.type, "cuda")
+                torch.testing.assert_close(p_cpu, p_cuda, rtol=0.0, atol=1e-12)
+                (g_cpu,) = torch.autograd.grad(p_cpu.sum(), (t_cpu,))
+                (g_cuda,) = torch.autograd.grad(p_cuda.sum(), (t_cuda,))
+                self.assertEqual(g_cpu.device.type, "cpu")
+                torch.testing.assert_close(g_cpu, g_cuda.cpu(), rtol=0.0, atol=1e-12)
+                # Non-scalar 1-D CPU time on CUDA endpoints still fails loudly!
+                with self.assertRaises(RuntimeError):
+                    curve(torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64))
 
 
 if __name__ == "__main__":

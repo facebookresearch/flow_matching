@@ -124,6 +124,11 @@ def geodesic(
             raise ValueError(
                 f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
             )
+        # Allow a 0-D CPU scalar time with non-CPU endpoints across all manifolds
+        # (matching Euclidean scalar multiplication and AffineProbPath conventions);
+        # non-scalar device mismatches continue to raise RuntimeError.
+        if t.ndim == 0 and t.device.type == "cpu" and start_point.device.type != "cpu":
+            t = t.to(device=start_point.device)
         if (
             is_plain_euclidean
             and isinstance(manifold, Euclidean)
