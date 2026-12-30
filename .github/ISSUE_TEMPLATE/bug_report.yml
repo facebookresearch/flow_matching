@@ -1,0 +1,86 @@
+name: Bug Report
+description: Report a bug, numerical issue, or unexpected behavior in flow_matching.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in `flow_matching`. Please check existing issues first and include a minimal standalone reproducer so we can investigate quickly.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      description: Which part of the repository does this issue affect?
+      options:
+        - "flow_matching.path / scheduler"
+        - "flow_matching.solver"
+        - "flow_matching.loss"
+        - "flow_matching.utils / manifolds"
+        - "examples (notebooks / image / text)"
+        - "docs / packaging / CI"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what went wrong.
+      placeholder: What happened, including any error messages or unexpected outputs?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducer
+      description: Provide a self-contained Python snippet that reproduces the issue.
+      placeholder: |
+        import torch
+        from flow_matching.path import CondOTProbPath
+        ...
+      render: python
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: input
+    id: flow-matching-version
+    attributes:
+      label: flow_matching version / commit
+      description: Package version (`python -c "import flow_matching; print(flow_matching.__version__)"`) or git commit SHA.
+      placeholder: "e.g., 1.0.10 or main (<sha>)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your Python, PyTorch, CUDA/MPS, and OS versions.
+      placeholder: |
+        - Python: 3.12
+        - PyTorch: 2.5.1
+        - torchdiffeq: 0.2.5
+        - Device / CUDA: CPU or NVIDIA T4 (CUDA 12.4)
+        - OS: Ubuntu 22.04
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Any extra logs, tracebacks, `torch.compile` settings, or references.
+    validations:
+      required: false
