@@ -309,6 +309,7 @@ def _poly_safe_da_sub1(
         da_raw is not None
         and not need_grad_t
         and not _poly_sub1_can_overflow_da(n_poly, t_r.dtype)
+        and _is_plain_eager(t_r)
     ):
         # For moderate sub-linear n (e.g. n >= 0.16 in fp32, n >= 0.05 in fp64),
         # t^(n - 1) and n * t^(n - 1) stay finite for every positive representable t;
@@ -458,6 +459,7 @@ class _ZeroSafeScaleMulSampleFn(torch.autograd.Function):
             safe_s = torch.where(bad, torch.zeros_like(scale_r), scale_r)
             if (
                 not torch.is_grad_enabled()
+                and type(safe_go) is Tensor
                 and safe_go.dtype == safe_s.dtype
                 and safe_go.ndim >= safe_s.ndim
                 and all(
@@ -600,16 +602,24 @@ def _safe_div_grad(num: Tensor, denom: Tensor) -> Tensor:
 
 
 def _is_plain_eager(*tensors: Tensor) -> bool:
-    """Return True outside compile, functorch, JIT trace, proxy/fake, subclasses, and forward AD."""
+    """Return True outside compile, functorch, JIT trace, proxy/fake, and forward AD."""
     return (
         not _is_compiling()
         and not torch._C._are_functorch_transforms_active()
         and not torch.jit.is_tracing()
-        and all(
-            type(item) is Tensor or type(item) is torch.nn.Parameter for item in tensors
-        )
         and not _is_proxy_or_fake(*tensors)
         and not _has_forward_ad_tangent(*tensors)
+    )
+
+
+def _is_plain_tensor(*tensors: Tensor) -> bool:
+    """Return True if every tensor is an exact ``Tensor`` or ``nn.Parameter``.
+
+    In-place fast paths require this, because ``Tensor`` subclasses may reject
+    in-place ops on the outputs derived from them.
+    """
+    return all(
+        type(item) is Tensor or type(item) is torch.nn.Parameter for item in tensors
     )
 
 
@@ -889,7 +899,9 @@ def _combine_diff_div(
         d2 = torch.where(use_ratio, one, d_w)
         raw_diff = x_w - y_w
         split = use_ratio & (scale_raw.abs() < 1.0)
-        can_inplace = _is_plain_eager(raw_diff, scale_raw, mult, d2, x_w, y_w)
+        can_inplace = _is_plain_eager(
+            raw_diff, scale_raw, mult, d2, x_w, y_w
+        ) and _is_plain_tensor(raw_diff, scale_raw, mult, d2, x_w, y_w)
         if (
             can_inplace
             and raw_diff.device.type == "cpu"
@@ -1171,25 +1183,23 @@ class AffineProbPath(ProbPath[PathSample]):
             d_sigma_raw = scheduler_output.d_sigma_t
 
         trailing_ones = (1,) * (x1.ndim - 1)
-        # For built-in schedulers in no-grad calls, reshape the validated (B,) outputs
-        # directly to (B, 1, ...) instead of creating stride-0 expand views; custom
-        # schedulers always run expand_tensor_like to validate all four output shapes.
-        if kind == "" or torch.is_grad_enabled() or torch.jit.is_tracing():
-            alpha_t = expand_tensor_like(alpha_raw, x1)
-            sigma_t = expand_tensor_like(sigma_raw, x1)
-            if kind == "":
-                _ = expand_tensor_like(d_alpha_raw, x1)
-                _ = expand_tensor_like(d_sigma_raw, x1)
-        else:
-            alpha_t = alpha_raw.reshape(-1, *trailing_ones)
-            sigma_t = sigma_raw.reshape(-1, *trailing_ones)
+        # Keep main's stride-0 expand_tensor_like views in all modes (a (B, 1, ...)
+        # reshape gives other NaN payloads in CPU broadcast kernels); custom schedulers
+        # also validate the shapes of d_alpha_t and d_sigma_t here.
+        alpha_t = expand_tensor_like(alpha_raw, x1)
+        sigma_t = expand_tensor_like(sigma_raw, x1)
+        if kind == "":
+            _ = expand_tensor_like(d_alpha_raw, x1)
+            _ = expand_tensor_like(d_sigma_raw, x1)
 
         def _can_inplace_sample() -> bool:
             # Evaluated only on masked branches so compile/grad paths pay zero
             # extra guard cost.
-            return not _needs_grad(
-                sigma_t, alpha_t, d_sigma_raw, d_alpha_raw, x0, x1
-            ) and _is_plain_eager(sigma_t, alpha_t, d_sigma_raw, d_alpha_raw, x0, x1)
+            return (
+                not _needs_grad(sigma_t, alpha_t, d_sigma_raw, d_alpha_raw, x0, x1)
+                and _is_plain_eager(sigma_t, alpha_t, d_sigma_raw, d_alpha_raw, x0, x1)
+                and _is_plain_tensor(sigma_t, alpha_t, d_sigma_raw, d_alpha_raw, x0, x1)
+            )
 
         def _can_sync_skip_subnormal() -> bool:
             # Eager CPU only: a host check that no row needs the subnormal recovery is
@@ -1199,6 +1209,7 @@ class AffineProbPath(ProbPath[PathSample]):
         if (
             not _needs_grad(sigma_t, alpha_t, x0, x1)
             and _is_plain_eager(sigma_t, alpha_t, x0, x1)
+            and _is_plain_tensor(sigma_t, alpha_t, x0, x1)
             and x0.dtype.is_floating_point
             and sigma_t.dtype == alpha_t.dtype == x0.dtype == x1.dtype
             and x0.shape == x1.shape
@@ -1209,12 +1220,13 @@ class AffineProbPath(ProbPath[PathSample]):
             x_t = sigma_t * x0 + alpha_t * x1
 
         if is_unit_slope:
-            # For Poly(1), d_alpha_t = 1 * t^0 tracks t in autograd, forward AD,
-            # and traced graphs replayed with differentiable t, so restrict the
-            # x1 - x0 shortcut to plain eager calls without time differentiation.
-            poly1_t_diff = kind == "poly" and (_needs_grad(t) or not _is_plain_eager(t))
+            # For Poly(1), d_alpha_t = 1 * t^0 tracks t in autograd and forward AD, so
+            # restrict the x1 - x0 shortcut to calls without time differentiation. Traced
+            # graphs keep main's expression: they may be replayed with other dtypes.
+            poly1_t_diff = kind == "poly" and _needs_grad(t)
             if (
                 not poly1_t_diff
+                and _is_plain_eager(t, x0, x1)
                 and alpha_raw.dtype.is_floating_point
                 and x0.dtype.is_floating_point
                 and x0.dtype == x1.dtype
@@ -1245,15 +1257,12 @@ class AffineProbPath(ProbPath[PathSample]):
                 and math.sqrt(0.5 * sched.beta_max) < torch.finfo(t.dtype).max
             )
         ):
-            if torch.is_grad_enabled() or torch.jit.is_tracing():
-                d_alpha_t = expand_tensor_like(d_alpha_raw, x1)
-                d_sigma_t = expand_tensor_like(d_sigma_raw, x1)
-            else:
-                d_alpha_t = d_alpha_raw.reshape(-1, *trailing_ones)
-                d_sigma_t = d_sigma_raw.reshape(-1, *trailing_ones)
+            d_alpha_t = expand_tensor_like(d_alpha_raw, x1)
+            d_sigma_t = expand_tensor_like(d_sigma_raw, x1)
             if (
                 not _needs_grad(d_sigma_t, d_alpha_t, x0, x1)
                 and _is_plain_eager(d_sigma_t, d_alpha_t, x0, x1)
+                and _is_plain_tensor(d_sigma_t, d_alpha_t, x0, x1)
                 and x0.dtype.is_floating_point
                 and d_sigma_t.dtype == d_alpha_t.dtype == x0.dtype == x1.dtype
                 and x0.shape == x1.shape
@@ -1352,7 +1361,9 @@ class AffineProbPath(ProbPath[PathSample]):
                             safe_da_w * x1_w - safe_da_w * x0_w,
                             finite_dx_w,
                         )
-                if _poly_sub1_can_overflow_da(n_poly, work_dt):
+                if _poly_sub1_can_overflow_da(n_poly, work_dt) or not _is_plain_eager(
+                    x0, x1, t
+                ):
                     finite_dx_w, is_sing = _poly_scaled_subnormal_dx(
                         t_w,
                         diff_w,
@@ -1426,8 +1437,9 @@ class AffineProbPath(ProbPath[PathSample]):
                             safe_ds * x0_ov + safe_da * x1_ov,
                             safe_da * safe_diff,
                         )
-                    if t.dtype.is_floating_point and _poly_sub1_can_overflow_da(
-                        n_poly, t_r_p.dtype
+                    if t.dtype.is_floating_point and (
+                        _poly_sub1_can_overflow_da(n_poly, t_r_p.dtype)
+                        or not _is_plain_eager(x0, x1, t)
                     ):
                         finite_dx, is_sing = _poly_scaled_subnormal_dx(
                             t_r_p,
@@ -1446,19 +1458,16 @@ class AffineProbPath(ProbPath[PathSample]):
                     and dx_promo.is_floating_point
                     and _can_inplace_sample()
                 ):
-                    # Direct no-grad eager path: (+inf) * diff_x already yields +inf/-inf/NaN
-                    # on singular t == 0 rows; only exact x1 == x0 finite (diff_x == 0) needs
-                    # masking to 0.0, avoiding four full-size inf/nan/zero allocations.
+                    # Direct no-grad eager path: evaluate da * diff_x for all rows; singular
+                    # rows then take main's inf_dx (from x1/x0 comparisons, not diff_x, so
+                    # flush-to-zero of a subnormal diff_x cannot change them).
                     dx_direct = da_r_p * diff_x
                     ov_diff = diff_x.isinf()
                     ov_diff.bitwise_and_(da_r_p < 1.0)
                     need_subnorm = _poly_sub1_can_overflow_da(n_poly, t_r_p.dtype)
                     is_cpu = diff_x.device.type == "cpu"
-                    m_s: Optional[Tensor] = None
-                    if not is_cpu:
-                        m_s = diff_x == 0
-                        if not need_subnorm:
-                            del diff_x
+                    if not is_cpu and not need_subnorm:
+                        del diff_x
                     if (not is_cpu) or bool(ov_diff.any()):
                         safe_da = torch.where(is_sing, 0.0, da_r_p)
                         if x0_f.shape == x1_f.shape:
@@ -1478,13 +1487,11 @@ class AffineProbPath(ProbPath[PathSample]):
                             n_poly,
                             allow_cpu_skip=is_cpu,
                         )
-                    if (not is_cpu) or bool(is_sing.any()):
-                        if m_s is None:
-                            m_s = diff_x == 0
-                        m_s.bitwise_and_(is_sing)
-                        dx_direct.masked_fill_(m_s, 0.0)
-                    dx_t = dx_direct
-                    direct_dx_done = True
+                    finite_dx = dx_direct
+                    if is_cpu and not bool(is_sing.any()):
+                        # No singular row: where(is_sing, inf_dx, finite_dx) is finite_dx.
+                        dx_t = dx_direct
+                        direct_dx_done = True
                 else:
                     safe_da = torch.where(is_sing, torch.zeros_like(da_r_p), da_r_p)
                     safe_ds = -safe_da
@@ -1493,8 +1500,9 @@ class AffineProbPath(ProbPath[PathSample]):
                     finite_dx = torch.where(
                         ov_diff, safe_ds * x0_f + safe_da * x1_f, finite_dx
                     )
-                    if t.dtype.is_floating_point and _poly_sub1_can_overflow_da(
-                        n_poly, t_r_p.dtype
+                    if t.dtype.is_floating_point and (
+                        _poly_sub1_can_overflow_da(n_poly, t_r_p.dtype)
+                        or not _is_plain_eager(x0, x1, t)
                     ):
                         finite_dx, is_sing = _poly_scaled_subnormal_dx(
                             t_r_p,
@@ -1509,7 +1517,7 @@ class AffineProbPath(ProbPath[PathSample]):
                         )
             if not direct_dx_done:
                 inf_pos = finite_dx.new_full((), float("inf"))
-                inf_neg = finite_dx.new_full((), float("-inf"))
+                inf_neg = -inf_pos
                 nan_val = finite_dx.new_full((), float("nan"))
                 zero_val = finite_dx.new_zeros(())
                 eq_fin = (x1 == x0) & torch.isfinite(x0)
@@ -1570,6 +1578,7 @@ class AffineProbPath(ProbPath[PathSample]):
                 else:
                     can_custom_fn = (
                         _is_plain_eager(x0, x1, ds_small, da_small)
+                        and _is_plain_tensor(x0, x1, ds_small, da_small)
                         and not x0.dtype.is_complex
                         and not x1.dtype.is_complex
                     )

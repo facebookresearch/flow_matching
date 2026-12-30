@@ -3353,7 +3353,17 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
             ) -> object:
                 kw = kwargs if isinstance(kwargs, dict) else {}
                 out = func(*args, **kw)  # type: ignore[operator]
-                if isinstance(out, torch.Tensor) and out.numel() == self.numel:
+                # Count only ops that produce new full-size data (skip views such as
+                # expand, which allocate nothing).
+                rets = getattr(getattr(func, "_schema", None), "returns", ())
+                is_view = any(
+                    r.alias_info is not None and not r.alias_info.is_write for r in rets
+                )
+                if (
+                    not is_view
+                    and isinstance(out, torch.Tensor)
+                    and out.numel() == self.numel
+                ):
                     self.count += 1
                 return out
 
@@ -3375,8 +3385,9 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
             x1_b = torch.linspace(1.5, -1.5, 16 * 32, device=dev).reshape(16, 32)
             t_b = torch.linspace(0.1, 0.9, 16, device=dev)
 
-            # 1. Deterministic full-size op-count budgets (CondOT: 4/6 ops vs 10 on main;
-            #    Poly(1) with non-diff t: 4/6 ops vs 10 on main; Poly(0.5): <= 8 CPU / <= 14 CUDA).
+            # 1. Deterministic full-size op-count budgets, views not counted (CondOT and
+            #    Poly(1) with non-diff t: 4 ops vs 6 on main; Poly(0.5) without t = 0 rows:
+            #    <= 8 CPU (main 23) / <= 23 CUDA (main 30; singular rows use main's where)).
             for sched_u in (CondOTScheduler(), PolynomialConvexScheduler(1.0)):
                 path_u = AffineProbPath(sched_u)
                 for grad_m in (False, True):
@@ -3389,15 +3400,15 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                         rec = _BigOps(x0_b.numel())
                         with rec:
                             path_u.sample(x0_g, x1_g, t_g)
-                        # 4 full-size compute ops + 2 expand views (vs 6 + 4 = 10 on main)
+                        # 4 full-size compute ops (vs 6 on main)
                         self.assertLessEqual(
-                            rec.count, 6, msg=f"{sched_u} grad=True dev={dev}"
+                            rec.count, 4, msg=f"{sched_u} grad=True dev={dev}"
                         )
                     else:
                         rec = _BigOps(x0_b.numel())
                         with torch.no_grad(), rec:
                             path_u.sample(x0_b, x1_b, t_b)
-                        # 4 full-size compute ops (vs 6 + 4 expand = 10 on main)
+                        # 4 full-size compute ops (vs 6 on main)
                         self.assertLessEqual(
                             rec.count, 4, msg=f"{sched_u} grad=False dev={dev}"
                         )
@@ -3407,7 +3418,7 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 rec_s = _BigOps(x0_b.numel())
                 with torch.no_grad(), rec_s:
                     path_s.sample(x0_b, x1_b, t_b)
-                cap = 8 if dev == "cpu" else 14
+                cap = 8 if dev == "cpu" else 23
                 self.assertLessEqual(
                     rec_s.count, cap, msg=f"Poly({n_sub}) dev={dev} count={rec_s.count}"
                 )
@@ -3838,6 +3849,151 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                             _ = AffineProbPath(sc_sy).sample(x0_b, x1_b, t_b)
                 finally:
                     torch.cuda.set_sync_debug_mode(0)
+
+    def test_sample_fast_paths_keep_main_semantics(self) -> None:
+        """Eager sample() fast paths keep main's results under FTZ, for subclasses, NaN bits and replays."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        class _NoInplace(torch.Tensor):
+            @classmethod
+            def __torch_function__(
+                cls,
+                func: object,
+                types: object,
+                args: tuple = (),
+                kwargs: object = None,
+            ) -> object:
+                name = getattr(func, "__name__", "")
+                if name.endswith("_") and not name.endswith("__"):
+                    raise RuntimeError(f"in-place op {name} forbidden")
+                kw = kwargs if isinstance(kwargs, dict) else {}
+                return super().__torch_function__(func, types, args, kw)  # type: ignore[misc]
+
+        class _PlainSub(torch.Tensor):
+            pass
+
+        int_view = {
+            torch.float16: torch.int16,
+            torch.float32: torch.int32,
+            torch.float64: torch.int64,
+        }
+
+        def _bits(z: torch.Tensor) -> torch.Tensor:
+            z = z.detach().as_subclass(torch.Tensor)
+            if z.dtype.is_complex:
+                z = torch.view_as_real(z)
+            return z.contiguous().view(int_view[z.dtype])
+
+        with self.subTest(part=1):
+            # 1. Flush-to-zero: x1 - x0 of two close normal numbers flushes to 0, but rows
+            #    with t = 0 must still give +inf / -inf from the order of the endpoints.
+            for dt_f in (torch.float32, torch.float64):
+                tiny = torch.finfo(dt_f).tiny
+                near = float(
+                    torch.tensor(tiny, dtype=dt_f) * (1 + torch.finfo(dt_f).eps)
+                )
+                x0_f = torch.tensor([[tiny, near]], dtype=dt_f)
+                x1_f = torch.tensor([[near, tiny]], dtype=dt_f)
+                if not torch.set_flush_denormal(True):
+                    break
+                try:
+                    with torch.no_grad():
+                        dx_f = (
+                            AffineProbPath(PolynomialConvexScheduler(0.5))
+                            .sample(x0_f, x1_f, torch.zeros(1, dtype=dt_f))
+                            .dx_t
+                        )
+                finally:
+                    torch.set_flush_denormal(False)
+                self.assertEqual(dx_f.tolist(), [[math.inf, -math.inf]])
+
+        with self.subTest(part=2):
+            # 2. A cotangent subclass that rejects in-place ops (VPScheduler VJP, t = 1 rows).
+            x0_v = torch.tensor([[0.5, -1.0], [2.0, 0.0]], dtype=torch.float64)
+            x1_v = torch.tensor(
+                [[1.5, 3.0], [-2.0, 1.0]], dtype=torch.float64, requires_grad=True
+            )
+            s_v = AffineProbPath(VPScheduler()).sample(
+                x0_v, x1_v, torch.tensor([1.0, 0.25], dtype=torch.float64)
+            )
+            cot_v = torch.ones_like(s_v.dx_t)
+            (g_plain,) = torch.autograd.grad(s_v.dx_t, x1_v, cot_v, retain_graph=True)
+            # A user-held grad_outputs tensor is never written to.
+            self.assertTrue(torch.equal(cot_v, torch.ones_like(cot_v)))
+            try:
+                (g_sub,) = torch.autograd.grad(
+                    s_v.dx_t,
+                    x1_v,
+                    torch.ones_like(s_v.dx_t).as_subclass(_NoInplace),
+                )
+            except RuntimeError as err:
+                self.fail(f"VJP with a cotangent subclass raised: {err}")
+            self.assertTrue(torch.equal(_bits(g_sub), _bits(g_plain)))
+
+        with self.subTest(part=3):
+            # 3. Tensor-subclass inputs with a differentiable t keep the plain-tensor values
+            #    (here 0.5 and float32 max, not 0.5 + 1 ulp and inf).
+            fmax32 = torch.finfo(torch.float32).max
+            x0_s = torch.tensor([[1.0, -fmax32]])
+            x1_s = torch.tensor([[2.0, fmax32]])
+            t_s = torch.tensor([1.0 - 2.0**-24])
+            path_s = AffineProbPath(PolynomialConvexScheduler(0.5))
+            ref_s = path_s.sample(x0_s, x1_s, t_s.clone().requires_grad_(True)).dx_t
+            sub_s = path_s.sample(
+                x0_s.as_subclass(_PlainSub),
+                x1_s.as_subclass(_PlainSub),
+                t_s.clone().as_subclass(_PlainSub).requires_grad_(True),
+            ).dx_t
+            self.assertTrue(torch.equal(_bits(sub_s), _bits(ref_s)))
+            self.assertEqual(ref_s.tolist(), [[0.5, fmax32]])
+
+        with self.subTest(part=4):
+            # 4. Complex t: the singular-row -inf keeps main's imaginary -0.0.
+            with torch.no_grad():
+                dx_c = (
+                    AffineProbPath(PolynomialConvexScheduler(0.5))
+                    .sample(
+                        torch.tensor([[2.0]], dtype=torch.float64),
+                        torch.tensor([[1.0]], dtype=torch.float64),
+                        torch.zeros(1, dtype=torch.complex128),
+                    )
+                    .dx_t
+                )
+            self.assertEqual(dx_c.real.item(), -math.inf)
+            self.assertLess(math.copysign(1.0, dx_c.imag.item()), 0.0)
+
+        with self.subTest(part=5):
+            # 5. NaN bits of no-grad results equal the grad path for float16 t, float32 x.
+            t_h = torch.tensor([math.nan, 0.5], dtype=torch.float16)
+            x0_h = torch.ones(2, 8)
+            x1_h = torch.full((2, 8), 2.0)
+            for sc_h in (
+                CondOTScheduler(),
+                PolynomialConvexScheduler(0.5),
+                CosineScheduler(),
+            ):
+                with torch.no_grad():
+                    s_ng = AffineProbPath(sc_h).sample(x0_h, x1_h, t_h)
+                s_gr = AffineProbPath(sc_h).sample(
+                    x0_h, x1_h.clone().requires_grad_(True), t_h
+                )
+                self.assertTrue(torch.equal(_bits(s_ng.x_t), _bits(s_gr.x_t)))
+                self.assertTrue(torch.equal(_bits(s_ng.dx_t), _bits(s_gr.dx_t)))
+
+        with self.subTest(part=6):
+            # 6. A graph traced with float32 inputs keeps main's dtype promotion on replay.
+            path_r = AffineProbPath(CondOTScheduler())
+            with torch.no_grad():
+                gm_r = make_fx(lambda a, b, c: path_r.sample(a, b, c).dx_t)(
+                    torch.ones(1, 1), torch.ones(1, 1), torch.full((1,), 0.5)
+                )
+                v_r = gm_r(
+                    torch.tensor([[-40000.0]], dtype=torch.float16),
+                    torch.tensor([[40000.0]], dtype=torch.float16),
+                    torch.tensor([0.5]),
+                )
+            self.assertEqual(v_r.dtype, torch.float32)
+            self.assertEqual(v_r.item(), 80000.0)
 
 
 if __name__ == "__main__":
