@@ -169,7 +169,12 @@ def scoped_sys_path(
                         mod, abs_dir
                     )
                 except BaseException as exc:
-                    if scan_exc is None:
+                    # Keep scanning so every scoped module is removed; re-raise the
+                    # first error, but never drop a KeyboardInterrupt or SystemExit.
+                    if scan_exc is None or (
+                        isinstance(scan_exc, Exception)
+                        and not isinstance(exc, Exception)
+                    ):
                         scan_exc = exc
                     continue
                 if matched:
@@ -213,7 +218,15 @@ def scoped_sys_path(
 
     try:
         yield
-    finally:
+    except BaseException as body_exc:
+        try:
+            _restore()
+        except Exception as restore_exc:
+            # Report the scope body's own error (e.g. a test assertion); keep the
+            # exit-scan error as its cause.
+            raise body_exc from restore_exc
+        raise
+    else:
         _restore()
 
 

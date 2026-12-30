@@ -200,6 +200,62 @@ class TestExampleTestUtils(unittest.TestCase):
             finally:
                 sys.path[:] = saved_path
 
+    def test_exit_scan_does_not_drop_a_later_keyboard_interrupt(self) -> None:
+        class _FailingPath:
+            def __init__(self, exc: BaseException) -> None:
+                self.exc = exc
+
+            def __iter__(self) -> Any:
+                raise self.exc
+
+        first = "_test_example_utils_scan_error"
+        second = "_test_example_utils_scan_interrupt"
+        self._save_and_pop(first, second, "models", "models.nn")
+        path_before = list(sys.path)
+        try:
+            with scoped_sys_path(IMAGE_DIR, ("models",)):
+                # Scanned in insertion order: an error first, then an interrupt.
+                for name, exc in (
+                    (first, ValueError("unreadable __path__")),
+                    (second, KeyboardInterrupt()),
+                ):
+                    mod = types.ModuleType(name)
+                    setattr(mod, "__path__", _FailingPath(exc))
+                    sys.modules[name] = mod
+                sys.modules["models.nn"] = types.ModuleType("models.nn")
+        except BaseException as exc:  # the interrupt must not escape this test
+            raised: BaseException = exc
+        else:
+            self.fail("the exit scan swallowed both errors")
+        self.assertIsInstance(raised, KeyboardInterrupt)
+        self.assertEqual(sys.path, path_before)
+        self.assertNotIn("models.nn", sys.modules)
+
+    def test_exit_scan_error_does_not_replace_the_body_error(self) -> None:
+        class _FailingPath:
+            def __iter__(self) -> Any:
+                raise ValueError("unreadable __path__")
+
+        failing_name = "_test_example_utils_scan_error_after_body"
+        self._save_and_pop(failing_name, "models", "models.nn")
+        path_before = list(sys.path)
+        try:
+            with scoped_sys_path(IMAGE_DIR, ("models",)):
+                failing = types.ModuleType(failing_name)
+                setattr(failing, "__path__", _FailingPath())
+                sys.modules[failing_name] = failing
+                sys.modules["models.nn"] = types.ModuleType("models.nn")
+                raise AssertionError("body failure")
+        except AssertionError as exc:
+            self.assertEqual(str(exc), "body failure")
+            self.assertIsInstance(exc.__cause__, ValueError)
+        except Exception as exc:
+            self.fail(f"the exit scan error replaced the body error: {exc!r}")
+        else:
+            self.fail("the body error was swallowed")
+        self.assertEqual(sys.path, path_before)
+        self.assertNotIn("models.nn", sys.modules)
+
     def test_directory_scope_test_fixture_isolates_preloaded_regular_packages(
         self,
     ) -> None:
