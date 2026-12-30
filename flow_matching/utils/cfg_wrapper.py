@@ -4,11 +4,13 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import numbers
-from typing import Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 
 import torch
 from torch import nn, Tensor
+from torch.fx.experimental import proxy_tensor as _proxy_tensor
 
 from flow_matching.utils.manifolds.manifold import _is_compiling
 from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
@@ -19,6 +21,10 @@ _RESERVED_CFG_KEYS = frozenset(("x", "t", "guidance_scale"))
 _IS_BATCHED_TENSOR = getattr(
     getattr(torch._C, "_functorch", None), "is_batchedtensor", None
 )
+_JIT_IS_TRACING: Optional[Callable[[], bool]] = getattr(torch.jit, "is_tracing", None)
+_GET_PROXY_MODE: Optional[Callable[[], Any]] = getattr(
+    _proxy_tensor, "get_proxy_mode", None
+) or getattr(_proxy_tensor, "get_innermost_proxy_mode", None)
 
 
 def _is_finite_real(val: float) -> bool:
@@ -54,6 +60,67 @@ def _promote_cfg_dtype(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
     if d1 == torch.float64 or d2 == torch.float64:
         return torch.float64
     return torch.float32
+
+
+def _cpu_flushes_denormals() -> bool:
+    """Return True if the host CPU thread currently flushes subnormals to zero."""
+    return (2.0**-1022) * 0.5 == 0.0
+
+
+def _log_prob_floor(
+    in_dtype: torch.dtype, acc_dtype: torch.dtype
+) -> Tuple[float, float]:
+    """Return the smallest positive value of ``in_dtype`` and its natural log.
+
+    Non-floating ``in_dtype`` uses ``acc_dtype``. The log is computed in Python, so
+    it stays finite when CPU flush-to-zero would turn the subnormal value into 0.
+    """
+    finfo = torch.finfo(in_dtype if in_dtype.is_floating_point else acc_dtype)
+    floor = float(finfo.tiny) * float(finfo.eps)
+    return floor, math.log(float(finfo.tiny)) + math.log(float(finfo.eps))
+
+
+def _is_traced_for_replay() -> bool:
+    """Return True when this call is recorded into a graph that is replayed later.
+
+    ``torch.compile``, ``torch.jit.trace`` and ``make_fx`` (real, fake or symbolic,
+    with or without ``pre_dispatch``) record the branch taken here, so the recorded
+    graph must not depend on eager-only state: autograd flags, forward-AD tangents
+    or the CPU flush-to-zero mode.
+    """
+    if _is_compiling() or (_JIT_IS_TRACING is not None and _JIT_IS_TRACING()):
+        return True
+    if _GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None:
+        return True
+    # Pre-dispatch make_fx tracing on PyTorch 2.1-2.4 keeps its proxy mode off the
+    # regular mode stack; its dispatch key is in the thread-local include set.
+    # The PyTorch 2.1 type stubs do not declare DispatchKey.PreDispatch.
+    pre_dispatch_key = getattr(torch._C.DispatchKey, "PreDispatch", None)
+    return pre_dispatch_key is not None and bool(
+        torch._C._dispatch_tls_is_dispatch_key_included(pre_dispatch_key)
+    )
+
+
+def _needs_log_prob_subnormal_detach(uc: Tensor, uu: Tensor) -> bool:
+    """Return True when reverse- or forward-mode AD may differentiate through ``log``."""
+    if uc.requires_grad or uu.requires_grad:
+        return True
+    if _is_traced_for_replay():
+        # Recorded graphs are replayed later, possibly under autograd or forward AD
+        # (also inside torch.no_grad()): keep the detach (Inductor fuses it).
+        return True
+    # Check functorch wrappers BEFORE unpack_dual: jvp(vmap(...)) passes a
+    # BatchedTensor for which aten::_unpack_dual has no batching rule.
+    if torch._C._functorch.is_functorch_wrapped_tensor(
+        uc
+    ) or torch._C._functorch.is_functorch_wrapped_tensor(uu):
+        return True
+    return (
+        torch.autograd.forward_ad.unpack_dual(uc).tangent  # type: ignore[no-untyped-call]
+        is not None
+        or torch.autograd.forward_ad.unpack_dual(uu).tangent  # type: ignore[no-untyped-call]
+        is not None
+    )
 
 
 def _blend_cfg(
@@ -97,16 +164,41 @@ def _blend_cfg(
         pref_has_pos = (~pref_zero).any(dim=-1, keepdim=True)
         mask_zero = torch.where(pref_has_pos, pref_zero, both_zero & union_has_pos)
         tiny = float(torch.finfo(acc_dtype).tiny)
-        tiny_t = uc.new_full((), tiny)
-        # (u <= 0.0) is False for NaN so NaNs propagate; valid positive subnormals
-        # keep exact log values while exact zeros keep a bounded finite placeholder
-        # so float32 softmax underflowed tail tokens never hijack guided mass.
-        log_c = torch.log(torch.where(uc <= 0.0, tiny_t, uc))
-        log_u = torch.log(torch.where(uu <= 0.0, tiny_t, uu))
-        # Detach subnormal log entries (< finfo.tiny) so 1/p does not overflow fp32
-        # backward into NaN while keeping forward outputs bitwise identical.
-        log_c = torch.where(uc >= tiny, log_c, log_c.detach())
-        log_u = torch.where(uu >= tiny, log_u, log_u.detach())
+        # Clamp at the smallest positive value of each input dtype: every positive
+        # (including subnormal) probability keeps its exact log, NaNs propagate,
+        # and an exact zero (an underflowed value, e.g. float16 softmax < 2^-25)
+        # never ranks above a positive entry or hijacks guided mass (FTZ-safe).
+        # The tensor ops stay in this frame: torch.compile would compile a helper
+        # on its own after a forward-AD graph break and reuse it for dual inputs.
+        floor_c, log_floor_c = _log_prob_floor(u_cond.dtype, acc_dtype)
+        floor_u, log_floor_u = _log_prob_floor(u_uncond.dtype, acc_dtype)
+        # CPU flush-to-zero turns a subnormal floor into 0.0; recorded graphs may be
+        # replayed in that mode, so they use the log-space placeholder.
+        ftz_safe = uc.device.type == "cpu" and (
+            _is_traced_for_replay() or _cpu_flushes_denormals()
+        )
+        if ftz_safe and floor_c < tiny:
+            zc = uc <= 0.0
+            log_c = torch.where(
+                zc,
+                uc.new_full((), log_floor_c),
+                torch.log(torch.where(zc, uc.new_ones(()), uc)),
+            )
+        else:
+            log_c = torch.log(uc.clamp_min(floor_c))
+        if ftz_safe and floor_u < tiny:
+            zu = uu <= 0.0
+            log_u = torch.where(
+                zu,
+                uu.new_full((), log_floor_u),
+                torch.log(torch.where(zu, uu.new_ones(()), uu)),
+            )
+        else:
+            log_u = torch.log(uu.clamp_min(floor_u))
+        if _needs_log_prob_subnormal_detach(uc, uu):
+            # 1 / p overflows float32 backward/forward AD below finfo.tiny.
+            log_c = torch.where(uc >= tiny, log_c, log_c.detach())
+            log_u = torch.where(uu >= tiny, log_u, log_u.detach())
         guided_logits = log_u + scale * (log_c - log_u)
         guided_logits = torch.where(
             mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
@@ -269,12 +361,14 @@ class CFGModelWrapper(ModelWrapper):
             Defaults to ``True``.
         mode (str): Guidance combination mode: ``"linear"`` (for continuous
             velocities or logits) or ``"log_prob"`` (for discrete probability
-            posteriors on the simplex). For ``"log_prob"`` on subnormal
-            ``float32`` probabilities (e.g. ``softmax(-100)``), intermediate
-            probability derivatives ``1 / p`` exceed ``float32`` range; callers
-            needing gradients in that regime should return ``float64``
-            probabilities from the model or apply ``"linear"`` guidance directly
-            to logits. Defaults to ``"linear"``.
+            posteriors on the simplex). For ``"log_prob"``, pass probabilities
+            in the dtype they were computed in so exact zeros clamp at that
+            dtype's underflow floor; probabilities below
+            ``torch.finfo(torch.float32).tiny`` (for example ``softmax(-100)``)
+            contribute no gradient because ``1 / p`` overflows ``float32``—
+            return ``float64`` probabilities from the model or apply
+            ``"linear"`` guidance to logits when those gradients matter.
+            Defaults to ``"linear"``.
         batched_extras (Optional[Sequence[str]]): Optional names of unreplaced
             non-scalar tensor extras whose leading dimension ``0`` is batch-aligned
             and safe to concatenate along dimension ``0`` when ``batched=True``.
@@ -392,9 +486,10 @@ class CFGModelWrapper(ModelWrapper):
                 self.register_buffer(bname, node.detach().clone(), persistent=False)
                 return _BufferRef(bname)
             if isinstance(node, dict):
-                # Register leaf buffers in canonical sorted-key order so
-                # state_dict() / load_state_dict() stay insertion-order
-                # independent, then rebuild the template in caller order.
+                # Register leaf buffers in canonical sorted-key order so DDP
+                # non-persistent buffer broadcast slots stay identical across
+                # ranks regardless of dict insertion order, then rebuild the
+                # template in caller order.
                 refs: Dict[Any, Any] = {}
                 for dk in sorted(node.keys(), key=lambda x: (type(x).__name__, str(x))):
                     refs[dk] = _reg_leaf(node[dk])
@@ -426,6 +521,21 @@ class CFGModelWrapper(ModelWrapper):
                     self._uncond_nested_templates[key] = self._register_nested_uncond(
                         key, val
                     )
+
+    def extra_repr(self) -> str:
+        """Return a concise summary of the CFG wrapper configuration."""
+        parts = [
+            f"guidance_scale={self.guidance_scale}",
+            f"mode={self.mode!r}",
+        ]
+        if self.guidance_interval != (0.0, 1.0):
+            parts.append(f"guidance_interval={self.guidance_interval}")
+        if not self.batched:
+            parts.append("batched=False")
+        parts.append(f"uncond_keys={tuple(self.uncond_kwargs.keys())}")
+        if self._batched_extras:
+            parts.append(f"batched_extras={tuple(sorted(self._batched_extras))}")
+        return ", ".join(parts)
 
     @property
     def uncond_kwargs(self) -> Dict[str, Any]:

@@ -247,6 +247,56 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
                 self.assertTrue(torch.equal(runs[0][0], runs[1][0]))
                 self.assertTrue(torch.equal(runs[0][1], runs[1][1]))
 
+    def test_default_path_does_not_rescale_extreme_rows(self) -> None:
+        # rescale is opt-in: without it, categorical() delegates directly to
+        # torch.multinomial even on extreme unnormalized rows ([4e37] * 4).
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            fork_devs = [torch.cuda.current_device()] if dev == "cuda" else []
+            with self.subTest(device=dev):
+                w = torch.full((4096, 4), 4e37, device=dev)
+                runs = []
+                for use_ref in (True, False):
+                    with torch.random.fork_rng(devices=fork_devs):
+                        if dev == "cuda":
+                            torch.cuda.manual_seed(5)
+                        else:
+                            torch.default_generator.manual_seed(5)
+                        if use_ref:
+                            runs.append(
+                                torch.multinomial(w, 1, replacement=True).squeeze(-1)
+                            )
+                        else:
+                            runs.append(categorical(w))
+                self.assertTrue(torch.equal(runs[0], runs[1]))
+
+    def test_cpu_float16_is_sampled_in_float32_and_cuda_float16_is_not_copied(
+        self,
+    ) -> None:
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _MultinomialDtypeSpy(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dtypes: list[torch.dtype] = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                if func.overloadpacket is torch.ops.aten.multinomial:
+                    self.dtypes.append(args[0].dtype)
+                return func(*args, **(kwargs or {}))
+
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            fork_devs = [torch.cuda.current_device()] if dev == "cuda" else []
+            with self.subTest(device=dev):
+                p = torch.full((2, 4), 0.25, dtype=torch.float16, device=dev)
+                with torch.random.fork_rng(
+                    devices=fork_devs
+                ), _MultinomialDtypeSpy() as spy:
+                    categorical(p)
+                expected = torch.float32 if dev == "cpu" else torch.float16
+                self.assertEqual(spy.dtypes, [expected])
+
 
 if __name__ == "__main__":
     unittest.main()
