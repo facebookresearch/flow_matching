@@ -8,7 +8,7 @@ import copy
 import math
 import pickle
 import unittest
-from typing import Callable, cast
+from typing import Any, Callable, cast
 
 import torch
 
@@ -2149,9 +2149,21 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
             sys.float_info.max,
             -sys.float_info.max,
             Fraction(1, 3),
+            torch.tensor(1.5),
+            torch.tensor(-65504.0, dtype=torch.float16),
         ):
             self.assertTrue(_is_finite_real(finite_val))
-        for nonfinite_val in (float("inf"), float("-inf"), float("nan")):
+        # 0-D tensors narrower than float64 round _FLOAT_MAX to inf, so
+        # abs(val) <= _FLOAT_MAX alone would accept their +-inf.
+        for nonfinite_val in (
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            torch.tensor(float("inf")),
+            torch.tensor(float("-inf"), dtype=torch.float16),
+            torch.tensor(float("inf"), dtype=torch.bfloat16),
+            torch.tensor(float("nan")),
+        ):
             self.assertFalse(_is_finite_real(nonfinite_val))
 
         torch_ver = tuple(
@@ -2165,9 +2177,9 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
             from torch._dynamo.source import LocalSource
             from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 
-            env = ShapeEnv()
+            env: Any = ShapeEnv()
 
-            def _make_symfloat(val: float, name: str) -> torch.SymFloat:
+            def _make_symfloat(val: float, name: str) -> Any:
                 src = LocalSource(name)
                 sym = env.create_unspecified_symbol(
                     val, src, dynamic_dim=DimDynamic.DYNAMIC
