@@ -1531,7 +1531,7 @@ class TestTextSecurityOvernight(unittest.TestCase):
             return mod
 
         stub_mods: dict[str, Any] = {}
-        for pkg in ("datasets", "transformers", "einops", "wandb"):
+        for pkg in ("datasets", "transformers", "einops", "wandb", "tqdm"):
             if importlib.util.find_spec(pkg) is None:
                 stub_mods[pkg] = _mk(pkg, is_pkg=pkg == "transformers")
         if "datasets" in stub_mods:
@@ -1549,6 +1549,8 @@ class TestTextSecurityOvernight(unittest.TestCase):
         if "einops" in stub_mods:
             setattr(stub_mods["einops"], "rearrange", lambda x, *a, **k: x)
             setattr(stub_mods["einops"], "repeat", lambda x, *a, **k: x)
+        if "tqdm" in stub_mods:
+            setattr(stub_mods["tqdm"], "tqdm", lambda it=None, *a, **k: it)
 
         saved_mods = {name: sys.modules.get(name) for name in stub_mods}
         root_logger = logging.getLogger()
