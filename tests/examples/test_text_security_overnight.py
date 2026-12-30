@@ -86,22 +86,25 @@ class TestTextSecurityOvernight(unittest.TestCase):
                 )
 
             # 2. Strict O(N) runtime on pathological unclosed `${` and brace/colon runs.
+            # Measure only this thread's CPU time so unrelated PyTorch/CUDA/OpenMP worker
+            # threads in the pytest process do not inflate the elapsed reading.
+            cpu_clock = getattr(time, "thread_time", time.process_time)
             for pathological_ok in (
                 "${" * 20000,
                 "{" * 20000 + ":" * 20000 + "${a}",
             ):
-                t0 = time.process_time()
+                t0 = cpu_clock()
                 cv_mod.validate_no_unsafe_resolvers({"x": pathological_ok})
-                self.assertLess(time.process_time() - t0, 1.0)
+                self.assertLess(cpu_clock() - t0, 1.0)
 
             for pathological_bad in (
                 "${" * 20000 + "oc.env:SECRET",
                 "${" + "{" * 10000 + ":" * 10000,
             ):
-                t1 = time.process_time()
+                t1 = cpu_clock()
                 with self.assertRaises(ValueError):
                     cv_mod.validate_no_unsafe_resolvers({"x": pathological_bad})
-                self.assertLess(time.process_time() - t1, 1.0)
+                self.assertLess(cpu_clock() - t1, 1.0)
 
             # Nested & unclosed resolver checks remain enforced.
             for bad_val in (
@@ -325,6 +328,23 @@ class TestTextSecurityOvernight(unittest.TestCase):
                 self.assertFalse((log_dir_race / "wandb_run.id").is_symlink())
                 wandb_uploads.clear()
 
+                # 4d. The O_NONBLOCK of the FIFO-safe open is cleared before reading.
+                if hasattr(os, "O_NONBLOCK"):
+                    plain_id = pathlib.Path(tmpdir) / "plain_run.id"
+                    plain_id.write_text("run_plain_7", encoding="utf-8")
+                    blocking_seen: list[bool] = []
+                    real_fdopen = os.fdopen
+
+                    def _spy_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+                        blocking_seen.append(os.get_blocking(fd))
+                        return real_fdopen(fd, *args, **kwargs)
+
+                    with patch.object(os, "fdopen", _spy_fdopen):
+                        self.assertEqual(
+                            log_mod._read_regular_text_nofollow(plain_id), "run_plain_7"
+                        )
+                    self.assertEqual(blocking_seen, [True])
+
                 # 5. Legitimate W&B run writes wandb_run.id atomically and uploads clean cfg.
                 log_dir_ok = pathlib.Path(tmpdir) / "run_ok"
                 log_dir_ok.mkdir()
@@ -458,6 +478,165 @@ class TestTextSecurityOvernight(unittest.TestCase):
             self.assertNotIn("SNAP_SECRET_XYZ", str(fresh_ctx.exception))
             self.assertFalse((fresh_out / "checkpoints").exists())
 
+            # A relative load_dir is resolved against Hydra's launch cwd
+            # (hydra.job.chdir=true moves the process into the new output dir).
+            launch_cwd = pathlib.Path(tmpdir) / "launch_cwd"
+            rel_run = "rel_saved_run_7f3c"
+            (launch_cwd / rel_run / "checkpoints").mkdir(parents=True)
+            self.assertFalse(os.path.exists(rel_run))
+            seen_load_dirs: list[str] = []
+
+            class _StopAfterResolve(Exception):
+                pass
+
+            def _record_resume(cfg: Any, task_overrides: Any = None) -> Any:
+                seen_load_dirs.append(str(cfg.load_dir))
+                raise _StopAfterResolve()
+
+            chdir_out = pathlib.Path(tmpdir) / "chdir_out"
+
+            def _resume_load_dir(load_dir: str) -> str:
+                fake_chdir_hydra = types.SimpleNamespace(
+                    mode=rt_mod.RunMode.RUN,
+                    run=types.SimpleNamespace(dir=str(chdir_out)),
+                    runtime=types.SimpleNamespace(
+                        output_dir=str(chdir_out), cwd=str(launch_cwd)
+                    ),
+                    overrides=types.SimpleNamespace(task=[f"+load_dir={load_dir}"]),
+                )
+                seen_load_dirs.clear()
+                with (
+                    patch.object(
+                        rt_mod.HydraConfig, "get", return_value=fake_chdir_hydra
+                    ),
+                    patch.object(rt_mod, "resolve_resume_config", _record_resume),
+                    self.assertRaises(_StopAfterResolve),
+                ):
+                    rt_mod._run_with_cfg(
+                        OmegaConf.create(
+                            {"load_dir": load_dir, "logging": {"enable_wandb": False}}
+                        )
+                    )
+                self.assertEqual(len(seen_load_dirs), 1)
+                return seen_load_dirs[0]
+
+            self.assertEqual(_resume_load_dir(rel_run), str(launch_cwd / rel_run))
+            self.assertEqual(
+                _resume_load_dir(f"./{rel_run}"), str(launch_cwd / rel_run)
+            )
+            abs_run = f"{launch_cwd}/./{rel_run}"
+            self.assertEqual(_resume_load_dir(abs_run), abs_run)
+            # Inside the new output dir (hydra.job.chdir=true), a path that exists only
+            # there is kept; a missing path and a path present in both places resolve
+            # against the launch cwd.
+            job_cwd = pathlib.Path(tmpdir) / "job_cwd"
+            (job_cwd / "only_in_job_cwd").mkdir(parents=True)
+            (job_cwd / rel_run).mkdir()
+            prev_cwd = os.getcwd()
+            os.chdir(job_cwd)
+            try:
+                self.assertEqual(_resume_load_dir("only_in_job_cwd"), "only_in_job_cwd")
+                self.assertEqual(
+                    _resume_load_dir("missing_run"), str(launch_cwd / "missing_run")
+                )
+                self.assertEqual(_resume_load_dir(rel_run), str(launch_cwd / rel_run))
+            finally:
+                os.chdir(prev_cwd)
+
+            # main() wraps hydra.output_subdir with ${oc.select:load_dir,null} so a
+            # same-dir relaunch from a legacy custom .pth does not overwrite .hydra/config.yaml.
+            legacy_out = pathlib.Path(tmpdir) / "legacy_custom_ckpt_run"
+            (legacy_out / ".hydra").mkdir(parents=True)
+            (legacy_out / ".hydra" / "config.yaml").write_text(
+                "data:\n  train: wikitext103\n", encoding="utf-8"
+            )
+            custom_pth = legacy_out / "custom_step10.pth"
+            custom_pth.write_bytes(b"legacy")
+
+            composed_holder: list[Any] = []
+            legacy_hydra = {
+                "output_subdir": ".hydra",
+                "runtime": {"output_dir": str(legacy_out)},
+                "overrides": {"hydra": []},
+            }
+            # Composed configs, in call order: the legacy resume, then a fresh run.
+            composed_specs: list[dict[str, Any]] = [
+                {"load_dir": str(custom_pth), "hydra": legacy_hydra},
+                {"hydra": legacy_hydra},
+            ]
+
+            class _FakeHydra:
+                def compose_config(self, *args: Any, **kwargs: Any) -> Any:
+                    return OmegaConf.create(composed_specs.pop(0))
+
+            orig_fake_compose = _FakeHydra.compose_config
+
+            def _fake_cli_main() -> None:
+                c = _FakeHydra().compose_config()
+                raw_wrapped = c.hydra._get_node("output_subdir")._value()
+                resolved_sub = c.hydra.output_subdir
+                fresh = _FakeHydra().compose_config()
+                try:
+                    fresh_sub = fresh.hydra.output_subdir
+                except Exception as exc:
+                    fresh_sub = f"unresolvable: {exc!r}"
+                # A re-compose that already carries the wrapper (from the recorded
+                # hydra.output_subdir override) must not wrap it again.
+                composed_specs.append(
+                    {
+                        "load_dir": str(custom_pth),
+                        "hydra": {**legacy_hydra, "output_subdir": raw_wrapped},
+                    }
+                )
+                again = _FakeHydra().compose_config()
+                composed_holder.append(
+                    (
+                        raw_wrapped,
+                        resolved_sub,
+                        fresh_sub,
+                        again.hydra._get_node("output_subdir")._value(),
+                        OmegaConf.to_container(c.hydra.overrides.hydra, resolve=False),
+                    )
+                )
+
+            fake_internal = types.ModuleType("hydra._internal")
+            fake_internal_hydra = types.ModuleType("hydra._internal.hydra")
+            setattr(fake_internal_hydra, "Hydra", _FakeHydra)
+            setattr(fake_internal, "hydra", fake_internal_hydra)
+            prev_internal = {
+                k: sys.modules.get(k)
+                for k in ("hydra._internal", "hydra._internal.hydra")
+            }
+            sys.modules["hydra._internal"] = fake_internal
+            sys.modules["hydra._internal.hydra"] = fake_internal_hydra
+            prev_res_before = BaseContainer._resolvers.get("_fm_safe_output_subdir")
+            try:
+                with patch.object(rt_mod, "_cli_main", _fake_cli_main):
+                    rt_mod.main(cfg=None)
+            finally:
+                for k, prev in prev_internal.items():
+                    if prev is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = prev
+            self.assertEqual(len(composed_holder), 1)
+            raw_wrapped, resolved_sub, fresh_sub, rewrapped, h_ovs = composed_holder[0]
+            self.assertIn("${oc.select:load_dir,null}", raw_wrapped)
+            self.assertIsNone(resolved_sub)
+            self.assertEqual(fresh_sub, ".hydra")
+            self.assertEqual(rewrapped, raw_wrapped)
+            self.assertEqual(
+                [o for o in h_ovs if o.startswith("hydra.output_subdir=")],
+                [
+                    "hydra.output_subdir="
+                    + ckpt_mod._quote_hydra_single_override(raw_wrapped)
+                ],
+            )
+            self.assertIs(_FakeHydra.__dict__["compose_config"], orig_fake_compose)
+            self.assertIs(
+                BaseContainer._resolvers.get("_fm_safe_output_subdir"), prev_res_before
+            )
+
             # _resolve_hydra_output_dir prefers runtime.output_dir (safe under hydra.job.chdir=true).
             fake_hcfg = types.SimpleNamespace(
                 mode=rt_mod.RunMode.RUN,
@@ -507,6 +686,18 @@ class TestTextSecurityOvernight(unittest.TestCase):
             os.symlink(real_ckpt, sym_ckpt)
             with ckpt_mod._open_regular_checkpoint_readonly(sym_ckpt) as sym_fp:
                 self.assertEqual(sym_fp.read(), real_ckpt.read_bytes())
+                if hasattr(os, "O_NONBLOCK"):
+                    # The FIFO-safe open uses O_NONBLOCK; the returned reader must block.
+                    self.assertTrue(os.get_blocking(sym_fp.fileno()))
+
+            with patch.dict(
+                sys.modules, {"data": types.SimpleNamespace(DataState=object)}
+            ):
+                state_mod = importlib.import_module("logic.state")
+                with state_mod._open_regular_checkpoint_readonly(sym_ckpt) as st_fp:
+                    self.assertEqual(st_fp.read(), real_ckpt.read_bytes())
+                    if hasattr(os, "O_NONBLOCK"):
+                        self.assertTrue(os.get_blocking(st_fp.fileno()))
 
             class _TinyEvalModel(torch.nn.Module):
                 def __init__(self, config: Any, vocab_size: int, masked: bool) -> None:
@@ -572,6 +763,24 @@ class TestTextSecurityOvernight(unittest.TestCase):
                     }
                 )
                 self.assertIsNone(legacy_cfg.sub)
+                # Only a checkpoint of the output dir itself disables output_subdir.
+                other_run = pathlib.Path(tmpdir) / "other_run"
+                (other_run / "checkpoints").mkdir(parents=True)
+                (other_run / "checkpoints" / "checkpoint.pth").write_bytes(b"ckpt")
+                no_ckpt_run = pathlib.Path(tmpdir) / "no_ckpt_run"
+                for out_dir, resume_dir in (
+                    (pathlib.Path(tmpdir) / "new_out", other_run),
+                    (no_ckpt_run, no_ckpt_run),
+                ):
+                    with self.subTest(out_dir=out_dir.name):
+                        resume_cfg = OmegaConf.create(
+                            {
+                                "out_dir": str(out_dir),
+                                "load_dir": str(resume_dir),
+                                "sub": f'${{{resolver_name}:${{out_dir}},".hydra",${{oc.select:load_dir,null}}}}',
+                            }
+                        )
+                        self.assertEqual(resume_cfg.sub, ".hydra")
             finally:
                 if prev_resolver is None:
                     BaseContainer._resolvers.pop(resolver_name, None)

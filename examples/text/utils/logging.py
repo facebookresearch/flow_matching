@@ -13,11 +13,6 @@ from logging import Logger
 from pathlib import Path
 from typing import Any, Optional, Set, Union
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 import torch
 import wandb
 from omegaconf import OmegaConf
@@ -37,10 +32,8 @@ def _read_regular_text_nofollow(path: Path) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Expected regular file at {path}.")
-        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
-            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-            if cur_flags & os.O_NONBLOCK:
-                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+        if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         with os.fdopen(fd, "r", encoding="utf-8") as fp:
             fd = -1
             return fp.read()
