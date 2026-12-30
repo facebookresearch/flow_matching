@@ -31,9 +31,16 @@ class _ConstOneVel(ModelWrapper):
         return torch.ones_like(x)
 
 
+class NonProxyTorchDispatchMode(TorchDispatchMode):
+    def __torch_dispatch__(
+        self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+    ) -> Any:
+        return func(*args, **(kwargs or {}))
+
+
 class TestProxyModeHelper(unittest.TestCase):
     def test_single_canonical_helper_identity(self) -> None:
-        """utils.utils is the single source of truth for _is_compiling, _is_fake_tensor, and _has_active_proxy_mode."""
+        """path.path and solver.utils re-export the utils.utils helpers (same objects)."""
         self.assertIs(path_mod._is_compiling, utils_mod._is_compiling)
         self.assertIs(path_mod._is_fake_tensor, utils_mod._is_fake_tensor)
         self.assertIs(path_mod._has_active_proxy_mode, utils_mod._has_active_proxy_mode)
@@ -64,8 +71,8 @@ class TestProxyModeHelper(unittest.TestCase):
             torch._dynamo.reset()
         self.assertEqual(seen_compiling, [True])
 
-    def test_has_active_proxy_mode_and_riemannian_solver_guard(self) -> None:
-        """Unified helper tracks make_fx/disable_proxy_modes_tracing and fixes RiemannianODESolver proxy guards."""
+    def test_has_active_proxy_mode(self) -> None:
+        """Unified helper tracks make_fx modes and disable_proxy_modes_tracing()."""
         self.assertFalse(utils_mod._has_active_proxy_mode())
         disable_stops_pre_dispatch = hasattr(_pt, "get_proxy_mode") or hasattr(
             torch._ops, "_get_dispatch_mode_pre_dispatch"
@@ -94,27 +101,39 @@ class TestProxyModeHelper(unittest.TestCase):
 
         # Patching both get_proxy_mode and get_innermost_proxy_mode simulates
         # PyTorch fallback paths where only the dispatch-mode stack is checked:
-        # a custom mode whose name contains "ProxyTorchDispatchMode" must NOT
-        # suppress NaN time_grid validation in RiemannianODESolver.
-        class NonProxyTorchDispatchMode(TorchDispatchMode):
-            def __torch_dispatch__(
-                self, func: Any, types: Any, args: Any = (), kwargs: Any = None
-            ) -> Any:
-                return func(*args, **(kwargs or {}))
-
-        solver = RiemannianODESolver(
-            manifold=Euclidean(), velocity_model=_ConstOneVel()
-        )
-        x0 = torch.zeros((2, 3))
-        bad_grid = torch.tensor([0.0, float("nan")])
+        # a custom mode whose name contains "ProxyTorchDispatchMode" is not a proxy mode.
         with (
             mock.patch.object(_pt, "get_proxy_mode", None, create=True),
             mock.patch.object(_pt, "get_innermost_proxy_mode", None, create=True),
         ):
             with NonProxyTorchDispatchMode():
                 self.assertFalse(utils_mod._has_active_proxy_mode())
-                with self.assertRaises(ValueError):
-                    solver.sample(x_init=x0, step_size=None, time_grid=bad_grid)
+
+    def test_riemannian_solver_proxy_guards(self) -> None:
+        """RiemannianODESolver keeps its guards under pre_dispatch tracing and disable_proxy_modes_tracing().
+
+        Uses only the public solver API, so it fails by assertion on the parent
+        (PyTorch 2.1-2.4 replay, PyTorch 2.1.2 disable check, and the fallback
+        check on every version).
+        """
+        solver = RiemannianODESolver(
+            manifold=Euclidean(), velocity_model=_ConstOneVel()
+        )
+        x0 = torch.zeros((2, 3))
+        bad_grid = torch.tensor([0.0, float("nan")])
+
+        # Public-path replay under make_fx(..., tracing_mode="real", pre_dispatch=True):
+        # tracing a duplicate grid [0.0, 0.0, 1.0] must NOT bake skip_zero_steps_cpu
+        # into the graph when replayed on a non-duplicate grid [0.0, 0.5, 1.0]
+        # (integral of u=1 over [0, 1] is 1.0, not 0.5).
+        with torch.no_grad():
+            gm = make_fx(
+                lambda x, g: solver.sample(x_init=x, step_size=None, time_grid=g),
+                tracing_mode="real",
+                pre_dispatch=True,
+            )(x0, torch.tensor([0.0, 0.0, 1.0]))
+            out = gm(x0, torch.tensor([0.0, 0.5, 1.0]))
+        torch.testing.assert_close(out, torch.ones_like(x0), rtol=0.0, atol=1e-6)
 
         # Inside disable_proxy_modes_tracing() (pre_dispatch=False), NaN
         # time_grid validation in RiemannianODESolver must still raise ValueError
@@ -135,18 +154,15 @@ class TestProxyModeHelper(unittest.TestCase):
         )
         self.assertEqual(nan_raised, [True])
 
-        # Public-path replay under make_fx(..., tracing_mode="real", pre_dispatch=True):
-        # tracing a duplicate grid [0.0, 0.0, 1.0] must NOT bake skip_zero_steps_cpu
-        # into the graph when replayed on a non-duplicate grid [0.0, 0.5, 1.0]
-        # (integral of u=1 over [0, 1] is 1.0, not 0.5).
-        with torch.no_grad():
-            gm = make_fx(
-                lambda x, g: solver.sample(x_init=x, step_size=None, time_grid=g),
-                tracing_mode="real",
-                pre_dispatch=True,
-            )(x0, torch.tensor([0.0, 0.0, 1.0]))
-            out = gm(x0, torch.tensor([0.0, 0.5, 1.0]))
-        torch.testing.assert_close(out, torch.ones_like(x0), rtol=0.0, atol=1e-6)
+        # With only the dispatch-mode stack fallback, the spoofed name must NOT
+        # suppress NaN time_grid validation in RiemannianODESolver.
+        with (
+            mock.patch.object(_pt, "get_proxy_mode", None, create=True),
+            mock.patch.object(_pt, "get_innermost_proxy_mode", None, create=True),
+        ):
+            with NonProxyTorchDispatchMode():
+                with self.assertRaises(ValueError):
+                    solver.sample(x_init=x0, step_size=None, time_grid=bad_grid)
 
 
 if __name__ == "__main__":
