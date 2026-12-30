@@ -199,7 +199,24 @@ def _blend_cfg(
             # 1 / p overflows float32 backward/forward AD below finfo.tiny.
             log_c = torch.where(uc >= tiny, log_c, log_c.detach())
             log_u = torch.where(uu >= tiny, log_u, log_u.detach())
-        guided_logits = log_u + scale * (log_c - log_u)
+        diff = log_c - log_u
+        if abs(scale) > float(torch.finfo(acc_dtype).max) * 1e-4:
+            # Shift diff by its unmasked row extremum before scaling so
+            # scale * (diff - shift) <= 0 never overflows to +inf inside softmax.
+            if scale > 0.0:
+                shift_in = torch.where(
+                    mask_zero, diff.new_full((), float("-inf")), diff
+                )
+                shift = shift_in.amax(dim=-1, keepdim=True)
+            else:
+                shift_in = torch.where(mask_zero, diff.new_full((), float("inf")), diff)
+                shift = shift_in.amin(dim=-1, keepdim=True)
+            shift = torch.where(
+                torch.isfinite(shift), shift, shift.new_zeros(())
+            ).detach()
+            guided_logits = log_u + scale * (diff - shift)
+        else:
+            guided_logits = log_u + scale * diff
         guided_logits = torch.where(
             mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
         )
@@ -560,6 +577,7 @@ class CFGModelWrapper(ModelWrapper):
     def _try_batched_forward(
         self,
         x: Tensor,
+        x_uncond: Tensor,
         t: Tensor,
         extras: Dict[str, Any],
         uncond_extras: Dict[str, Any],
@@ -623,7 +641,7 @@ class CFGModelWrapper(ModelWrapper):
             else:
                 return None
 
-        x_cat = torch.cat((x, x), dim=0)
+        x_cat = torch.cat((x, x_uncond), dim=0)
         out_cat: Tensor = self.model(x=x_cat, t=t_cat, **cat_extras)
         return out_cat[:batch_size], out_cat[batch_size:]
 
@@ -689,9 +707,24 @@ class CFGModelWrapper(ModelWrapper):
             out_uncond: Tensor = self.model(x=x, t=t, **uncond_extras)
             return out_uncond
 
+        x_uncond = x
+        if not full_interval and _needs_log_prob_subnormal_detach(x, x):
+            # Detach outside-interval rows of x passed to the unconditional
+            # branch so NaN/singular unconditional Jacobians outside
+            # guidance_interval cannot leak into x.grad via WhereBackward.
+            t_x = t.to(device=x.device) if t.device != x.device else t
+            mask_x = (t_x >= t_min) & (t_x <= t_max)
+            while mask_x.ndim > x.ndim and mask_x.shape[-1] == 1:
+                mask_x = mask_x.squeeze(-1)
+            if mask_x.ndim <= x.ndim:
+                while mask_x.ndim < x.ndim:
+                    mask_x = mask_x.unsqueeze(-1)
+                if all(m == 1 or m == g for m, g in zip(mask_x.shape, x.shape)):
+                    x_uncond = torch.where(mask_x, x, x.detach())
+
         uncond_extras = self._build_uncond_extras(call_extras)
         batched_pair = (
-            self._try_batched_forward(x, t, call_extras, uncond_extras)
+            self._try_batched_forward(x, x_uncond, t, call_extras, uncond_extras)
             if self.batched
             else None
         )
@@ -699,7 +732,7 @@ class CFGModelWrapper(ModelWrapper):
             u_cond, u_uncond = batched_pair
         else:
             u_cond = self.model(x=x, t=t, **call_extras)
-            u_uncond = self.model(x=x, t=t, **uncond_extras)
+            u_uncond = self.model(x=x_uncond, t=t, **uncond_extras)
 
         if full_interval:
             if scale == 0.0:
@@ -724,8 +757,14 @@ class CFGModelWrapper(ModelWrapper):
                 f"Time tensor shape {tuple(t.shape)} cannot broadcast to output shape {tuple(u_cond.shape)}."
             )
         # Mask u_uncond outside guidance_interval BEFORE blending so singular
-        # unconditional predictions outside the interval never leak NaN gradients!
-        safe_uncond = torch.where(mask, u_uncond, torch.zeros_like(u_uncond))
+        # unconditional predictions outside the interval never leak NaN gradients
+        # or create artificial 0.0 log_prob entries.
+        fallback_uncond = (
+            torch.ones_like(u_uncond)
+            if self.mode == "log_prob"
+            else torch.zeros_like(u_uncond)
+        )
+        safe_uncond = torch.where(mask, u_uncond, fallback_uncond)
         if scale == 0.0:
             guided = safe_uncond.to(dtype=out_dtype)
         else:

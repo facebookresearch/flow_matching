@@ -1988,6 +1988,123 @@ class TestCFGModelWrapper(unittest.TestCase):
         if platform.machine().lower() in ("x86_64", "amd64"):
             self.assertIn("ftz True", res.stdout)
 
+    def test_log_prob_extreme_guidance_scale_and_interval_grad_isolation(
+        self,
+    ) -> None:
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+
+        class _SoftmaxAddModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                return (x + y).softmax(dim=-1)
+
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                # 1. Extreme |guidance_scale| in mode="log_prob" centers diff before
+                #    multiplying so softmax never sees (+inf) - (+inf) = NaN!
+                for dt, w_big in (
+                    (torch.float32, 1e37),
+                    (torch.float64, 1e306),
+                ):
+                    u_pos = torch.tensor([[1e-30, 1.0]], dtype=dt, device=dev)
+                    c_pos = torch.tensor(
+                        [[0.75, 0.25]], dtype=dt, device=dev, requires_grad=True
+                    )
+                    out_p = _blend_cfg(c_pos, u_pos, w_big, "log_prob")
+                    torch.testing.assert_close(
+                        out_p,
+                        torch.tensor([[1.0, 0.0]], dtype=dt, device=dev),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+                    (gc_p,) = torch.autograd.grad(out_p[0, 0], (c_pos,))
+                    self.assertTrue(torch.isfinite(gc_p).all().item())
+
+                    # Negative extreme scale: c has tiny mass on token 0, u has larger
+                    # mass -> -w * (log_c - log_u) pushes token 0 to 1.0 cleanly.
+                    out_n = _blend_cfg(u_pos, c_pos.detach(), -w_big, "log_prob")
+                    torch.testing.assert_close(
+                        out_n,
+                        torch.tensor([[1.0, 0.0]], dtype=dt, device=dev),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
+                    # Genuine NaN still propagates at extreme scale!
+                    c_nan = torch.tensor([[float("nan"), 0.5]], dtype=dt, device=dev)
+                    self.assertTrue(
+                        torch.isnan(_blend_cfg(c_nan, u_pos, w_big, "log_prob"))
+                        .all()
+                        .item()
+                    )
+
+                # 2. guidance_interval isolates x.grad and forward-AD tangents on
+                #    outside-interval rows even when the unconditional branch produces
+                #    NaN (both modes, batched=False and batched=True)!
+                yc = torch.tensor([[0.0, 1.0], [0.0, 1.0]], device=dev)
+                yu = torch.tensor(
+                    [[1.0, 0.0], [float("nan"), float("nan")]], device=dev
+                )
+                t_mix = torch.tensor([0.5, 0.9], device=dev)
+                m_sm = _SoftmaxAddModel()
+                x_ref = torch.zeros(2, 2, device=dev, requires_grad=True)
+                ref_out = m_sm(x_ref, t_mix, y=yc)
+                (ref_gx,) = torch.autograd.grad(ref_out[1, 0], (x_ref,))
+                for mode in ("linear", "log_prob"):
+                    for batched in (False, True):
+                        cfg = CFGModelWrapper(
+                            m_sm,
+                            uncond_kwargs={"y": yu},
+                            guidance_scale=2.0,
+                            guidance_interval=(0.2, 0.8),
+                            mode=mode,
+                            batched=batched,
+                        )
+                        x_in = torch.zeros(2, 2, device=dev, requires_grad=True)
+                        out = cfg(x_in, t_mix, y=yc)
+                        torch.testing.assert_close(
+                            out[1], ref_out[1].detach(), rtol=1e-6, atol=1e-6
+                        )
+                        (gx,) = torch.autograd.grad(out[1, 0], (x_in,))
+                        self.assertTrue(torch.isfinite(gx).all().item())
+                        torch.testing.assert_close(
+                            gx[1], ref_gx[1], rtol=1e-5, atol=1e-6
+                        )
+                        # Forward-mode AD (jvp) also keeps outside-interval tangent finite!
+                        dx = torch.tensor([[0.0, 0.0], [1.0, -1.0]], device=dev)
+                        jvp_out = torch.func.jvp(
+                            lambda xx: cfg(xx, t_mix, y=yc),
+                            (torch.zeros(2, 2, device=dev),),
+                            (dx,),
+                        )
+                        self.assertTrue(torch.isfinite(jvp_out[1][1]).all().item())
+
+        # Compiled fullgraph=True with guidance_interval keeps outside-row isolation!
+        try:
+            torch._dynamo.reset()
+            cfg_c = CFGModelWrapper(
+                _SoftmaxAddModel(),
+                uncond_kwargs={
+                    "y": torch.tensor([[1.0, 0.0], [float("nan"), float("nan")]])
+                },
+                guidance_scale=2.0,
+                guidance_interval=(0.2, 0.8),
+                mode="log_prob",
+                batched=True,
+            )
+            comp_cfg = torch.compile(
+                lambda xx, tt, yy: cfg_c(xx, tt, y=yy),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            x_c = torch.zeros(2, 2, requires_grad=True)
+            out_c = comp_cfg(
+                x_c, torch.tensor([0.5, 0.9]), torch.tensor([[0.0, 1.0], [0.0, 1.0]])
+            )
+            (gx_c,) = torch.autograd.grad(out_c[1, 0], (x_c,))
+            self.assertTrue(torch.isfinite(gx_c[1]).all().item())
+        finally:
+            torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()
