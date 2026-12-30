@@ -57,6 +57,9 @@ _PR_TEMPLATE_URLS = [
 _PR_TEMPLATE_SECTIONS = ("## Summary", "## Type of change", "## Testing")
 _GATE_PREFIXES = ("git ls-files ", "flake8 ", "pydoclint ", "ruff ", "mypy ")
 _COMMAND_PREFIXES = _GATE_PREFIXES + ("python ", "pytest ", "coverage ")
+_TEST_COMMANDS = ("python -m unittest discover tests -v", "pytest -q tests")
+# A plain release version (no pre-, post- or dev-release suffix).
+_PLAIN_VERSION = r"([0-9]+(?:\.[0-9]+)*)(?![0-9A-Za-z.+-])"
 
 # GitHub form schema for the element types used here (docs.github.com:
 # "Syntax for GitHub's form schema", "Common validation errors").
@@ -200,6 +203,10 @@ def _version(text: str, pattern: str) -> Tuple[int, ...]:
     return tuple(int(part) for part in match.group(1).split(".")) if match else ()
 
 
+def _padded(version: Tuple[int, ...], width: int) -> Tuple[int, ...]:
+    return version + (0,) * (width - len(version))
+
+
 def _floor_errors(form: Any, setup_text: str) -> List[str]:
     """Check the example environment against the floors in setup.py."""
     body = form.get("body", []) if isinstance(form, dict) else []
@@ -210,11 +217,17 @@ def _floor_errors(form: Any, setup_text: str) -> List[str]:
     )
     errors: List[str] = []
     for tool, floor_re, example_re in (
-        ("Python", r'REQUIRES_PYTHON = ">=([0-9.]+)"', r"Python: ([0-9.]+)"),
-        ("PyTorch", r'"torch>=([0-9.]+)"', r"PyTorch: ([0-9.]+)"),
+        ("Python", 'REQUIRES_PYTHON = ">=' + _PLAIN_VERSION + '"', "Python: "),
+        ("PyTorch", '"torch>=' + _PLAIN_VERSION + '"', "PyTorch: "),
     ):
-        floor, shown = _version(setup_text, floor_re), _version(example, example_re)
-        if not floor or not shown or shown < floor[: len(shown)]:
+        floor = _version(setup_text, floor_re)
+        shown = _version(example, example_re + _PLAIN_VERSION)
+        width = max(len(floor), len(shown))
+        if not floor:
+            errors.append(f"no plain {tool} floor found in setup.py")
+        elif not shown:
+            errors.append(f"{tool} example is missing or not a plain version")
+        elif _padded(shown, width) < _padded(floor, width):
             errors.append(f"{tool} example {shown} is below the setup.py floor {floor}")
     return errors
 
@@ -393,11 +406,11 @@ class TestCommunityTemplates(unittest.TestCase):
         for filename, contract in _FORM_CONTRACTS.items():
             with self.subTest(form=filename):
                 form = self._load_yaml(_ISSUE_TEMPLATE_DIR / filename)
+                if isinstance(form, dict):
+                    names.append(str(form.get("name", "")).strip().lower())
                 self.assertEqual(_form_errors(form, contract), [])
                 if ("textarea", "environment", True) in contract["fields"]:
                     self.assertEqual(_floor_errors(form, setup_text), [])
-                if isinstance(form, dict):
-                    names.append(str(form.get("name", "")).strip().lower())
         self.assertEqual(len(set(names)), len(_FORM_CONTRACTS), names)
         config = self._load_yaml(_ISSUE_TEMPLATE_DIR / "config.yml")
         self.assertEqual(_config_errors(config), [])
@@ -414,8 +427,10 @@ class TestCommunityTemplates(unittest.TestCase):
             self._read(_REPO_ROOT / "AGENTS.md"), workflows
         )
         self.assertGreaterEqual(len(gates), 5, gates)
+        self.assertLessEqual(set(_TEST_COMMANDS), ci_lines)
+        required = gates | set(_TEST_COMMANDS)
         self.assertEqual(
-            _pr_template_errors(self._read(_PR_TEMPLATE_PATH), ci_lines, gates), []
+            _pr_template_errors(self._read(_PR_TEMPLATE_PATH), ci_lines, required), []
         )
 
     def test_validators_accept_valid_and_reject_invalid_inputs(self) -> None:
@@ -432,6 +447,11 @@ class TestCommunityTemplates(unittest.TestCase):
             ("- Python: 3.9\n- PyTorch: 2.5.1", False),
             ("- Python: 3.12\n- PyTorch: 2.0.1", False),
             ("- Python: 3.12", False),
+            ("- Python: 3.10.0\n- PyTorch: 2.10", True),
+            ("- Python: 3.10\n- PyTorch: 2.1", False),
+            ("- Python: 3.10\n- PyTorch: 2.1.2rc1", False),
+            ("- Python: 3.10\n- PyTorch: 2.1.2.post1", False),
+            ("- Python: 3\n- PyTorch: 2.1.2", False),
         ):
             with self.subTest(environment=example):
                 env["attributes"] = {"placeholder": example}
@@ -457,8 +477,8 @@ class TestCommunityTemplates(unittest.TestCase):
                 errors = _config_errors(_mutated(good_config, path, value))
                 self.assertTrue(any(reason in err for err in errors), errors)
 
-        gates = {"flake8 flow_matching tests", "mypy tests/"}
-        ci_lines = gates | {"pytest -q tests"}
+        gates = {"flake8 flow_matching tests", "mypy tests/", "pytest -q tests"}
+        ci_lines = set(gates)
         good_pr = (
             "## Summary\n## Type of change\n## Testing\n"
             "`pytest -q tests`, `flake8 flow_matching tests`, `mypy tests/`\n"
@@ -475,6 +495,8 @@ class TestCommunityTemplates(unittest.TestCase):
             ),
             ("missing_gate", ", `mypy tests/`", "", "missing CI gate"),
             ("wrong_test_command", "`pytest -q tests`", "`pytest tests`", "not a CI"),
+            ("test_command_typo", "`pytest -q tests`", "`pytes -q tests`", "missing"),
+            ("no_test_command", "`pytest -q tests`, ", "", "missing CI gate"),
             ("http_link", "<https://code", "<http://code", "template URLs"),
             (
                 "extra_link",
