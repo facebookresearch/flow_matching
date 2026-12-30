@@ -4,7 +4,6 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-import sys
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Generic, Tuple, TypeVar
 
@@ -19,19 +18,13 @@ from flow_matching.path.scheduler.scheduler import (
     PolynomialConvexScheduler,
     VPScheduler,
 )
+from flow_matching.utils.utils import (  # noqa: F401
+    _has_active_proxy_mode as _has_active_proxy_mode,
+    _is_compiling as _is_compiling,
+    _is_fake_tensor as _is_fake_tensor,
+)
 
 PathSampleT = TypeVar("PathSampleT", PathSample, DiscretePathSample)
-
-_COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-
-
-def _is_compiling() -> bool:
-    """Return True when executing inside a ``torch.compile`` trace."""
-    if _COMPILER_IS_COMPILING is not None:
-        return bool(_COMPILER_IS_COMPILING())
-    if "torch._dynamo" not in sys.modules:
-        return False
-    return bool(torch._dynamo.is_compiling())
 
 
 def _guard_or_false(cond: Any) -> bool:
