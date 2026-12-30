@@ -55,6 +55,42 @@ def _check_imagenet_data_path(data_path: str) -> None:
 def _build_dataset(args: argparse.Namespace) -> torch.utils.data.Dataset:
     transform_train = data_transform.get_train_transform()
     if args.dataset == "imagenet":
+        if (
+            distributed_mode.is_dist_avail_and_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            world_size = torch.distributed.get_world_size()
+            img_ds: Optional[torch.utils.data.Dataset] = None
+            local_exc: Optional[Exception] = None
+            try:
+                _check_imagenet_data_path(args.data_path)
+                img_ds = datasets.ImageFolder(args.data_path, transform=transform_train)
+            except Exception as exc:
+                local_exc = exc
+            statuses: List[Optional[Tuple[Optional[str], Optional[int]]]] = [
+                None
+            ] * world_size
+            status: Tuple[Optional[str], Optional[int]] = (
+                (f"{type(local_exc).__name__}: {local_exc}", None)
+                if local_exc is not None
+                else (None, len(img_ds))  # type: ignore[arg-type]
+            )
+            torch.distributed.all_gather_object(statuses, status)
+            if local_exc is not None:
+                raise local_exc
+            for peer, peer_status in enumerate(statuses):
+                if peer_status is not None and peer_status[0] is not None:
+                    raise RuntimeError(
+                        f"Rank {peer} failed to load ImageNet dataset: {peer_status[0]}"
+                    )
+            lengths = [s[1] for s in statuses if s is not None]
+            if len(set(lengths)) != 1:
+                raise RuntimeError(
+                    f"Ranks loaded different ImageNet dataset sizes: {lengths}."
+                )
+            if img_ds is None:
+                raise RuntimeError("ImageNet dataset failed to initialize.")
+            return img_ds
         _check_imagenet_data_path(args.data_path)
         return datasets.ImageFolder(args.data_path, transform=transform_train)
     if args.dataset == "cifar10":
