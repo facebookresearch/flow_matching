@@ -598,7 +598,8 @@ def velocity_to_score(
     non-singular schedules (including ``CondOTScheduler``, ``LinearVPScheduler``,
     ``PolynomialConvexScheduler(n >= 1)``). For variance-preserving schedulers
     with non-vanishing terminal derivative (``LinearVPScheduler`` and
-    ``VPScheduler`` with ``beta_min > 0``), remains finite at :math:`t = 1`.
+    ``VPScheduler`` with ``beta_min > 0`` and ``beta_max > 0``), remains finite
+    at :math:`t = 1`.
     At singular terminal endpoints where the denominator vanishes (for example
     :math:`t = 1` on non-VP schedulers), returns ``NaN`` on the affected rows
     while isolating gradients of finite sibling rows. ``LinearVPScheduler``
@@ -755,9 +756,22 @@ def score_to_velocity(
         n = n_poly
         is_zero = t_b.detach() == 0.0
         t_safe = torch.where(is_zero, t_b.new_full((), 0.5), t_b)
-        t_pow = t_safe.pow(n)
-        one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
-        small_pow = t_pow < 0.5
+        scale = 2.0 ** (63 if acc_dtype == torch.float32 else 510)
+        if n * scale < 1.0 and acc_dtype == torch.float32 and x.device.type != "mps":
+            # Extreme tiny n (< 2^-63) with float32 inputs: float32 cannot hold n, n / t or
+            # their products, but float64 holds (n * numer) / t and its derivatives for
+            # any float32 x, s, t. Dividing last keeps main's finite/inf result near
+            # float32 max after the cast (t^n > 0.5 here, so no t_safe.pow(n)).
+            t64 = t_safe.to(dtype=torch.float64)
+            c64 = -torch.expm1(n * torch.log(t64))
+            numer64 = x.to(dtype=torch.float64) + c64 * s.to(dtype=torch.float64)
+            vel64 = (n * numer64) / t64
+            vel64 = torch.where(is_zero, vel64.new_full((), float("nan")), vel64)
+            return vel64.to(dtype=out_dtype)
+        if n * scale >= 1.0:
+            t_pow = t_safe.pow(n)
+            one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
+            small_pow = t_pow < 0.5
         if n > 1.0:
             # Guard against t^n underflow (e.g. Poly(2) at float32 t = 2^-80 where
             # t^2 = 2^-160 -> 0) ONLY when t^n is tiny and neither split term can
@@ -795,22 +809,26 @@ def score_to_velocity(
             vel_split = n * ((x_sp + s_sp) / t_sp) - (n * t_sp.pow(n - 1.0)) * s_sp
             vel_poly = torch.where(use_split, vel_split, vel_unsplit)
         else:
-            numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
+            if n * scale >= 1.0:
+                numer = torch.where(
+                    small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s
+                )
+            else:
+                # t^n > 0.5 for every t > 0 here, so skip t_safe.pow(n): its backward
+                # n * t^(n - 1) overflows at subnormal t (0 * inf = NaN on masked rows).
+                numer = x + (-torch.expm1(n * torch.log(t_safe))) * s
             # Use (n / t) * numer whenever n / t and its derivative n / t^2 are
             # finite (so Poly(0.5) at t = 0.25, x = 3 * 2^125 returns exact 6 * 2^125
-            # without numer / t overflowing). When n / t or n / t^2 overflows and
-            # n * scale >= 1 (all ordinary n >= 2^-63 / 2^-510), scale numer and t
-            # by the same power of two so (n * numer) / t stays in range with only
-            # t-shaped work (13 full-size ops). For extreme tiny n where n * scale < 1
-            # (e.g. Poly(2^-100) in fp32), avoid underflowing numer * (n * scale) by
-            # keeping n * (numer / t) except on rows where numer / t overflows.
+            # without numer / t overflowing). Otherwise (all ordinary n >= 2^-63 /
+            # 2^-510 reach here with n * scale >= 1), scale numer and t by the same
+            # power of two so (n * numer) / t stays in range with only t-shaped work
+            # (13 full-size ops).
             t_d = t_safe.detach()
             div_first = (~torch.isfinite(n / t_d)) | (~torch.isfinite(n / (t_d * t_d)))
             one_t = t_safe.new_ones(())
             zero_n = numer.new_zeros(())
             t_df = torch.where(div_first, t_safe, one_t)
             num_df = torch.where(div_first, numer, zero_n)
-            scale = 2.0 ** (63 if acc_dtype == torch.float32 else 510)
             if n * scale >= 1.0:
                 vel_df = (num_df * (n * scale)) / (t_df * scale)
             else:
@@ -819,7 +837,24 @@ def score_to_velocity(
                 t_q = torch.where(q_ovf, t_df, one_t)
                 num_nq = torch.where(q_ovf, zero_n, num_df)
                 t_nq = torch.where(q_ovf, one_t, t_df)
-                vel_df = torch.where(q_ovf, (n * num_q) / t_q, n * (num_nq / t_nq))
+                # numer / t overflows on q_ovf rows, where main's (n * numer) / t gives
+                # d/d numer = (g / t) * n = inf once 1 / t overflows (subnormal t). There,
+                # scaling n and t by the same 2^k keeps main's rounding of v (n * numer is
+                # <= 1 wherever v is finite). The backward then divides by t * 2^k >= 2^-52
+                # instead of the subnormal t, so d/d numer stays finite for cotangents up to
+                # about 2^971 wherever the exact derivative is finite (main gives inf there).
+                is_f64 = t_q.dtype == torch.float64
+                sub_t = q_ovf & (t_q.detach() <= 2.0 ** (-1024 if is_f64 else -128))
+                k_sub = 2.0 ** (1022 if is_f64 else 126)
+                t_qs = torch.where(sub_t, t_q, one_t)
+                t_qn = torch.where(sub_t, one_t, t_q)
+                vel_q = torch.where(
+                    sub_t,
+                    (t_qs.new_full((), n * k_sub) * torch.where(sub_t, num_q, zero_n))
+                    / (t_qs * k_sub),
+                    (n * torch.where(sub_t, zero_n, num_q)) / t_qn,
+                )
+                vel_df = torch.where(q_ovf, vel_q, n * (num_nq / t_nq))
             t_nf = torch.where(div_first, one_t, t_safe)
             num_nf = torch.where(div_first, zero_n, numer)
             vel_poly = torch.where(div_first, vel_df, (n / t_nf) * num_nf)
@@ -1103,7 +1138,7 @@ class SDESolver(Solver):
         scheduler is rejected loudly because runtime grid endpoints cannot be
         checked without a graph break; use a vanishing callable ``g(t)``,
         supply an explicit ``score_model``, or use ``LinearVPScheduler`` /
-        ``VPScheduler(beta_min > 0)``.
+        ``VPScheduler(beta_min > 0, beta_max > 0)``.
 
     Args:
         velocity_model (Union[ModelWrapper, Callable[..., Tensor]]): Velocity
@@ -1143,6 +1178,13 @@ class SDESolver(Solver):
         self.velocity_model = velocity_model
         self.scheduler = scheduler
         self.score_model = score_model
+
+    def extra_repr(self) -> str:
+        """Return a concise parameter summary for ``repr(self)``."""
+        sched = getattr(self, "scheduler", None)
+        if sched is None:
+            return "scheduler=None"
+        return f"scheduler={type(sched).__name__}"
 
     def _eval_diffusion_coeff(
         self,
@@ -1393,7 +1435,7 @@ class SDESolver(Solver):
                 "Under torch.compile, constant non-zero diffusion_coeff with a terminal-singular "
                 "scheduler cannot verify that time_grid avoids singular endpoints without a graph break. "
                 "Use a vanishing diffusion_coeff(t) schedule, provide an explicit score_model, or use "
-                "LinearVPScheduler / VPScheduler(beta_min > 0)."
+                "LinearVPScheduler / VPScheduler(beta_min > 0, beta_max > 0)."
             )
 
         if generator is not None:

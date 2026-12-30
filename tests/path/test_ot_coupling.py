@@ -1748,7 +1748,7 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                             self.assertLess(abs(v.item() - _ref(h)), 1e-5)
                             self.assertLess(abs((g.item() - dg) / dg), 1e-4)
 
-        # Zero-feature padding invariance across B*B*D = 16M boundary (B=128, D=976 vs 977)
+        # Zero-feature padding invariance at larger batch/feature shapes (B=128, D=976 vs 977)
         h24 = 2.0**-24
         for d_pad in (976, 977):
             a_p = torch.zeros((128, d_pad), dtype=torch.float32)
@@ -1760,6 +1760,65 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 a_p, b_p, reg=h24, num_iters=3, cost="euclidean", normalize_cost=True
             )
             self.assertAlmostEqual(p_p[:64, :64].sum().item(), 0.36552929, delta=1e-5)
+
+        # Entropic-OT optimality (log cross-ratio, not only marginals) & gradient at tiny reg:
+        # for x = [0, h, 1], y = [0, 1, 1] with reg = h = 2^-20 / 2^-24 / 2^-28, normalized
+        # squared mean m = (5 - 4h + 3h^2)/9, optimal positive plan satisfies
+        # log(P00 * P11 / (P10 * P01)) == 2 / m and P00 == (1/3) / (1 + exp(-1/m)).
+        for bits_opt in (20, 24, 28):
+            h_opt = 2.0**-bits_opt
+            m_opt = (5.0 - 4.0 * h_opt + 3.0 * h_opt * h_opt) / 9.0
+            x_opt = torch.tensor(
+                [[0.0], [h_opt], [1.0]], dtype=torch.float64, requires_grad=True
+            )
+            y_opt = torch.tensor([[0.0], [1.0], [1.0]], dtype=torch.float64)
+            p_opt = sinkhorn_plan(
+                x_opt,
+                y_opt,
+                reg=h_opt,
+                num_iters=400,
+                cost="sq_euclidean",
+                normalize_cost=True,
+            )
+            log_cr = torch.log(
+                (p_opt[0, 0] * p_opt[1, 1]) / (p_opt[1, 0] * p_opt[0, 1])
+            )
+            self.assertAlmostEqual(log_cr.item(), 2.0 / m_opt, delta=1e-3)
+            self.assertAlmostEqual(
+                p_opt[0, 0].item(),
+                (1.0 / 3.0) / (1.0 + math.exp(-1.0 / m_opt)),
+                delta=1e-4,
+            )
+            (gx_opt,) = torch.autograd.grad(p_opt[0, 0], (x_opt,))
+            a_opt = (1.0 / 3.0) / (1.0 + math.exp(-1.0 / m_opt))
+            dp_opt = (
+                a_opt
+                * (1.0 - 3.0 * a_opt)
+                * (1.0 / m_opt - h_opt * (6.0 * h_opt - 4.0) / (9.0 * m_opt * m_opt))
+            )
+            self.assertAlmostEqual(gx_opt[1, 0].item() * h_opt, dp_opt, delta=1e-4)
+
+        # float32 log-kernels cannot resolve reg = 2^-24 (entries near 3e7 round to
+        # multiples of 2): the plan may stall, but its gradient must stay bounded.
+        h32 = 2.0**-24
+        for cost32 in ("sq_euclidean", "euclidean", "manifold_sq"):
+            for iters32 in (400, 800):
+                with self.subTest(cost=cost32, num_iters=iters32):
+                    x32 = torch.tensor(
+                        [[0.0], [h32], [1.0]], dtype=torch.float32, requires_grad=True
+                    )
+                    y32 = torch.tensor([[0.0], [1.0], [1.0]], dtype=torch.float32)
+                    p32 = sinkhorn_plan(
+                        x32,
+                        y32,
+                        reg=h32,
+                        num_iters=iters32,
+                        cost=cost32,
+                        manifold=Euclidean() if cost32 == "manifold_sq" else None,
+                        normalize_cost=True,
+                    )
+                    (g32,) = torch.autograd.grad(p32[0, 0], (x32,))
+                    self.assertLessEqual(g32.abs().max().item() * h32, 1.0)
 
         # Dynamic fullgraph compile on tiny-reg normalized cost succeeds cleanly
         try:
@@ -1783,6 +1842,58 @@ class TestMinibatchOTCoupling(unittest.TestCase):
             )
         finally:
             torch._dynamo.reset()
+
+    def test_tiny_reg_annealing_schedule_and_float64_work(self) -> None:
+        """Verify tiny-reg annealing step counts and early float32 cast work budget."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _SquareOps(TorchDispatchMode):
+            # (B, B) clamp_min ops: one per annealing step plus the final kernel.
+            def __init__(self, b: int) -> None:
+                super().__init__()
+                self.b = b
+                self.clamps = 0
+                self.f64 = 0
+
+            def __torch_dispatch__(
+                self,
+                func: object,
+                types: object,
+                args: tuple = (),
+                kwargs: object = None,
+            ) -> object:
+                kw = kwargs if isinstance(kwargs, dict) else {}
+                out = func(*args, **kw)  # type: ignore[operator]
+                if isinstance(out, torch.Tensor) and tuple(out.shape) == (
+                    self.b,
+                    self.b,
+                ):
+                    self.clamps += str(func).startswith("aten.clamp_min")
+                    self.f64 += out.dtype == torch.float64
+                return out
+
+        b = 16
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(3)
+            x_s = torch.randn(b, 4, dtype=torch.float64)
+            y_s = torch.randn(b, 4, dtype=torch.float64)
+        # 40 annealing steps for reg >= 0.5 / 2^10 and for float32 inputs; float64
+        # inputs below use 4 steps per halving of reg, capped at num_iters // 2.
+        cases = (
+            (torch.float64, 9e-4, 100, 40),
+            (torch.float64, 2.0**-20, 100, 50),
+            (torch.float64, 2.0**-20, 400, 76),
+            (torch.float32, 2.0**-20, 400, 40),
+        )
+        for dt, reg, iters, steps in cases:
+            with self.subTest(dtype=dt, reg=reg, num_iters=iters):
+                rec = _SquareOps(b)
+                with torch.no_grad(), rec:
+                    sinkhorn_plan(x_s.to(dt), y_s.to(dt), reg=reg, num_iters=iters)
+                self.assertEqual(rec.clamps, steps + 1)
+                if dt == torch.float32:
+                    # Only the cost, its normalization and centering run in float64.
+                    self.assertLessEqual(rec.f64, 6)
 
 
 if __name__ == "__main__":

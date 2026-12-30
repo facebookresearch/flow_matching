@@ -106,7 +106,7 @@ class _SqEuclideanCdistFn(torch.autograd.Function):
         ).square()
 
     @staticmethod
-    def backward(  # type: ignore[override]
+    def backward(
         ctx: Any, grad_out: Tensor
     ) -> Tuple[Optional[Tensor], Optional[Tensor]]:
         a, b = ctx.saved_tensors
@@ -540,7 +540,7 @@ def sinkhorn_plan(
 ) -> Tensor:
     r"""Compute an entropic minibatch optimal transport plan via log-domain Sinkhorn.
 
-    Implements minibatch OT coupling (Section 4.7 of *Flow Matching Guide and Code*,
+    Implements minibatch OT coupling (Section 4.9.2 of *Flow Matching Guide and Code*,
     `arXiv:2412.06264 <https://arxiv.org/abs/2412.06264>`_) in pure PyTorch with
     no external solver dependencies, zero CUDA host synchronizations, and full
     ``torch.compile(..., fullgraph=True)`` compatibility.
@@ -575,7 +575,11 @@ def sinkhorn_plan(
             the pair costs. That spread shrinks as the dimension grows: on
             CIFAR-sized images (``3 * 32 * 32`` values) the default plan is
             nearly uniform and the pairs are close to independent; use
-            ``reg`` of about ``0.002`` there.
+            ``reg`` of about ``0.002`` there. For ``reg < 1e-3`` with
+            ``normalize_cost=True``, the ``"sq_euclidean"`` and ``"euclidean"``
+            costs of float32 and half inputs are computed in float64 (except
+            on MPS) to keep near-ties, which can more than double the peak
+            memory.
         num_iters (int): Number of log-domain Sinkhorn iterations (``>= 1``).
             Defaults to ``100``.
         cost (str): Ground cost metric: ``"sq_euclidean"`` (squared L2,
@@ -671,10 +675,10 @@ def sinkhorn_plan(
         )
     with _autocast_disabled(x_0.device.type):
         # For normalized Euclidean costs at very small reg (< 1e-3), 1 / reg amplifies
-        # float32 subtraction/normalization ULP rounding on near-ties by > 1e3x; compute
-        # the pairwise cost, mean normalization, centering, and division by reg in float64
-        # off MPS (row-chunked / non-MM cdist keeps memory bounded, leaving reg >= 1e-3
-        # bitwise unchanged).
+        # float32 rounding of the pair costs on near-ties by > 1e3x; compute the pairwise
+        # cost, mean normalization and centering in float64 off MPS (up to 2.4x the peak
+        # memory), then scale the small centered costs in acc_dtype. reg >= 1e-3 is
+        # bitwise unchanged.
         cost_dtype = (
             torch.float64
             if (
@@ -697,6 +701,7 @@ def sinkhorn_plan(
             # matches finite differences even before full Sinkhorn convergence).
             safe_cost = safe_cost - safe_cost.amin(dim=1, keepdim=True)
             safe_cost = safe_cost - safe_cost.amin(dim=0, keepdim=True)
+            safe_cost = safe_cost.to(dtype=acc_dtype)
         min_log_k = -1e30 if acc_dtype == torch.float32 else -1e200
         # Keep batch_size arithmetic on-device via torch.full so dynamic-shape compile
         # (SymInt batch_size on PyTorch 2.5+) works without math.log(SymInt) or CUDA syncs.
@@ -707,9 +712,22 @@ def sinkhorn_plan(
 
         # Pure reg-only geometric epsilon-scaling warm start when reg < 0.5
         # (independent of detached sa, sb so finite-iteration AD matches finite
-        # differences and reg >= 0.5 incurs zero annealing overhead).
+        # differences and reg >= 0.5 incurs zero annealing overhead). For float64
+        # inputs with reg < 0.5 / 2^10 (~4.88e-4), expand the annealing cap
+        # logarithmically (~4 steps per halving) so very small reg values converge
+        # to the true entropic log cross-ratio when num_iters allows. Float32
+        # iterations keep the 40-step cap: their log-kernels (up to max(cost) / reg)
+        # cannot resolve such reg, and the longer schedule makes unrolled gradients
+        # overflow.
         reg_init = max(reg_f, 0.5)
-        n_anneal = min(iters_i // 2, 40) if (reg_f < 0.5 and iters_i >= 10) else 0
+        max_anneal = (
+            40
+            if acc_dtype != torch.float64
+            else max(40, int(math.ceil(4.0 * math.log2(reg_init / reg_f))))
+        )
+        n_anneal = (
+            min(iters_i // 2, max_anneal) if (reg_f < 0.5 and iters_i >= 10) else 0
+        )
         if deferred_log_scales is not None:
             # Cap lf by finfo(safe_cost.dtype).max so scaling stays in safe_cost.dtype
             # (avoiding per-iteration float64 (B, B) conversions on float32 euclidean /
@@ -760,11 +778,7 @@ def sinkhorn_plan(
                 rk = reg_init
                 for k in range(n_anneal):
                     rk = rk * ratio
-                    log_k_step = (
-                        (safe_cost * (-1.0 / rk))
-                        .clamp_min(min_log_k)
-                        .to(dtype=acc_dtype)
-                    )
+                    log_k_step = (safe_cost * (-1.0 / rk)).clamp_min(min_log_k)
                     u = log_marginal - torch.logsumexp(
                         log_k_step + v.unsqueeze(0), dim=1
                     )
@@ -778,12 +792,10 @@ def sinkhorn_plan(
                         lf_next_c = torch.clamp(
                             log_cap.new_full((), -math.log(rk * ratio)), max=log_cap
                         )
-                        scale_uv = torch.exp(lf_next_c - lf_cur_c).to(dtype=acc_dtype)
+                        scale_uv = torch.exp(lf_next_c - lf_cur_c)
                         u = u * scale_uv
                         v = v * scale_uv
-            log_k = (
-                (safe_cost * (-1.0 / reg_f)).clamp_min(min_log_k).to(dtype=acc_dtype)
-            )
+            log_k = (safe_cost * (-1.0 / reg_f)).clamp_min(min_log_k)
         if x_0.device.type == "cpu":
             # Pre-transpose once on CPU so v-updates reduce along contiguous dim=1
             # (1.23x-1.56x faster on CPU) without extra GPU HBM allocation.
@@ -838,7 +850,11 @@ def sample_ot_coupling(
             the pair costs. That spread shrinks as the dimension grows: on
             CIFAR-sized images (``3 * 32 * 32`` values) the default plan is
             nearly uniform and the pairs are close to independent; use
-            ``reg`` of about ``0.002`` there.
+            ``reg`` of about ``0.002`` there. For ``reg < 1e-3`` with
+            ``normalize_cost=True``, the ``"sq_euclidean"`` and ``"euclidean"``
+            costs of float32 and half inputs are computed in float64 (except
+            on MPS) to keep near-ties, which can more than double the peak
+            memory.
         num_iters (int): Number of log-domain Sinkhorn iterations. Defaults to
             ``100``.
         cost (str): Ground cost metric (``"sq_euclidean"``, ``"euclidean"``,
