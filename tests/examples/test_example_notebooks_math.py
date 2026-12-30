@@ -8,6 +8,7 @@ import ast
 import json
 import math
 import numbers
+import re
 import time
 import unittest
 from contextlib import nullcontext
@@ -16,13 +17,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
-from flow_matching.loss import MixturePathGeneralizedKL
-from flow_matching.path import AffineProbPath, MixtureDiscreteProbPath
+from flow_matching.loss import ConditionalFlowMatchingLoss, MixturePathGeneralizedKL
+from flow_matching.path import (
+    AffineProbPath,
+    MixtureDiscreteProbPath,
+    sample_ot_coupling,
+)
 from flow_matching.path.scheduler import (
     CondOTScheduler,
     ConvexScheduler,
+    CosineScheduler,
     PolynomialConvexScheduler,
+    sample_u_shaped,
     SchedulerOutput,
+    ScheduleTransformedModel,
 )
 from flow_matching.solver import ODESolver
 from flow_matching.solver.utils import get_nearest_times
@@ -439,6 +447,8 @@ class TestExampleNotebooksMath(unittest.TestCase):
             "ODESolver": ODESolver,
             "AffineProbPath": AffineProbPath,
             "CondOTScheduler": CondOTScheduler,
+            "ConditionalFlowMatchingLoss": ConditionalFlowMatchingLoss,
+            "sample_u_shaped": sample_u_shaped,
             "device": "cpu",
         }
         _exec_defs(data_cell, ns, ("sample_checkerboard",), "2d_rf#data")
@@ -609,12 +619,14 @@ class TestExampleNotebooksMath(unittest.TestCase):
         fm_train_calls: List[Tuple[nn.Module, Any, str]] = []
         fm_pair_steps: List[int] = []
 
-        def _spy_fm_train(model: nn.Module, pair_fn: Any, label: str) -> nn.Module:
+        def _spy_fm_train(
+            model: nn.Module, pair_fn: Any, label: str, **kwargs: Any
+        ) -> nn.Module:
             def _wrapped_pairs(n: int) -> Tuple[Tensor, Tensor]:
                 fm_pair_steps.append(n)
                 return pair_fn(n)
 
-            out = train(model, _wrapped_pairs, label)
+            out = train(model, _wrapped_pairs, label, **kwargs)
             fm_train_calls.append((out, pair_fn, label))
             return out
 
@@ -673,13 +685,43 @@ class TestExampleNotebooksMath(unittest.TestCase):
         rf_train_calls: List[Tuple[nn.Module, Any, str]] = []
         rf_seen_batches: List[Tuple[Tensor, Tensor]] = []
 
-        def _spy_rf_train(model: nn.Module, pair_fn: Any, label: str) -> nn.Module:
+        rf_seen_time_fns: List[Any] = []
+        rf_drawn_times: List[Tensor] = []
+        rf_path_times: List[Tensor] = []
+
+        orig_path_sample = ns["path"].sample
+
+        def _spy_path_sample(*args: Any, **kwargs: Any) -> Any:
+            t_arg = kwargs["t"] if "t" in kwargs else args[2]
+            rf_path_times.append(t_arg.detach().clone())
+            return orig_path_sample(*args, **kwargs)
+
+        def _spy_rf_train(
+            model: nn.Module, pair_fn: Any, label: str, **kwargs: Any
+        ) -> nn.Module:
+            raw_time_fn = kwargs.get("sample_time")
+            rf_seen_time_fns.append(raw_time_fn)
+
             def _wrapped_rf_pairs(n: int) -> Tuple[Tensor, Tensor]:
                 bx0, bx1 = pair_fn(n)
                 rf_seen_batches.append((bx0.clone(), bx1.clone()))
                 return bx0, bx1
 
-            out = train(model, _wrapped_rf_pairs, label)
+            if callable(raw_time_fn):
+
+                def _wrapped_time_fn(n: int) -> Tensor:
+                    t_out = raw_time_fn(n)
+                    rf_drawn_times.append(t_out.detach().clone())
+                    return t_out
+
+                kwargs = {**kwargs, "sample_time": _wrapped_time_fn}
+
+            prev_sample = ns["path"].sample
+            ns["path"].sample = _spy_path_sample
+            try:
+                out = train(model, _wrapped_rf_pairs, label, **kwargs)
+            finally:
+                ns["path"].sample = prev_sample
             rf_train_calls.append((out, pair_fn, label))
             return out
 
@@ -698,6 +740,25 @@ class TestExampleNotebooksMath(unittest.TestCase):
             cp_x0, cp_x1 = reflow_ns["coupled_pairs"](64)
         self.assertEqual(len(rf_train_calls), 1)
         self.assertEqual(len(rf_seen_batches), 2)
+        self.assertTrue(callable(rf_seen_time_fns[0]))
+        self.assertEqual([t.shape[0] for t in rf_drawn_times], [64, 64])
+        self.assertEqual(len(rf_path_times), 2)
+        for t_drawn, t_used in zip(rf_drawn_times, rf_path_times):
+            self.assertTrue(torch.equal(t_drawn, t_used))
+        # Arcsine Beta(1/2, 1/2) oracle: P(t < 0.1) + P(t > 0.9) = (4 / pi) asin(sqrt(0.1))
+        # = 0.4097 (uniform: 0.2), and second central moment = 1/8 = 0.125 (uniform: 1/12).
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(31)
+            t_u = rf_seen_time_fns[0](20000)
+        self.assertEqual(tuple(t_u.shape), (20000,))
+        self.assertTrue(bool((t_u > 0.0).all() and (t_u < 1.0).all()))
+        tail_mass = ((t_u < 0.1) | (t_u > 0.9)).double().mean().item()
+        self.assertAlmostEqual(
+            tail_mass, 4.0 / math.pi * math.asin(math.sqrt(0.1)), delta=0.02
+        )
+        second_moment = float(((t_u - 0.5) ** 2).mean().item())
+        self.assertGreater(second_moment, 0.11)
+        self.assertLess(second_moment, 0.14)
         self.assertIs(rf_train_calls[0][0], reflow_ns["model_reflow"])
         self.assertIs(
             reflow_ns["solver_reflow"].velocity_model.model, reflow_ns["model_reflow"]
@@ -1422,6 +1483,291 @@ class TestExampleNotebooksMath(unittest.TestCase):
                 },
             )
         self.assertEqual(seen_ckpt_calls, [(False, None)])
+
+    def test_notebooks_v2_showcases_and_nbsphinx_heading_hygiene(self) -> None:
+        # 1) Static nbsphinx / heading / saved-output hygiene across ALL 12 notebooks.
+        top_nbs = sorted(_EXAMPLES_DIR.glob("*.ipynb"))
+        all_nbs = top_nbs + [_EXAMPLES_DIR / "image" / "load_model_checkpoint.ipynb"]
+        top_h1s: List[str] = []
+        bold_span_re = re.compile(r"\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*")
+        inline_math_re = re.compile(r"\$[^$\n]+\$")
+        repr_re = re.compile(
+            r"<(?:torch\._C\.Generator|matplotlib\.[^>]+) at 0x[0-9a-f]+>"
+        )
+
+        for nb_path in all_nbs:
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            py_ver = nb.get("metadata", {}).get("language_info", {}).get("version", "")
+            self.assertRegex(
+                py_ver,
+                r"^\d+\.\d+(?:\.\d+)?$",
+                f"{nb_path.name} has non-standard language_info.version: {py_ver!r}",
+            )
+            h1s: List[str] = []
+            png_count = 0
+            prev_level = 0
+            for idx, cell in enumerate(nb["cells"]):
+                src = "".join(cell.get("source", []))
+                if cell.get("cell_type") == "markdown":
+                    for ln in src.splitlines():
+                        level_match = re.match(r"^(#{1,6}) ", ln)
+                        if level_match:
+                            level = len(level_match.group(1))
+                            self.assertLessEqual(
+                                level,
+                                prev_level + 1,
+                                f"{nb_path.name} cell {idx} skips a heading level: {ln!r}",
+                            )
+                            prev_level = level
+                        if ln.startswith("# "):
+                            h1s.append(ln[2:].strip())
+                            self.assertNotIn(
+                                "$",
+                                ln,
+                                f"{nb_path.name} cell {idx} has raw LaTeX in H1: {ln!r}",
+                            )
+                            self.assertNotIn(
+                                "\\",
+                                ln,
+                                f"{nb_path.name} cell {idx} has backslash in H1: {ln!r}",
+                            )
+                        self.assertFalse(
+                            ln.startswith("#### "),
+                            f"{nb_path.name} cell {idx} skips heading level to H4: {ln!r}",
+                        )
+                    for m in bold_span_re.finditer(src):
+                        self.assertIsNone(
+                            inline_math_re.search(m.group(1)),
+                            f"{nb_path.name} cell {idx} wraps inline math in bold (breaks nbsphinx RST): {m.group(0)!r}",
+                        )
+                elif cell.get("cell_type") == "code":
+                    for out in cell.get("outputs", []):
+                        if out.get("output_type") == "execute_result":
+                            txt = "".join(out.get("data", {}).get("text/plain", []))
+                            self.assertIsNone(
+                                repr_re.search(txt),
+                                f"{nb_path.name} cell {idx} leaks object repr in saved output: {txt!r}",
+                            )
+                        elif out.get(
+                            "output_type"
+                        ) == "display_data" and "image/png" in out.get("data", {}):
+                            png_count += 1
+            self.assertEqual(
+                len(h1s),
+                1,
+                f"{nb_path.name} must have exactly one H1 title, got {h1s!r}",
+            )
+            if nb_path in top_nbs:
+                self.assertGreaterEqual(
+                    png_count,
+                    1,
+                    f"{nb_path.name} must retain saved image/png figure outputs",
+                )
+                top_h1s.append(h1s[0])
+
+        self.assertEqual(
+            len(set(top_h1s)),
+            len(top_h1s),
+            f"Duplicate H1 titles across top-level notebooks: {top_h1s!r}",
+        )
+
+        # 2) Execute the new ScheduleTransformedModel showcase cell in 2d_flow_matching.ipynb
+        #    against an exact closed-form Gaussian CondOT -> Cosine trajectory oracle (kills swapped schedulers).
+        fm_cells = _code_cells("2d_flow_matching.ipynb")
+        sched_cell = next(c for c in fm_cells if "ScheduleTransformedModel(" in c)
+
+        mu = torch.tensor([1.0, -0.5])
+        s1 = 0.5
+
+        def _scale(t: Tensor) -> Tensor:
+            return torch.sqrt((1.0 - t) ** 2 + (s1 * t) ** 2)
+
+        class _GaussianCondOTVel(ModelWrapper):
+            def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+                d_log_scale = (s1**2 * t - (1.0 - t)) / _scale(t) ** 2
+                return mu + d_log_scale * (x - t * mu)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            x0_fm = torch.randn(8, 2)
+            sol_fm = torch.stack(
+                [t * mu + _scale(t) * x0_fm for t in torch.linspace(0.0, 1.0, 10)]
+            )
+            sched_ns: Dict[str, Any] = {
+                "torch": torch,
+                "device": "cpu",
+                "wrapped_vf": _GaussianCondOTVel(nn.Identity()),
+                "ScheduleTransformedModel": ScheduleTransformedModel,
+                "CondOTScheduler": CondOTScheduler,
+                "CosineScheduler": CosineScheduler,
+                "ODESolver": ODESolver,
+                "x_init": x0_fm,
+                "step_size": 0.05,
+                "sol": sol_fm,
+                "print": lambda *_a, **_k: None,
+            }
+            exec(compile(sched_cell, "2d_fm#sched_transform", "exec"), sched_ns)
+        self.assertEqual(tuple(sched_ns["sol_cosine"].shape), (10, 8, 2))
+        r_cos = sched_ns["T_cosine"]
+        sin_r = torch.sin(0.5 * math.pi * r_cos)
+        cos_r = torch.cos(0.5 * math.pi * r_cos)
+        tau = sin_r / (sin_r + cos_r)
+        expected_cos = torch.stack(
+            [
+                (sin_r[k] + cos_r[k]) * (tau[k] * mu + _scale(tau[k]) * x0_fm)
+                for k in range(len(r_cos))
+            ]
+        )
+        torch.testing.assert_close(
+            sched_ns["sol_cosine"], expected_cos, rtol=0.0, atol=5e-3
+        )
+        self.assertGreater(sched_ns["mid_diff"], 0.1)
+        self.assertLess(sched_ns["end_diff"], 5e-3)
+
+        # 3) Execute the new sample_ot_coupling cell in 2d_rectified_flows.ipynb on small CPU params:
+        #    verify notebook import, OT cost reduction vs independent pairing (kills no-coupling / reg=1e3),
+        #    matched training rows, closed-form chord deviation, and exact midpoint/Euler NFE counts.
+        rf_cells = _code_cells("2d_rectified_flows.ipynb")
+        import_tree = ast.parse(rf_cells[0])
+        imported_from_path = {
+            alias.name
+            for node in ast.walk(import_tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "flow_matching.path"
+            for alias in node.names
+        }
+        self.assertIn("sample_ot_coupling", imported_from_path)
+        data_cell = next(c for c in rf_cells if "def sample_checkerboard(" in c)
+        model_cell = next(c for c in rf_cells if "class WrappedModel(" in c)
+        solve_cell = next(c for c in rf_cells if "def solve(" in c)
+        eval_cell = next(c for c in rf_cells if "def support_accuracy(" in c)
+        ot_cell = next(c for c in rf_cells if "sample_ot_coupling(" in c)
+
+        plt_stub = _StubPlt()
+        ot_ns: Dict[str, Any] = {
+            "torch": torch,
+            "nn": nn,
+            "Tensor": Tensor,
+            "ModelWrapper": ModelWrapper,
+            "ODESolver": ODESolver,
+            "AffineProbPath": AffineProbPath,
+            "CondOTScheduler": CondOTScheduler,
+            "ConditionalFlowMatchingLoss": ConditionalFlowMatchingLoss,
+            "sample_ot_coupling": sample_ot_coupling,
+            "device": "cpu",
+            "plt": plt_stub,
+            "time": time,
+            "start_time": time.perf_counter(),
+            "print": lambda *_a, **_k: None,
+        }
+        exec(compile(data_cell, "2d_rf#data_ot", "exec"), ot_ns)
+        model_tiny = (
+            model_cell.replace("batch_size = 2048", "batch_size = 8")
+            .replace("iterations = 6000", "iterations = 2")
+            .replace("hidden_dim = 512", "hidden_dim = 16")
+        )
+        self.assertIn("batch_size = 8", model_tiny)
+        self.assertIn("iterations = 2", model_tiny)
+        self.assertIn("hidden_dim = 16", model_tiny)
+        exec(compile(model_tiny, "2d_rf#model_ot", "exec"), ot_ns)
+
+        class _QuadVel(nn.Module):
+            # v(x, t) = (1, 2 t): x_t = x_0 + (t, t^2), chord deviation mean_t (t^2 - t)^2.
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def forward(self, x: Tensor, t: Tensor) -> Tensor:
+                self.calls += 1
+                v_y = (2.0 * t).reshape(-1, 1).expand_as(x[:, 1:])
+                return torch.cat([torch.ones_like(x[:, :1]), v_y], dim=-1)
+
+        quad_ot = _QuadVel()
+        real_train = ot_ns["train"]
+        ot_train_batches: List[Tuple[Tensor, Tensor]] = []
+
+        def _spy_ot_train(
+            model: nn.Module, pair_fn: Any, label: str, **kwargs: Any
+        ) -> nn.Module:
+            def _recording_pairs(n: int) -> Tuple[Tensor, Tensor]:
+                bx0, bx1 = pair_fn(n)
+                ot_train_batches.append((bx0.clone(), bx1.clone()))
+                return bx0, bx1
+
+            real_train(model, _recording_pairs, label, **kwargs)
+            return quad_ot
+
+        ot_ns["train"] = _spy_ot_train
+        exec(
+            compile(
+                ast.Module(
+                    body=[
+                        n
+                        for n in ast.parse(solve_cell).body
+                        if isinstance(n, ast.FunctionDef) and n.name == "solve"
+                    ],
+                    type_ignores=[],
+                ),
+                "2d_rf#solve_ot",
+                "exec",
+            ),
+            ot_ns,
+        )
+        exec(
+            compile(
+                ast.Module(
+                    body=[
+                        n
+                        for n in ast.parse(eval_cell).body
+                        if isinstance(n, ast.FunctionDef)
+                        and n.name in ("support_accuracy", "cell_tv", "sample_eval")
+                    ],
+                    type_ignores=[],
+                ),
+                "2d_rf#eval_ot",
+                "exec",
+            ),
+            ot_ns,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            ot_ns.update(
+                {
+                    "n_pairs": 128,
+                    "teacher_steps": 2,
+                    "nfe_values": (1, 2),
+                    "eval_noise": torch.randn(8, 2),
+                    "target": ot_ns["sample_checkerboard"](8, "cpu"),
+                }
+            )
+            ot_small = ot_cell.replace("ot_batch_size = 512", "ot_batch_size = 64")
+            self.assertIn("ot_batch_size = 64", ot_small)
+            exec(compile(ot_small, "2d_rf#ot_cell", "exec"), ot_ns)
+        ot_x0, ot_x1 = ot_ns["ot_noise_pairs"], ot_ns["ot_data_pairs"]
+        self.assertEqual(tuple(ot_x0.shape), (128, 2))
+        self.assertEqual(tuple(ot_x1.shape), (128, 2))
+        pair_cost = (ot_x0 - ot_x1).square().sum(dim=-1).mean()
+        indep_cost = torch.stack(
+            [
+                torch.cdist(ot_x0[k : k + 64], ot_x1[k : k + 64]).square().mean()
+                for k in (0, 64)
+            ]
+        ).mean()
+        self.assertLess((pair_cost / indep_cost).item(), 0.7)
+        coupled_rows = {
+            tuple(a.tolist()) + tuple(b.tolist()) for a, b in zip(ot_x0, ot_x1)
+        }
+        self.assertEqual(len(ot_train_batches), 2)
+        for bx0, bx1 in ot_train_batches:
+            for a, b in zip(bx0, bx1):
+                self.assertIn(tuple(a.tolist()) + tuple(b.tolist()), coupled_rows)
+        t_grid_q = torch.linspace(0.0, 1.0, 3)
+        self.assertAlmostEqual(
+            ot_ns["ot_dev"],
+            (t_grid_q.square() - t_grid_q).square().mean().item(),
+            places=6,
+        )
+        self.assertEqual(quad_ot.calls, 4 + 3 + 4)
+        self.assertEqual(len(plt_stub.axes_created), 6)
 
 
 if __name__ == "__main__":
