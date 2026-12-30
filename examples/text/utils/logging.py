@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import errno
 import logging
 import os
 import secrets
@@ -129,6 +130,50 @@ def _make_null_logger() -> Logger:
     return null_logger
 
 
+class _RegularFileHandler(logging.FileHandler):
+    """Append-mode FileHandler that follows leaf symlinks while rejecting FIFOs and devices."""
+
+    def _open(self) -> Any:
+        log_path = self.baseFilename
+        flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(log_path, flags)
+        except FileNotFoundError:
+            create_target = (
+                os.path.realpath(log_path) if os.path.islink(log_path) else log_path
+            )
+            try:
+                with open(create_target, "x", encoding=self.encoding or "utf-8"):
+                    pass
+            except FileExistsError:
+                pass
+            try:
+                fd = os.open(log_path, flags)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    raise ValueError(
+                        f"Refusing to append to non-regular log file: {log_path!r}."
+                    ) from exc
+                raise
+        except OSError as exc:
+            if exc.errno == errno.ENXIO:
+                raise ValueError(
+                    f"Refusing to append to non-regular log file: {log_path!r}."
+                ) from exc
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(
+                    f"Refusing to append to non-regular log file: {log_path!r}."
+                )
+            if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
+                os.set_blocking(fd, True)
+            return os.fdopen(fd, "a", encoding=self.encoding)
+        except BaseException:
+            os.close(fd)
+            raise
+
+
 def get_logger(log_path: Union[str, os.PathLike], rank: int):
     if rank != 0:
         return _make_null_logger()
@@ -148,7 +193,7 @@ def get_logger(log_path: Union[str, os.PathLike], rank: int):
         "%(levelname)s | %(asctime)s | %(message)s", "%Y-%m-%d %H:%M:%S"
     )
 
-    info_file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    info_file_handler = _RegularFileHandler(log_path, mode="a", encoding="utf-8")
     info_file_handler.setLevel(default_level)
     info_file_handler.setFormatter(formatter)
     setattr(info_file_handler, _OWNED_HANDLER_ATTR, True)

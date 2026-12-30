@@ -109,6 +109,10 @@ def _validate_safe_svg(payload: bytes) -> None:
                 raise ValueError(
                     f"Shield download payload contains a CSS escape in {local_attr!r}."
                 )
+            if "/*" in val_str:
+                raise ValueError(
+                    f"Shield download payload contains a CSS comment in {local_attr!r}."
+                )
             val_compact = "".join(val_str.lower().split())
             if any(
                 bad in val_compact
@@ -118,20 +122,33 @@ def _validate_safe_svg(payload: bytes) -> None:
                     "data:",
                     "expression(",
                     "image-set(",
+                    "image(",
+                    "src(",
+                    "cross-fade(",
                 )
             ):
                 raise ValueError(
                     f"Shield download payload contains unsafe SVG attribute value in {local_attr!r}."
                 )
             if "url(" in val_compact:
-                # Require every url(...) in any attribute to be strictly a local `#id` fragment.
+                # Require EVERY url( token in any attribute to be a closed, balanced
+                # local `#id` fragment (blocks unclosed trailing url(https://...) and
+                # mismatched-quote escapes like url('#a)https://evil')).
                 matches = list(_CSS_URL_RE.finditer(val_str))
-                if not matches:
+                if not matches or len(matches) != val_compact.count("url("):
                     raise ValueError(
                         f"Shield download payload contains malformed url() in {local_attr!r}."
                     )
                 for m in matches:
-                    inner = m.group(1).strip().strip("'\"")
+                    raw_inner = m.group(1).strip()
+                    if (
+                        len(raw_inner) >= 2
+                        and raw_inner[0] == raw_inner[-1]
+                        and raw_inner[0] in ("'", '"')
+                    ):
+                        inner = raw_inner[1:-1]
+                    else:
+                        inner = raw_inner
                     if not _LOCAL_FRAGMENT_RE.fullmatch(inner):
                         raise ValueError(
                             f"Shield download payload contains external url() in {local_attr!r}."

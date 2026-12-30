@@ -194,13 +194,17 @@ def _get_unresolved_child_node(container: Any, key: str) -> Any:
     """Fetch a raw child node without resolving interpolations (compatible with OmegaConf and dict shims)."""
     if container is None:
         return None
-    if isinstance(container, Mapping):
-        if key not in container:
-            return None
+    # Call _get_node directly WITHOUT `key in container` first: OmegaConf's
+    # DictConfig.__contains__ resolves interpolations to check for MISSING!
     get_node = getattr(container, "_get_node", None)
     if callable(get_node):
         try:
-            return get_node(key)
+            return get_node(key, validate_access=False)
+        except TypeError:
+            try:
+                return get_node(key)
+            except Exception:
+                return None
         except Exception:
             return None
     return None
@@ -235,46 +239,43 @@ def validate_if_wandb_enabled(
     def _is_oc(obj: Any) -> bool:
         return any(hasattr(oc, "is_config") and oc.is_config(obj) for oc in oc_mods)
 
+    def _section_may_enable_wandb(log_sec: Any) -> bool:
+        if log_sec is None:
+            return False
+        if _is_unresolved_interpolation(log_sec):
+            return True
+        if _is_oc(log_sec):
+            ew_node = _get_unresolved_child_node(log_sec, "enable_wandb")
+            if ew_node is None:
+                return False
+            return (
+                _is_unresolved_interpolation(ew_node)
+                or getattr(ew_node, "_val", ew_node) is True
+            )
+        if isinstance(log_sec, Mapping):
+            return log_sec.get("enable_wandb") is True
+        return getattr(log_sec, "enable_wandb", None) is True
+
     needs_validation = False
     for candidate in (cfg, extra_cfg):
         if candidate is None:
             continue
         if _is_oc(candidate):
+            if _is_unresolved_interpolation(candidate):
+                needs_validation = True
+                break
             log_node = _get_unresolved_child_node(candidate, "logging")
-            if log_node is None:
-                continue
-            if _is_unresolved_interpolation(log_node):
-                needs_validation = True
-                break
-            ew_node = _get_unresolved_child_node(log_node, "enable_wandb")
-            if ew_node is None:
-                continue
-            if _is_unresolved_interpolation(ew_node):
-                needs_validation = True
-                break
-            raw_ew = getattr(ew_node, "_val", ew_node)
-            if raw_ew is True:
+            if _section_may_enable_wandb(log_node):
                 needs_validation = True
                 break
         elif isinstance(candidate, Mapping):
-            log_sec = candidate.get("logging")
-            if isinstance(log_sec, Mapping) and log_sec.get("enable_wandb") is True:
+            if _section_may_enable_wandb(candidate.get("logging")):
                 needs_validation = True
                 break
         else:
-            log_sec = getattr(candidate, "logging", None)
-            if log_sec is not None:
-                if _is_oc(log_sec):
-                    ew_node = _get_unresolved_child_node(log_sec, "enable_wandb")
-                    if _is_unresolved_interpolation(ew_node) or (
-                        ew_node is not None
-                        and getattr(ew_node, "_val", ew_node) is True
-                    ):
-                        needs_validation = True
-                        break
-                elif getattr(log_sec, "enable_wandb", None) is True:
-                    needs_validation = True
-                    break
+            if _section_may_enable_wandb(getattr(candidate, "logging", None)):
+                needs_validation = True
+                break
 
     if needs_validation:
         validate_no_unsafe_resolvers(cfg, omegaconf_module=omegaconf_module)

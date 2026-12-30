@@ -912,6 +912,309 @@ class TestTextSecurityOvernight(unittest.TestCase):
                     self.assertNotIn("RELAUNCH_SECRET_XYZ", str(exc_ctx.exception))
                     self.assertEqual(launched, [])
 
+    @unittest.skipIf(
+        importlib.util.find_spec("omegaconf") is None,
+        "Requires optional omegaconf dependency",
+    )
+    def test_mapping_wandb_validation_yaml_fifo_toctou_and_logger_fifo_safety(
+        self,
+    ) -> None:
+        import logging as std_logging
+
+        from omegaconf import OmegaConf  # type: ignore[import-not-found]
+
+        einops_stub = types.SimpleNamespace(
+            rearrange=lambda x, *a, **k: x,
+            repeat=lambda x, *a, **k: x,
+        )
+        wandb_stub = types.ModuleType("wandb")
+        train_stub = types.ModuleType("train")
+        setattr(train_stub, "run_mp_training", lambda **kw: None)
+        stub_mods: dict[str, Any] = {
+            "einops": einops_stub,
+            "wandb": wandb_stub,
+            "train": train_stub,
+        }
+        if importlib.util.find_spec("hydra") is None:
+            hydra_stub = types.ModuleType("hydra")
+            setattr(hydra_stub, "main", lambda *a, **k: (lambda fn: fn))
+            hc_pkg = types.ModuleType("hydra.core")
+            hhc_mod = types.ModuleType("hydra.core.hydra_config")
+            setattr(hhc_mod, "HydraConfig", types.SimpleNamespace(get=lambda: None))
+            hop_pkg = types.ModuleType("hydra.core.override_parser")
+            hop_mod = types.ModuleType("hydra.core.override_parser.overrides_parser")
+            setattr(
+                hop_mod, "OverridesParser", types.SimpleNamespace(create=lambda: None)
+            )
+            htypes_mod = types.ModuleType("hydra.types")
+            setattr(htypes_mod, "RunMode", types.SimpleNamespace(RUN=1, MULTIRUN=2))
+            stub_mods.update(
+                {
+                    "hydra": hydra_stub,
+                    "hydra.core": hc_pkg,
+                    "hydra.core.hydra_config": hhc_mod,
+                    "hydra.core.override_parser": hop_pkg,
+                    "hydra.core.override_parser.overrides_parser": hop_mod,
+                    "hydra.types": htypes_mod,
+                }
+            )
+
+        with (
+            patch.dict(os.environ, {"AUDIT_MAPPING_SECRET": "MAP_SECRET_777"}),
+            patch.dict(sys.modules, stub_mods),
+            _scoped_sys_path(_TEXT_DIR, ("utils", "logic", "model", "run_train")),
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            cv_mod = importlib.import_module("utils.config_validation")
+            ckpt_mod = importlib.import_module("utils.checkpointing")
+            log_mod = importlib.import_module("utils.logging")
+            rt_mod = importlib.import_module("run_train")
+
+            # 1. validate_if_wandb_enabled must NOT execute resolvers when a plain Mapping
+            # wraps a DictConfig logging section, and must validate when a plain Mapping
+            # wraps an object logging section with enable_wandb=True.
+            hits: list[str] = []
+            resolver_name = "_fm_audit_probe_mapping"
+
+            def _probe_resolver(x: Any = "") -> str:
+                hits.append(str(x))
+                return f"HIT:{x}"
+
+            OmegaConf.register_new_resolver(
+                resolver_name, _probe_resolver, replace=True
+            )
+            try:
+                # Top-level DictConfig (both struct=False and struct=True) AND plain Mapping
+                # wrapping DictConfig must never execute resolvers inside logging/enable_wandb.
+                top_dc_struct = OmegaConf.create(
+                    {"logging": {"enable_wandb": f"${{{resolver_name}:top_dc_struct}}"}}
+                )
+                OmegaConf.set_struct(top_dc_struct, True)
+                for label, bad_cfg in (
+                    (
+                        "top_level_dc",
+                        OmegaConf.create(
+                            {
+                                "logging": {
+                                    "enable_wandb": f"${{{resolver_name}:top_dc}}"
+                                }
+                            }
+                        ),
+                    ),
+                    ("top_level_dc_struct", top_dc_struct),
+                    (
+                        "dict_wrapping_dc",
+                        {
+                            "logging": OmegaConf.create(
+                                {"enable_wandb": f"${{{resolver_name}:ran_before_val}}"}
+                            )
+                        },
+                    ),
+                ):
+                    with (
+                        self.subTest(case=label),
+                        self.assertRaisesRegex(
+                            ValueError, "Disallowed OmegaConf resolver"
+                        ),
+                    ):
+                        cv_mod.validate_if_wandb_enabled(
+                            bad_cfg, omegaconf_module=OmegaConf
+                        )
+                    self.assertEqual(hits, [])
+
+                cfg_ns_in_dict = {
+                    "logging": types.SimpleNamespace(enable_wandb=True),
+                    "secret": OmegaConf.create(
+                        {"val": "${oc.env:AUDIT_MAPPING_SECRET}"}
+                    ),
+                }
+                with self.assertRaisesRegex(
+                    ValueError, "Disallowed OmegaConf resolver"
+                ):
+                    cv_mod.validate_if_wandb_enabled(
+                        cfg_ns_in_dict, omegaconf_module=OmegaConf
+                    )
+            finally:
+                OmegaConf.clear_resolver(resolver_name)
+
+            # 2. load_cfg_from_path and run_train single-read YAML loading:
+            # FIFOs (direct or symlinked) fail fast with ValueError instead of hanging
+            # or silently falling through; symlinked regular YAML loads cleanly;
+            # run_config.yaml is read once (no double-read TOCTOU).
+            sym_run = pathlib.Path(tmpdir) / "sym_yaml_run"
+            (sym_run / "checkpoints").mkdir(parents=True)
+            real_yaml = pathlib.Path(tmpdir) / "real_run_config.yaml"
+            real_yaml.write_text("optim:\n  lr: 0.001\n", encoding="utf-8")
+            os.symlink(real_yaml, sym_run / "checkpoints" / "run_config.yaml")
+            loaded_sym_cfg = ckpt_mod.load_cfg_from_path(str(sym_run))
+            self.assertAlmostEqual(float(loaded_sym_cfg.optim.lr), 0.001)
+
+            if hasattr(os, "mkfifo"):
+                fifo_hydra_run = pathlib.Path(tmpdir) / "fifo_hydra_run"
+                (fifo_hydra_run / ".hydra").mkdir(parents=True)
+                fifo_hydra_yaml = fifo_hydra_run / ".hydra" / "config.yaml"
+                os.mkfifo(fifo_hydra_yaml)
+                with self.assertRaises(ValueError):
+                    _call_unblocked(
+                        self,
+                        fifo_hydra_yaml,
+                        lambda: ckpt_mod.load_cfg_from_path(str(fifo_hydra_run)),
+                    )
+
+                # FIFO at checkpoints/run_config.yaml must fail loud rather than silently
+                # falling through to .hydra/config.yaml.
+                fifo_run_cfg_dir = pathlib.Path(tmpdir) / "fifo_run_cfg"
+                (fifo_run_cfg_dir / "checkpoints").mkdir(parents=True)
+                (fifo_run_cfg_dir / ".hydra").mkdir(parents=True)
+                (fifo_run_cfg_dir / ".hydra" / "config.yaml").write_text(
+                    "optim:\n  lr: 0.5\n", encoding="utf-8"
+                )
+                fifo_run_cfg = fifo_run_cfg_dir / "checkpoints" / "run_config.yaml"
+                os.mkfifo(fifo_run_cfg)
+                with self.assertRaises(ValueError):
+                    _call_unblocked(
+                        self,
+                        fifo_run_cfg,
+                        lambda: ckpt_mod.load_cfg_from_path(str(fifo_run_cfg_dir)),
+                    )
+
+            # Single-read TOCTOU check in run_train._run_with_cfg: swapping run_config.yaml
+            # right after _read_regular_text_bounded must not change base_cfg.
+            toctou_dir = pathlib.Path(tmpdir) / "toctou_run"
+            (toctou_dir / "checkpoints").mkdir(parents=True)
+            (toctou_dir / ".hydra").mkdir(parents=True)
+            (toctou_dir / "checkpoints" / "checkpoint.pth").write_bytes(b"ckpt")
+            rc_path = toctou_dir / "checkpoints" / "run_config.yaml"
+            rc_path.write_text(
+                "compute:\n  ngpus: 1\n  nodes: 1\n"
+                "logging:\n  enable_wandb: false\n"
+                "optim:\n  lr: 0.001\n  eps: 1.0e-8\n",
+                encoding="utf-8",
+            )
+            real_read_bounded = ckpt_mod._read_regular_text_bounded
+            read_count = [0]
+
+            def _read_once_then_swap(p: pathlib.Path, *a: Any, **kw: Any) -> str:
+                txt = real_read_bounded(p, *a, **kw)
+                if p == rc_path:
+                    read_count[0] += 1
+                    rc_path.write_text(
+                        "compute:\n  ngpus: 1\n  nodes: 1\n"
+                        "logging:\n  enable_wandb: false\n"
+                        "optim:\n  lr: 999.0\n  eps: 1.0e-8\n",
+                        encoding="utf-8",
+                    )
+                return txt
+
+            seen_cfgs: list[Any] = []
+            fake_toctou_hydra = types.SimpleNamespace(
+                mode=rt_mod.RunMode.RUN,
+                run=types.SimpleNamespace(dir=str(toctou_dir)),
+                runtime=types.SimpleNamespace(output_dir=str(toctou_dir), cwd=tmpdir),
+                overrides=types.SimpleNamespace(task=[]),
+            )
+            with (
+                patch.object(
+                    ckpt_mod,
+                    "_read_regular_text_bounded",
+                    side_effect=_read_once_then_swap,
+                ),
+                patch.object(rt_mod.HydraConfig, "get", return_value=fake_toctou_hydra),
+                patch.object(
+                    rt_mod, "run_mp_training", lambda **kw: seen_cfgs.append(kw["cfg"])
+                ),
+            ):
+                rt_mod._run_with_cfg(
+                    OmegaConf.create(
+                        {
+                            "compute": {"ngpus": 1, "nodes": 1},
+                            "logging": {"enable_wandb": False},
+                            "optim": {"lr": 0.001, "eps": 1e-8},
+                        }
+                    ),
+                    cli_mode=True,
+                )
+            self.assertEqual(read_count[0], 1)
+            self.assertEqual(len(seen_cfgs), 1)
+            self.assertAlmostEqual(float(seen_cfgs[0].optim.lr), 0.001)
+
+            # 3. get_logger / _RegularFileHandler must reject FIFOs (direct or symlinked,
+            # with or without open reader) without blocking, while preserving symlinks
+            # (including pre-created dangling links) and process umask modes.
+            root_logger = std_logging.getLogger()
+            orig_handlers = list(root_logger.handlers)
+            orig_level = root_logger.level
+            try:
+                if hasattr(os, "mkfifo"):
+                    log_fifo = pathlib.Path(tmpdir) / "train.fifo.log"
+                    os.mkfifo(log_fifo)
+
+                    # Unblock writer with O_RDONLY if _open blocks.
+                    def _call_unblocked_write(fifo_p: pathlib.Path, fn: Any) -> Any:
+                        box: dict[str, Any] = {}
+
+                        def _run() -> None:
+                            try:
+                                box["value"] = fn()
+                            except BaseException as exc:
+                                box["exc"] = exc
+
+                        th = threading.Thread(target=_run, daemon=True)
+                        th.start()
+                        th.join(timeout=20)
+                        if th.is_alive():
+                            try:
+                                os.close(os.open(fifo_p, os.O_RDONLY | os.O_NONBLOCK))
+                            except OSError:
+                                pass
+                            th.join(timeout=20)
+                            self.fail(f"opening {fifo_p.name} blocked on a FIFO")
+                        if "exc" in box:
+                            raise box["exc"]
+                        return box.get("value")
+
+                    with self.assertRaises(ValueError):
+                        _call_unblocked_write(
+                            log_fifo, lambda: log_mod.get_logger(log_fifo, rank=0)
+                        )
+                    reader_fd = os.open(log_fifo, os.O_RDONLY | os.O_NONBLOCK)
+                    try:
+                        with self.assertRaises(ValueError):
+                            log_mod.get_logger(log_fifo, rank=0)
+                        self.assertEqual(os.read(reader_fd, 64), b"")
+                    finally:
+                        os.close(reader_fd)
+
+                    sym_fifo_log = pathlib.Path(tmpdir) / "sym_fifo.log"
+                    os.symlink(log_fifo, sym_fifo_log)
+                    with self.assertRaises(ValueError):
+                        _call_unblocked_write(
+                            log_fifo, lambda: log_mod.get_logger(sym_fifo_log, rank=0)
+                        )
+
+                # Pre-created dangling symlink creates target with umask mode and keeps link.
+                link_run_dir = pathlib.Path(tmpdir) / "log_link_run"
+                (link_run_dir / "logs").mkdir(parents=True)
+                dangling_log = link_run_dir / "train.log"
+                os.symlink(pathlib.Path("logs") / "out.log", dangling_log)
+                old_umask = os.umask(0o022)
+                try:
+                    lg = log_mod.get_logger(dangling_log, rank=0)
+                    lg.info("hello_dangling_link")
+                finally:
+                    os.umask(old_umask)
+                    log_mod._close_owned_handlers(root_logger)
+                self.assertTrue(dangling_log.is_symlink())
+                target_log = link_run_dir / "logs" / "out.log"
+                self.assertEqual(target_log.stat().st_mode & 0o777, 0o644)
+                self.assertIn(
+                    "hello_dangling_link", target_log.read_text(encoding="utf-8")
+                )
+            finally:
+                log_mod._close_owned_handlers(root_logger)
+                root_logger.handlers[:] = orig_handlers
+                root_logger.setLevel(orig_level)
+
 
 if __name__ == "__main__":
     unittest.main()

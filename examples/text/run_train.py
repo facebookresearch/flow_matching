@@ -7,6 +7,7 @@
 # which is released under MIT license
 
 import importlib.util
+import io
 import math
 import os
 import secrets
@@ -551,16 +552,17 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
             hydra_output_dir = _resolve_hydra_output_dir(hydra_cfg)
             root_dir, _ = checkpointing._resolve_root_and_checkpoint(cfg.load_dir)
             saved_run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
-            if (
-                saved_run_cfg_path.is_file()
-                and Path(hydra_output_dir).resolve() == root_dir.resolve()
-            ):
-                hydra_config_path = root_dir / ".hydra" / "config.yaml"
-                if hydra_config_path.parent.is_dir():
-                    _write_text_atomic(
-                        hydra_config_path,
-                        saved_run_cfg_path.read_text(encoding="utf-8"),
+            if Path(hydra_output_dir).resolve() == root_dir.resolve():
+                try:
+                    saved_yaml = checkpointing._read_regular_text_bounded(
+                        saved_run_cfg_path
                     )
+                except FileNotFoundError:
+                    saved_yaml = None
+                if saved_yaml is not None:
+                    hydra_config_path = root_dir / ".hydra" / "config.yaml"
+                    if hydra_config_path.parent.is_dir():
+                        _write_text_atomic(hydra_config_path, saved_yaml)
         cfg, work_dir = resolve_resume_config(
             cfg, task_overrides=hydra_cfg.overrides.task
         )
@@ -578,24 +580,29 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
             # CLI overrides whose resolved protected values match the saved run
             # (SLURM/Submitit requeues repeat the original command verbatim) while
             # rejecting any actual value change.
-            if saved_run_cfg_path.is_file() and hasattr(OmegaConf, "load"):
-                original_yaml = saved_run_cfg_path.read_text(encoding="utf-8")
-                if hydra_config_path.parent.is_dir():
+            original_yaml: Optional[str] = None
+            loaded_from_run_cfg = False
+            if hasattr(OmegaConf, "load"):
+                try:
+                    original_yaml = checkpointing._read_regular_text_bounded(
+                        saved_run_cfg_path
+                    )
+                    loaded_from_run_cfg = True
+                except FileNotFoundError:
+                    if cli_mode:
+                        try:
+                            original_yaml = checkpointing._read_regular_text_bounded(
+                                hydra_config_path
+                            )
+                        except FileNotFoundError:
+                            original_yaml = None
+            if original_yaml is not None:
+                if loaded_from_run_cfg and hydra_config_path.parent.is_dir():
                     _write_text_atomic(hydra_config_path, original_yaml)
-                base_cfg = OmegaConf.load(saved_run_cfg_path)
+                base_cfg = OmegaConf.load(io.StringIO(original_yaml))
                 # The saved run decides whether W&B is on, and the composed cfg still
                 # holds the raw CLI overrides: validate both before the overrides are
                 # read from hydra_cfg.overrides.task (reading resolves them).
-                _validate_cfg_if_wandb_enabled(base_cfg, extra_cfg=cfg)
-                cfg, cli_optim_overrides = _apply_resume_overrides(
-                    base_cfg,
-                    task_overrides=hydra_cfg.overrides.task,
-                    allow_unchanged_protected=True,
-                )
-            elif (
-                cli_mode and hydra_config_path.is_file() and hasattr(OmegaConf, "load")
-            ):
-                base_cfg = OmegaConf.load(hydra_config_path)
                 _validate_cfg_if_wandb_enabled(base_cfg, extra_cfg=cfg)
                 cfg, cli_optim_overrides = _apply_resume_overrides(
                     base_cfg,
