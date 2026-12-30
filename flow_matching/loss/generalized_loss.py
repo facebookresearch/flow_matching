@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import importlib
 import inspect
 import sys
 from typing import Any, cast, Optional
@@ -22,21 +23,26 @@ _VALID_REDUCTIONS = ("mean", "sum", "none")
 _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 _TORCH_MM = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
 try:
-    from torch.fx.experimental import proxy_tensor as _PROXY_TENSOR_MOD
+    from torch.fx.experimental import (
+        proxy_tensor as _PROXY_TENSOR_MOD,
+        symbolic_shapes as _SYMBOLIC_SHAPES_MOD,
+    )
 
     _GET_PROXY_MODE = getattr(
         _PROXY_TENSOR_MOD,
         "get_proxy_mode",
         getattr(_PROXY_TENSOR_MOD, "get_innermost_proxy_mode", None),
     )
+    _GUARD_OR_FALSE = getattr(_SYMBOLIC_SHAPES_MOD, "guard_or_false", None)
 except ImportError:  # pragma: no cover
     _GET_PROXY_MODE = None
+    _GUARD_OR_FALSE = None
 _PRE_DISPATCH_KEY = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", None)
 if _TORCH_MM == (2, 3):
     # Work around an upstream PyTorch 2.3 bug where lazy-importing Dynamo inside
     # a custom autograd.Function jvp transform on a cold process raises
     # `clone is not supported by NestedIntSymNode` from nested_tensor.py.
-    import torch.nested._internal.nested_tensor  # noqa: F401
+    importlib.import_module("torch.nested._internal.nested_tensor")
 
 
 def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
@@ -125,8 +131,9 @@ def _kl_bracket_pure(
     x_t: Tensor,
     acc_dtype: torch.dtype,
     compiling: bool = False,
+    in_make_fx: bool = False,
 ) -> Tensor:
-    """Pure-PyTorch exact generalized-KL bracket for compile, functorch, forward AD, and 2nd-order AD.
+    """Pure-PyTorch exact generalized-KL bracket for compile, export, trace, make_fx, functorch, and AD.
 
     Promotes ``logits`` once before ``max``/``gather``/``sum``, detaches only the
     shift constant ``c = z_max.detach()`` while keeping ``e_max = exp(z[argmax] - c)``
@@ -168,9 +175,8 @@ def _kl_bracket_pure(
         _TORCH_MM >= (2, 15)
         and compiling
         and logits.is_cuda
-        and torch.fx.experimental.symbolic_shapes.guard_or_false(
-            logits.numel() == vocab_size
-        )
+        and _GUARD_OR_FALSE is not None
+        and _GUARD_OR_FALSE(logits.numel() == vocab_size)
     ):
         # Single-row out-of-place scatter avoids a PyTorch 2.16 Inductor reduction
         # scheduler assertion on xnumel == 1 with large V (e.g. (1, 50257)) without
@@ -239,7 +245,15 @@ def _kl_bracket_pure(
         fn_nan = (
             _ZeroSafeNanPropagateLegacyFn
             if (compiling and _TORCH_MM < (2, 4))
-            else (_ZeroSafeNanPropagateFn if compiling else _ZeroSafeNanPropagateJvpFn)
+            else (
+                _ZeroSafeNanPropagateFn
+                if compiling
+                else (
+                    _ZeroSafeNanPropagateTraceFn
+                    if in_make_fx
+                    else _ZeroSafeNanPropagateJvpFn
+                )
+            )
         )
         return cast(Tensor, fn_nan.apply(out, logits_acc, an_s))
     nan_scale = torch.where(
@@ -522,6 +536,17 @@ class _ZeroSafeNanPropagateJvpFn(_ZeroSafeNanPropagateFn):
         return torch.where(an_s, base.new_full((), float("nan")), base)
 
 
+class _ZeroSafeNanPropagateTraceFn(_ZeroSafeNanPropagateJvpFn):
+    """``make_fx`` variant keeping ``logits_acc`` live in forward and isolated in backward."""
+
+    @staticmethod
+    def forward(out: Tensor, logits_acc: Tensor, an_s: Tensor) -> Tensor:
+        nan_scale = torch.where(
+            an_s, torch.full_like(out, float("nan")), torch.zeros_like(out)
+        )
+        return out + nan_scale * torch.where(an_s, logits_acc.sum(dim=-1), 0.0)
+
+
 def _zero_safe_nan_propagate_backward(
     ctx: Any, grad_out: Tensor
 ) -> tuple[Tensor, Tensor, None]:
@@ -789,15 +814,18 @@ class MixturePathGeneralizedKL(_Loss):
     :math:`p_{1|t} \to 0`). With ``float64`` ``t``, the softmax runs in
     ``float64`` (about 4x the logits bytes at peak for ``float32`` logits and
     8x for ``bfloat16`` logits); pass ``float32`` ``t`` to keep the
-    native-dtype pass. Under ``torch.compile``, functorch transforms, or
-    forward-mode AD, evaluates the equivalent ``arange``-masked pure tensor
-    formulation.
+    native-dtype pass. Under ``torch.compile``, ``torch.export``,
+    ``torch.jit.trace``, ``make_fx``, functorch transforms, or forward-mode AD,
+    evaluates the equivalent ``arange``-masked pure tensor formulation.
 
     Note:
         Unselected singular-endpoint and all-``-inf`` rows are isolated from
-        shared parameter and time gradients in eager mode on all supported
-        PyTorch versions and under ``torch.compile(..., fullgraph=True)`` on
-        PyTorch ``>= 2.2``.
+        shared parameter and time gradients in eager mode, joint ``make_fx`` /
+        ``aot_function`` capture, and under ``torch.compile(..., fullgraph=True)``
+        on PyTorch ``>= 2.2``. Forward-only graph capture (``make_fx``,
+        ``torch.jit.trace``, ``torch.export``) preserves removable masked
+        hazards (``0 / 0``, ``0 * (-inf)``, ``inf * 0``), while unmasked
+        singularities follow plain ATen backward rules.
 
     Args:
         path (MixtureDiscreteProbPath): Probability path (x-prediction training).
@@ -917,15 +945,43 @@ class MixturePathGeneralizedKL(_Loss):
             if _TORCH_IS_COMPILING is not None
             else "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
         )
-        use_pure = (
+        # Checking ``compiling`` first keeps proxy/TLS/functorch probes out of
+        # Dynamo (and covers both strict and non-strict torch.export, which
+        # report compiling).  Under make_fx capture, route to the out-of-place
+        # pure bracket (avoiding inlined scatter_ version errors on logit-grad
+        # replay) and the pre-division-masked general rate path.
+        proxy_mode = (
+            _GET_PROXY_MODE()
+            if (not compiling and _GET_PROXY_MODE is not None)
+            else None
+        )
+        in_make_fx = (not compiling) and (
+            (proxy_mode is not None and getattr(proxy_mode, "enable_tracing", True))
+            or (
+                _PRE_DISPATCH_KEY is not None
+                and bool(
+                    torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY)
+                )
+            )
+        )
+        in_capture_or_transform = (
             compiling
             or torch.jit.is_tracing()
+            or in_make_fx
             or torch._C._are_functorch_transforms_active()
+        )
+        use_pure = (
+            in_capture_or_transform
             or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
         )
         if use_pure:
             bracket = _kl_bracket_pure(
-                logits, x_1_long, x_t_long, acc_dtype, compiling=compiling
+                logits,
+                x_1_long,
+                x_t_long,
+                acc_dtype,
+                compiling=compiling,
+                in_make_fx=in_make_fx,
             )
         else:
             bracket = cast(
@@ -960,24 +1016,11 @@ class MixturePathGeneralizedKL(_Loss):
             )
         ) or has_rate_fwd_ad
 
-        # Take the fast path only in plain eager calls: torch.compile and
-        # torch.export (both report compiling), jit.trace and make_fx capture use
-        # the general path, which masks before the division, so a graph traced
-        # with constant t stays finite when replayed with differentiable t at
-        # t = 1.  Checking ``compiling`` first keeps the probes out of Dynamo.
-        if (
-            not rate_needs_grad
-            and not compiling
-            and not torch.jit.is_tracing()
-            and not (_GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None)
-            and not (
-                _PRE_DISPATCH_KEY is not None
-                and bool(
-                    torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY)
-                )
-            )
-            and not torch._C._are_functorch_transforms_active()
-        ):
+        # Take the fast path only in plain eager calls: torch.compile,
+        # torch.export, jit.trace, make_fx, and functorch use the general path,
+        # which masks before the division so a graph traced with constant t
+        # stays finite when replayed with differentiable t at t = 1.
+        if not rate_needs_grad and not in_capture_or_transform:
             # Fast path (99%+ of training/eval): compute rate = -d_kappa / (1 - kappa)
             # once at shape (B,) instead of broadcasting (B, L) float64 d_kappa & denom,
             # and skip unused time-gradient kernels in backward.
@@ -1000,10 +1043,7 @@ class MixturePathGeneralizedKL(_Loss):
             rate_exp = unsqueeze_to_match(rate_1d, bracket_rate)
             safe_rate = torch.where(zero_out, 0.0, rate_exp)
             safe_bracket = torch.where(zero_out, 0.0, bracket_rate)
-            if (
-                not (torch.is_grad_enabled() and safe_bracket.requires_grad)
-                or torch.jit.is_tracing()
-            ):
+            if not (torch.is_grad_enabled() and safe_bracket.requires_grad):
                 loss_rate = safe_rate * safe_bracket
             else:
                 loss_rate = cast(
