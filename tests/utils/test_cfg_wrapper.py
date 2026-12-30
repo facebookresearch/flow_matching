@@ -2065,7 +2065,7 @@ class TestCFGModelWrapper(unittest.TestCase):
                 #    multiplying so softmax never sees (+inf) - (+inf) = NaN!
                 for dt, w_big in (
                     (torch.float32, 1e37),
-                    (torch.float64, 1e306),
+                    (torch.float64, 1e307),
                 ):
                     u_pos = torch.tensor([[1e-30, 1.0]], dtype=dt, device=dev)
                     c_pos = torch.tensor(
@@ -2109,9 +2109,12 @@ class TestCFGModelWrapper(unittest.TestCase):
                     atol=1e-6,
                 )
                 emp_p = torch.empty(2, 0, device=dev)
-                self.assertEqual(
-                    tuple(_blend_cfg(emp_p, emp_p, 1e37, "log_prob").shape), (2, 0)
-                )
+                for w_emp in (1e37, -1e37):
+                    try:
+                        out_emp = _blend_cfg(emp_p, emp_p, w_emp, "log_prob")
+                    except IndexError as exc:
+                        self.fail(f"empty last axis raised {exc!r}")
+                    self.assertEqual(tuple(out_emp.shape), (2, 0))
 
                 # 2. guidance_interval preserves exact cross-sample (batched=False)
                 #    and cross-feature gradients while isolating downstream blend
@@ -2240,6 +2243,222 @@ class TestCFGModelWrapper(unittest.TestCase):
             )
         finally:
             torch._dynamo.reset()
+
+    def test_log_prob_zero_dim_outputs_and_class_varying_interval_masks(
+        self,
+    ) -> None:
+        class _OneClassModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Optional[Tensor]) -> Tensor:
+                return torch.ones((), device=x.device)
+
+        class _LabelProbModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                return x + y
+
+        class _SoftmaxPlusLabelModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                return x.softmax(dim=-1) + y
+
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                # 1. A 0-D log_prob output is a one-class distribution: exactly 1.0
+                #    at every scale, inside and outside guidance_interval.
+                for w0 in (0.75, 2.0, -2.0, 1e37):
+                    for interval in ((0.0, 1.0), (0.2, 0.8)):
+                        cfg0 = CFGModelWrapper(
+                            _OneClassModel(),
+                            uncond_kwargs={"y": None},
+                            guidance_scale=w0,
+                            guidance_interval=interval,
+                            mode="log_prob",
+                            batched=False,
+                        )
+                        try:
+                            out0 = cfg0(
+                                torch.zeros(3, device=dev),
+                                torch.tensor(0.5, device=dev),
+                                y=torch.zeros(3, device=dev),
+                            )
+                        except IndexError as exc:
+                            self.fail(f"0-D log_prob output raised {exc!r}")
+                        self.assertEqual(tuple(out0.shape), ())
+                        self.assertEqual(float(out0.item()), 1.0)
+
+                # 2. Class-varying times: inactive classes with no conditional mass
+                #    leave the guided distribution, which stays exact over the active
+                #    classes: p ~ u^(1 - w) * c^w (hand-computed oracle).
+                yc = torch.tensor(
+                    [[0.6, 0.4, 0.0], [0.0, 1.0, 0.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                yu = torch.tensor(
+                    [[0.3, 0.5, 0.2], [0.0, 1.0, 0.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                t_cls = torch.tensor(
+                    [[0.5, 0.5, 0.9], [0.9, 0.5, 0.9]],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                for w_cls in (0.75, 2.0, -2.0):
+                    e0 = 0.3 ** (1.0 - w_cls) * 0.6**w_cls
+                    e1 = 0.5 ** (1.0 - w_cls) * 0.4**w_cls
+                    expected = torch.tensor(
+                        [[e0 / (e0 + e1), e1 / (e0 + e1), 0.0], [0.0, 1.0, 0.0]],
+                        dtype=torch.float64,
+                        device=dev,
+                    )
+                    for batched_cls in (False, True):
+                        cfg_cls = CFGModelWrapper(
+                            _LabelProbModel(),
+                            uncond_kwargs={"y": yu},
+                            guidance_scale=w_cls,
+                            guidance_interval=(0.2, 0.8),
+                            mode="log_prob",
+                            batched=batched_cls,
+                        )
+                        out_cls = cfg_cls(
+                            torch.zeros(2, 3, dtype=torch.float64, device=dev),
+                            t_cls,
+                            y=yc,
+                        )
+                        torch.testing.assert_close(
+                            out_cls, expected, rtol=1e-12, atol=1e-12
+                        )
+
+                # 3. A row with no active class blends matched constants, so a NaN
+                #    conditional entry there cannot reach the other entries' gradients
+                #    (d out[1, 0] / d x[1] is the softmax Jacobian [0.25, -0.25]).
+                nan_c = torch.tensor([[0.0, 0.0], [0.0, float("nan")]], device=dev)
+                for batched_nan in (False, True):
+                    cfg_nan = CFGModelWrapper(
+                        _SoftmaxPlusLabelModel(),
+                        uncond_kwargs={"y": torch.zeros(2, 2, device=dev)},
+                        guidance_scale=2.0,
+                        guidance_interval=(0.2, 0.8),
+                        mode="log_prob",
+                        batched=batched_nan,
+                    )
+                    x_nan = torch.zeros(2, 2, device=dev, requires_grad=True)
+                    out_nan = cfg_nan(
+                        x_nan, torch.tensor([0.5, 0.9], device=dev), y=nan_c
+                    )
+                    self.assertEqual(float(out_nan[1, 0].item()), 0.5)
+                    (g_nan,) = torch.autograd.grad(out_nan[1, 0], (x_nan,))
+                    torch.testing.assert_close(
+                        g_nan[1],
+                        torch.tensor([0.25, -0.25], device=dev),
+                        rtol=0.0,
+                        atol=1e-7,
+                    )
+
+    def test_log_prob_extreme_scale_derivatives_and_centering_edges(self) -> None:
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                # 1. |w| above float32 finfo.max keeps the full scale in derivatives:
+                #    d q0 / d c0 = w * q0 * q1 / c0 = w / 2 for c = u = [0.5, 0.5]
+                #    (a 2^-64 cotangent keeps the exact value representable).
+                c_eq = torch.tensor([[0.5, 0.5]], device=dev)
+                u_eq = torch.tensor([[0.5, 0.5]], device=dev)
+                cot = torch.tensor(2.0**-64, device=dev)
+                for w_x in (1e39, 1e40, -1e40):
+                    c_g = c_eq.clone().requires_grad_(True)
+                    q_x = _blend_cfg(c_g, u_eq, w_x, "log_prob")
+                    torch.testing.assert_close(q_x, c_eq, rtol=0.0, atol=0.0)
+                    (g_x,) = torch.autograd.grad(q_x[0, 0], (c_g,), grad_outputs=cot)
+                    exp_g = 0.5 * w_x * 2.0**-64
+                    torch.testing.assert_close(
+                        g_x,
+                        torch.tensor([[exp_g, -exp_g]], device=dev),
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+                    jvp_x = torch.func.jvp(
+                        lambda cc: _blend_cfg(cc, u_eq, w_x, "log_prob")[0, 0],
+                        (c_eq,),
+                        (torch.tensor([[2.0**-64, 0.0]], device=dev),),
+                    )
+                    self.assertAlmostEqual(
+                        float(jvp_x[1].item()) / exp_g, 1.0, delta=1e-6
+                    )
+                # Winning coordinates at |w| = 1e39 in every float32-accumulated dtype.
+                for dt_w in (torch.float32, torch.float16, torch.bfloat16):
+                    c_w = torch.tensor([[0.75, 0.25]], dtype=dt_w, device=dev)
+                    u_w = torch.tensor([[0.5, 0.5]], dtype=dt_w, device=dev)
+                    for w_w, exp_w in ((1e39, [1.0, 0.0]), (-1e39, [0.0, 1.0])):
+                        torch.testing.assert_close(
+                            _blend_cfg(c_w, u_w, w_w, "log_prob"),
+                            torch.tensor([exp_w], dtype=dt_w, device=dev),
+                            rtol=0.0,
+                            atol=0.0,
+                        )
+
+                # 2. Masked classes never set the shift: a float16 zero clamps at
+                #    2^-24 while the float32 uncond zero clamps at 2^-149, so the
+                #    masked class has the largest log gap (86.6) but must stay out.
+                c_mix = torch.tensor(
+                    [[0.75, 0.25, 0.0]], dtype=torch.float16, device=dev
+                )
+                u_mix = torch.tensor([[1e-30, 1.0, 0.0]], device=dev)
+                torch.testing.assert_close(
+                    _blend_cfg(c_mix, u_mix, 1e38, "log_prob"),
+                    torch.tensor([[1.0, 0.0, 0.0]], device=dev),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+                # 3. Just below finfo(float32).max * 1e-2 the uncentered product
+                #    3.35e36 * log(1 / 2^-148) = 3.44e38 overflows: centering is on.
+                c_th = torch.tensor([[1.0 - 2.0**-24, 2.0**-24]], device=dev)
+                u_th = torch.tensor([[2.0**-148, 1.0]], device=dev)
+                torch.testing.assert_close(
+                    _blend_cfg(c_th, u_th, 3.35e36, "log_prob"),
+                    torch.tensor([[1.0, 0.0]], device=dev),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+    def test_log_prob_near_one_anchor_band(self) -> None:
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(309)
+            logits = torch.randn(2, 64, 16, dtype=torch.float64)
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                pc = logits[0].softmax(dim=-1).float().to(dev)
+                pu = logits[1].softmax(dim=-1).float().to(dev)
+                lc, lu = pc.log(), pu.log()
+                # Ordinary scales away from w = 1 keep the original evaluation order
+                # bit for bit (fixed-seed sampling with these posteriors reproduces).
+                for w_o in (0.75, 0.9, 1.1, 1.25, 1.4):
+                    torch.testing.assert_close(
+                        _blend_cfg(pc, pu, w_o, "log_prob"),
+                        torch.softmax(lu + w_o * (lc - lu), dim=-1),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                # Close to w = 1 the (1 - w) term stays exact in float32 VJPs. With
+                # p_u = (x, 1 - x) and p_c = (0.5, 0.5): q0 = sigmoid(L),
+                # L = (1 - w) * log(x / (1 - x)), d q0 / d x = q0 q1 (1 - w) / (x (1 - x)).
+                x32 = float(torch.tensor(0.3, dtype=torch.float32).item())
+                for w_n in (1.0 - 2.0**-10, 1.0 + 2.0**-10):
+                    x_n = torch.full((1, 1), x32, device=dev, requires_grad=True)
+                    q_n = _blend_cfg(
+                        torch.full((1, 2), 0.5, device=dev),
+                        torch.cat((x_n, 1.0 - x_n), dim=1),
+                        w_n,
+                        "log_prob",
+                    )
+                    (g_n,) = torch.autograd.grad(q_n[0, 0], (x_n,))
+                    l_n = (1.0 - w_n) * math.log(x32 / (1.0 - x32))
+                    q0_n = 1.0 / (1.0 + math.exp(-l_n))
+                    exp_n = q0_n * (1.0 - q0_n) * (1.0 - w_n) / (x32 * (1.0 - x32))
+                    self.assertAlmostEqual(float(g_n.item()) / exp_n, 1.0, delta=1e-6)
 
 
 if __name__ == "__main__":
