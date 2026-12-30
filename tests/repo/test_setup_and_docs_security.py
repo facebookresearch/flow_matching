@@ -426,6 +426,31 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                 b'<svg xmlns="http://www.w3.org/2000/svg">'
                 b"<rect filter=\"url(#a) url('#b')\" clip-path='url(\"#c\")'/></svg>"
             )
+            # Each url()/CSS rule rejects its own case (the reason is checked, so a
+            # case rejected by a different rule cannot hide a removed rule).
+            for label, rect_attr, reason in (
+                ("css_comment", b'fill="url(#a) /*x*/"', "CSS comment"),
+                (
+                    "unclosed_second_url",
+                    b'filter="url(#a) url(https://evil.example/f.svg#x"',
+                    "malformed url",
+                ),
+                ("mismatched_quotes", b'fill="url(\'#a&quot;)"', "external url"),
+                (
+                    "image_func",
+                    b"mask=\"image('https://evil.example/x.png')\"",
+                    "unsafe SVG attribute value",
+                ),
+            ):
+                with (
+                    self.subTest(svg_rule=label),
+                    self.assertRaisesRegex(ValueError, reason),
+                ):
+                    mod._validate_safe_svg(
+                        b'<svg xmlns="http://www.w3.org/2000/svg"><rect '
+                        + rect_attr
+                        + b"/></svg>"
+                    )
 
             # Each encoding check fails for its own reason: a bare ValueError can also
             # come from expat (invalid UTF-8 without a declaration) or from str.encode.

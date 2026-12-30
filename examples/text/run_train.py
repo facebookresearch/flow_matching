@@ -7,7 +7,6 @@
 # which is released under MIT license
 
 import importlib.util
-import io
 import math
 import os
 import secrets
@@ -390,16 +389,27 @@ def _apply_resume_overrides(
 
 
 def resolve_resume_config(
-    cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
+    cfg: DictConfig,
+    task_overrides: Optional[Sequence[str]] = None,
+    saved_run_cfg_text: Optional[str] = None,
 ) -> Tuple[DictConfig, str]:
-    """Load saved run config for `load_dir` while preserving explicit CLI overrides."""
+    """Load saved run config for `load_dir` while preserving explicit CLI overrides.
+
+    ``saved_run_cfg_text`` is the already-read ``checkpoints/run_config.yaml`` text of
+    ``load_dir``; passing it avoids reading the file a second time.
+    """
     work_dir = cfg.load_dir
-    _, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
+    root_dir, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
     if not ckpt_path.is_file():
         raise FileNotFoundError(
             f"Explicit resume checkpoint does not exist: {ckpt_path}"
         )
-    loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+    if saved_run_cfg_text is None:
+        loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+    else:
+        loaded_cfg = checkpointing._parse_cfg_text(
+            saved_run_cfg_text, root_dir / "checkpoints" / "run_config.yaml"
+        )
     _validate_cfg_if_wandb_enabled(loaded_cfg, extra_cfg=cfg)
     loaded_cfg, _ = _apply_resume_overrides(loaded_cfg, task_overrides=task_overrides)
     return loaded_cfg, work_dir
@@ -548,6 +558,7 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                     cfg.load_dir = resolved_load_dir
     cli_optim_overrides: list = []
     if is_resume:
+        saved_yaml: Optional[str] = None
         if hasattr(RunMode, "RUN") and hasattr(hydra_cfg, "mode"):
             hydra_output_dir = _resolve_hydra_output_dir(hydra_cfg)
             root_dir, _ = checkpointing._resolve_root_and_checkpoint(cfg.load_dir)
@@ -563,8 +574,11 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                     hydra_config_path = root_dir / ".hydra" / "config.yaml"
                     if hydra_config_path.parent.is_dir():
                         _write_text_atomic(hydra_config_path, saved_yaml)
+        # Parse the same text that was copied to .hydra/config.yaml (single read).
         cfg, work_dir = resolve_resume_config(
-            cfg, task_overrides=hydra_cfg.overrides.task
+            cfg,
+            task_overrides=hydra_cfg.overrides.task,
+            saved_run_cfg_text=saved_yaml,
         )
     else:
         work_dir = _resolve_hydra_output_dir(hydra_cfg)
@@ -599,7 +613,10 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
             if original_yaml is not None:
                 if loaded_from_run_cfg and hydra_config_path.parent.is_dir():
                     _write_text_atomic(hydra_config_path, original_yaml)
-                base_cfg = OmegaConf.load(io.StringIO(original_yaml))
+                base_cfg = checkpointing._parse_cfg_text(
+                    original_yaml,
+                    saved_run_cfg_path if loaded_from_run_cfg else hydra_config_path,
+                )
                 # The saved run decides whether W&B is on, and the composed cfg still
                 # holds the raw CLI overrides: validate both before the overrides are
                 # read from hydra_cfg.overrides.task (reading resolves them).

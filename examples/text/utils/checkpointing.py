@@ -159,7 +159,14 @@ def _read_regular_text_bounded(
 ) -> str:
     """Read a UTF-8 config file following user symlinks without blocking on FIFOs."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(os.fspath(path), flags)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        # A dangling symlink is a broken config, not a missing one: never let
+        # callers fall back to another config file.
+        if os.path.islink(path):
+            raise ValueError(f"Config file at {path} is a dangling symlink.") from None
+        raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -179,15 +186,23 @@ def _read_regular_text_bounded(
             os.close(fd)
 
 
+def _parse_cfg_text(yaml_text: str, path: Path) -> OmegaConf:
+    """Parse config text read from path; YAML errors still name the file."""
+    stream = io.StringIO(yaml_text)
+    # PyYAML reports getattr(stream, "name", "<file>") in error marks.
+    setattr(stream, "name", os.path.abspath(path))
+    return OmegaConf.load(stream)
+
+
 def load_cfg_from_path(work_dir: str) -> OmegaConf:
     root_dir, _ = _resolve_root_and_checkpoint(work_dir)
-    run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
+    cfg_path = root_dir / "checkpoints" / "run_config.yaml"
     try:
-        yaml_text = _read_regular_text_bounded(run_cfg_path)
+        yaml_text = _read_regular_text_bounded(cfg_path)
     except FileNotFoundError:
         cfg_path = root_dir / ".hydra/config.yaml"
         yaml_text = _read_regular_text_bounded(cfg_path)
-    return OmegaConf.load(io.StringIO(yaml_text))
+    return _parse_cfg_text(yaml_text, cfg_path)
 
 
 def load_model_from_path(
