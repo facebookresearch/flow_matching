@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import inspect
+import itertools
 import math
 import unittest
 from typing import Callable, List, Tuple, Union
@@ -22,6 +23,7 @@ from flow_matching.path.scheduler import (
 from flow_matching.solver import MixtureDiscreteEulerSolver
 from flow_matching.utils import ModelWrapper
 from torch import Tensor
+from torch.utils._python_dispatch import TorchDispatchMode
 
 
 class _ConstantPosterior(ModelWrapper):
@@ -52,6 +54,35 @@ class _SyncArmingPosterior(ModelWrapper):
         return probs.to(device=x.device).expand(*x.shape, probs.shape[-1])
 
 
+class _StopAtFirstModelCall(Exception):
+    pass
+
+
+class _StoppingPosterior(ModelWrapper):
+    def __init__(self) -> None:
+        super().__init__(torch.nn.Identity())
+
+    def forward(self, x: Tensor, t: Tensor, **extras: object) -> Tensor:
+        raise _StopAtFirstModelCall
+
+
+class _RandomOpSpy(TorchDispatchMode):
+    """Records (op, numel, dtype) of every random ATen op."""
+
+    _RANDOM = ("rand", "multinomial", "uniform_", "exponential_", "normal", "bernoulli")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: List[Tuple[str, int, torch.dtype]] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        name = func.overloadpacket.__name__
+        if name.startswith(self._RANDOM):
+            self.calls.append((name, out.numel(), out.dtype))
+        return out
+
+
 class _CustomQuadraticConvex(ConvexScheduler):
     def __call__(self, t: Tensor) -> SchedulerOutput:
         return SchedulerOutput(
@@ -71,6 +102,9 @@ class TestDiscreteDenoiseFinalStep(unittest.TestCase):
         sig = inspect.signature(MixtureDiscreteEulerSolver.sample)
         self.assertIn("denoise_final_step", sig.parameters)
         self.assertIs(sig.parameters["denoise_final_step"].default, True)
+        self.assertIs(
+            sig.parameters["denoise_final_step"].kind, inspect.Parameter.KEYWORD_ONLY
+        )
 
         probs = torch.tensor([0.1, 0.9], dtype=torch.float32)
         model = _ConstantPosterior(probs)
@@ -80,14 +114,26 @@ class TestDiscreteDenoiseFinalStep(unittest.TestCase):
             vocabulary_size=2,
         )
         x_init = torch.zeros((2, 3), dtype=torch.long)
-        for bad in (0, 1, None, "true", torch.tensor(True), np.bool_(True)):
+        for bad, type_name in (
+            (0, "int"),
+            (1, "int"),
+            (None, "NoneType"),
+            ("true", "str"),
+            (torch.tensor(True), "torch.Tensor"),
+            (np.bool_(True), f"numpy.{type(np.bool_(True)).__qualname__}"),
+        ):
             with self.subTest(bad=bad):
-                with self.assertRaises(TypeError):
+                with self.assertRaisesRegex(
+                    TypeError,
+                    f"^denoise_final_step must be a bool, got {type_name}\\.$",
+                ):
                     solver.sample(
                         x_init=x_init,
                         step_size=0.5,
                         denoise_final_step=bad,  # type: ignore[arg-type]
                     )
+        with self.assertRaises(TypeError):
+            solver.sample(x_init, 0.5, 0.0, torch.float32, None, False, False, False)  # type: ignore[call-arg]
         self.assertEqual(model.call_count, 0)
 
         with self.assertRaises(AssertionError):
@@ -109,6 +155,37 @@ class TestDiscreteDenoiseFinalStep(unittest.TestCase):
                 denoise_final_step=False,
             )
         self.assertEqual(model.call_count, 0)
+
+    def test_callable_div_free_evaluated_for_every_euler_step(self) -> None:
+        """A callable div_free is evaluated once per Euler step, before the first model call."""
+        x_init = torch.zeros((2, 3), dtype=torch.long)
+        stopping = MixtureDiscreteEulerSolver(
+            model=_StoppingPosterior(),
+            path=MixtureDiscreteProbPath(CondOTScheduler()),
+            vocabulary_size=2,
+        )
+        for grid, mode, expected_t in (
+            ([0.0, 0.25, 0.5, 0.75], True, [0.0, 0.25]),
+            ([0.0, 0.25, 0.5, 0.75], False, [0.0, 0.25, 0.5]),
+            ([0.25, 0.5], True, [0.25]),
+            ([0.25, 0.5], False, [0.25]),
+        ):
+            with self.subTest(grid=grid, denoise_final_step=mode):
+                seen_t: List[float] = []
+
+                def recording_div_free(t: Tensor, seen: List[float] = seen_t) -> float:
+                    seen.append(float(t.item()))
+                    return 0.0
+
+                with self.assertRaises(_StopAtFirstModelCall):
+                    stopping.sample(
+                        x_init=x_init,
+                        step_size=None,
+                        div_free=recording_div_free,
+                        time_grid=torch.tensor(grid),
+                        denoise_final_step=mode,
+                    )
+                self.assertEqual(seen_t, expected_t)
 
     def test_prefix_parity_intermediates_step_size_and_empty_batches(self) -> None:
         """denoise_final_step=False matches prefix states, return_intermediates, float step_size, and empty batches."""
@@ -221,9 +298,22 @@ class TestDiscreteDenoiseFinalStep(unittest.TestCase):
                             return_intermediates=False,
                             denoise_final_step=False,
                         )
+                    with torch.random.fork_rng(devices=fork_devs):
+                        if dev == "cuda":
+                            torch.cuda.manual_seed(5678)
+                        else:
+                            torch.default_generator.manual_seed(5678)
+                        long_traj = solver.sample(
+                            x_init=x_init,
+                            step_size=0.25,
+                            div_free=1.0,
+                            time_grid=torch.tensor([0.0, 0.25, 0.5, 1.0]),
+                            return_intermediates=True,
+                        )
                     self.assertEqual(traj.shape, (4, *x_init.shape))
                     self.assertTrue(torch.equal(traj[-1], final_only))
                     self.assertTrue(torch.equal(traj[-2], final_only))
+                    self.assertTrue(torch.equal(long_traj[2], final_only))
 
                 for empty_shape in ((0, 3), (2, 0)):
                     with self.subTest(
@@ -390,9 +480,15 @@ class TestDiscreteDenoiseFinalStep(unittest.TestCase):
             ]
             for s_name, sched in cuda_scheds:
                 for g in cuda_grids:
-                    for df_name, df in cuda_dfs:
+                    for (df_name, df), mode in itertools.product(
+                        cuda_dfs, (True, False)
+                    ):
                         with self.subTest(
-                            cuda_sync=True, sched=s_name, grid=g.tolist(), df=df_name
+                            cuda_sync=True,
+                            sched=s_name,
+                            grid=g.tolist(),
+                            df=df_name,
+                            denoise_final_step=mode,
                         ):
                             sync_model = _SyncArmingPosterior(
                                 torch.tensor([0.2, 0.8], dtype=torch.float32)
@@ -410,18 +506,71 @@ class TestDiscreteDenoiseFinalStep(unittest.TestCase):
                                     devices=[torch.cuda.current_device()]
                                 ):
                                     torch.cuda.manual_seed(101)
-                                    out_c = cuda_solver.sample(
-                                        x_init=x_cuda,
-                                        step_size=None,
-                                        div_free=df,
-                                        time_grid=g,
-                                        denoise_final_step=False,
-                                    )
+                                    try:
+                                        out_c = cuda_solver.sample(
+                                            x_init=x_cuda,
+                                            step_size=None,
+                                            div_free=df,
+                                            time_grid=g,
+                                            denoise_final_step=mode,
+                                        )
+                                    except RuntimeError as exc:
+                                        if "synchroniz" not in str(exc):
+                                            raise
+                                        self.fail(
+                                            f"CUDA sync after the first model call: {exc}"
+                                        )
                             finally:
                                 torch.cuda.set_sync_debug_mode(prev_mode)
                             self.assertTrue(sync_model.armed)
                             self.assertEqual(out_c.device.type, "cuda")
                             self.assertEqual(out_c.shape, x_cuda.shape)
+
+    def test_random_draws_per_step_and_default_parity(self) -> None:
+        """False draws the final step's Euler uniforms; omitting the flag equals True bitwise."""
+        solver = MixtureDiscreteEulerSolver(
+            model=_ConstantPosterior(torch.tensor([0.1, 0.3, 0.6])),
+            path=MixtureDiscreteProbPath(CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=torch.tensor([0.5, 0.3, 0.2], dtype=torch.float64),
+        )
+        x_init = torch.zeros((4, 5), dtype=torch.long)
+        n = x_init.numel()
+        x1_draw = ("multinomial", n, torch.int64)
+        u = ("rand", n, torch.float64)
+        # (div_free, time_grid, uniforms drawn by one Euler step)
+        cases: List[Tuple[float, List[float], List[Tuple[str, int, torch.dtype]]]] = [
+            (0.0, [0.2, 0.4, 0.6], [u]),
+            (1.5, [0.2, 0.4, 0.6], [u] * 4),
+            (1.5, [0.0, 0.5], [u] * 2),  # k_t == 0 entrance step
+        ]
+        for df, grid, euler_draws in cases:
+            n_steps = len(grid) - 1
+            expected_true: List[Tuple[str, int, torch.dtype]] = []
+            for i in range(n_steps):
+                expected_true += [x1_draw] + (euler_draws if i < n_steps - 1 else [])
+            expected_false = ([x1_draw] + euler_draws) * n_steps
+            runs = {}
+            for mode in ("omitted", True, False):
+                with self.subTest(div_free=df, grid=grid, mode=mode):
+                    kwargs = {} if mode == "omitted" else {"denoise_final_step": mode}
+                    spy = _RandomOpSpy()
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(3)
+                        with spy:
+                            out = solver.sample(
+                                x_init=x_init,
+                                step_size=None,
+                                div_free=df,
+                                time_grid=torch.tensor(grid),
+                                **kwargs,  # type: ignore[arg-type]
+                            )
+                        runs[mode] = (out, torch.get_rng_state())
+                    self.assertEqual(
+                        spy.calls, expected_false if mode is False else expected_true
+                    )
+            self.assertTrue(torch.equal(runs["omitted"][0], runs[True][0]))
+            self.assertTrue(torch.equal(runs["omitted"][1], runs[True][1]))
 
 
 if __name__ == "__main__":

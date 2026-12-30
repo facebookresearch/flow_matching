@@ -454,6 +454,7 @@ class MixtureDiscreteEulerSolver(Solver):
         time_grid: Optional[Tensor] = None,
         return_intermediates: bool = False,
         verbose: bool = False,
+        *,
         denoise_final_step: bool = True,
         **model_extras,
     ) -> Tensor:
@@ -496,14 +497,12 @@ class MixtureDiscreteEulerSolver(Solver):
             time_grid (Optional[Tensor]): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which uses ``torch.tensor([0.0, 1.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).
             return_intermediates (bool): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool): Whether to print progress bars. Defaults to False.
-            denoise_final_step (bool): If True (default), the final integration step
-                jumps directly to a sample drawn from the predicted posterior
-                ``p_{1|t}`` (denoising to ``t = 1``). If False, the final step runs
-                the same discretized CTMC Euler transition kernel used on earlier
-                steps, so partial trajectories ending at ``time_grid[-1] < 1`` match
-                the discretized prefix state at ``time_grid[-1]`` of a longer Euler
-                trajectory (converging to the exact path marginal as ``step_size -> 0``).
-                Defaults to True.
+            denoise_final_step (bool): Keyword-only. If True (default), the final
+                integration step jumps directly to a sample drawn from the predicted
+                posterior ``p_{1|t}`` (denoising to ``t = 1``). If False, the final
+                step runs the same discretized CTMC Euler transition kernel used on
+                earlier steps and returns the Euler state at ``time_grid[-1]`` (see
+                Notes). Defaults to True.
             **model_extras: Additional input for the model.
 
         Notes:
@@ -517,7 +516,25 @@ class MixtureDiscreteEulerSolver(Solver):
             ``model(x_t, t)`` (including when ``time_grid[-1] < 1.0`` such as
             ``[0, 1 - eps]``). When ``denoise_final_step=False``, the final
             step runs the same discretized CTMC Euler transition kernel as
-            earlier steps.
+            earlier steps. With the same seed, the result then equals the
+            state at ``time_grid[-1]`` of a longer run whose discretization
+            has the same points up to ``time_grid[-1]`` (the same explicit
+            ``time_grid`` prefix, or a ``step_size`` grid on which
+            ``time_grid[-1]`` is a grid point: a ``step_size`` that does not
+            reach ``time_grid[-1]`` in whole steps ends with a shorter step)
+            and whose ``div_free`` callable returns the same values and draws
+            no random numbers. As the step size goes to 0, its law converges
+            to the marginal of the CTMC defined by ``model`` (the path
+            marginal ``p_t`` when ``model`` returns the exact posterior). At
+            ``time_grid[-1] == 1`` the result is not denoised: a coordinate
+            whose sampled ``x_1`` always differs from its token (for example
+            a mask token) keeps that token with probability ``exp(-H_n)`` for
+            ``CondOTScheduler``, ``div_free=0`` and ``n`` uniform steps from
+            ``t = 0`` (``H_n`` is the harmonic number; 5.3% for ``n = 10``).
+            The final step also draws its uniforms (one ``torch.rand`` of the
+            state's shape when ``div_free`` is 0 at that step, up to four
+            when it is positive), so the generator state after sampling
+            differs from ``denoise_final_step=True``.
             Repeated checkpoints do not cause additional model evaluations.
             A callable ``div_free`` is evaluated and validated before sampling
             starts (before any model calls)—once for every non-final step (and
@@ -560,9 +577,13 @@ class MixtureDiscreteEulerSolver(Solver):
         if not isinstance(x_init, Tensor):
             raise TypeError(f"x_init must be a Tensor, got {type(x_init).__name__}.")
         if type(denoise_final_step) is not bool:
-            raise TypeError(
-                f"denoise_final_step must be a bool, got {type(denoise_final_step).__name__}."
+            bad_type = type(denoise_final_step)
+            type_name = (
+                bad_type.__qualname__
+                if bad_type.__module__ == "builtins"
+                else f"{bad_type.__module__}.{bad_type.__qualname__}"
             )
+            raise TypeError(f"denoise_final_step must be a bool, got {type_name}.")
         if type(return_intermediates) is not bool:
             raise TypeError(
                 f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
