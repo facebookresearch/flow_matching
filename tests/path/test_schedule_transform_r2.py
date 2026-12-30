@@ -2123,7 +2123,10 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
         """_is_finite_real avoids bool(SymBool) and guards non-finite/overflowing SymFloat values."""
         import dis
         import sys
+        import warnings
         from fractions import Fraction
+
+        import numpy as np
 
         from flow_matching.path.scheduler.schedule_transform import _is_finite_real
 
@@ -2165,6 +2168,29 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
             torch.tensor(float("nan")),
         ):
             self.assertFalse(_is_finite_real(nonfinite_val))
+
+        # NumPy >= 2 (NEP 50) casts a Python float operand to a float16/float32
+        # scalar's dtype, so abs(val) <= sys.float_info.max on such a scalar
+        # overflows in the cast (FloatingPointError under np.errstate(over="raise"),
+        # RuntimeWarning by default). NumPy < 2 promotes to float64 instead.
+        if int(np.__version__.split(".")[0]) >= 2:
+            for np_val, np_expected in (
+                (np.float32(0.25), True),
+                (np.float16(-65504.0), True),
+                (np.float32(float("inf")), False),
+                (np.float16(float("-inf")), False),
+                (np.float32(float("nan")), False),
+            ):
+                with np.errstate(over="raise"):
+                    try:
+                        np_got = _is_finite_real(np_val)
+                    except FloatingPointError as exc:
+                        self.fail(f"_is_finite_real({np_val!r}) raised {exc!r}")
+                self.assertIs(np_got, np_expected)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    self.assertIs(_is_finite_real(np_val), np_expected)
+                self.assertEqual([str(w.message) for w in caught], [])
 
         torch_ver = tuple(
             int(p) for p in torch.__version__.split("+")[0].split(".")[:2]

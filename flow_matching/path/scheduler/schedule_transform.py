@@ -79,20 +79,26 @@ def _uses_default_convex_snr_inverse(scheduler: Scheduler) -> bool:
 
 
 # Module-level float64 max: an inline ``sys.float_info.max`` does not trace
-# under Dynamo on PyTorch 2.1.2 and 2.5.1. For ShapeEnv SymFloat symbols
-# (SymPy assumption real=True), ``abs(val) < float("inf")`` folds to True with
-# no guard, so ``abs(val) <= _FLOAT_MAX`` adds the guard (and is False for NaN).
-# The ``< inf`` test stays for types narrower than float64 (for example 0-D
-# float32 tensors), where ``_FLOAT_MAX`` rounds to inf.
+# under Dynamo on PyTorch 2.1.2 and 2.5.1.
 _FLOAT_MAX: float = sys.float_info.max
 
 
 def _is_finite_real(val: Any) -> bool:
-    """Return True if real scalar ``val`` is finite and ``abs(val) <= sys.float_info.max``."""
+    """Return True if real scalar ``val`` is finite (``math.isfinite`` that also handles SymFloat)."""
     # Branch instead of returning ``bool(...)``: Dynamo on PyTorch 2.6-2.7 cannot
     # trace the ``bool`` builtin on a SymBool, but guards a conditional jump on it.
-    if abs(val) < float("inf") and abs(val) <= _FLOAT_MAX:
-        return True
+    if val == val:
+        mag = abs(val)
+        # SymPy assumes ShapeEnv SymFloat symbols are real (so finite) and folds
+        # ``mag < inf`` to True with no guard; ``mag <= _FLOAT_MAX`` adds the
+        # guard. Only Python floats and SymFloats take this comparison (Dynamo
+        # reports a traced SymFloat as ``float``): for NumPy float16/float32
+        # scalars (NEP 50) and narrow 0-D tensors it would cast ``_FLOAT_MAX``
+        # to the narrow dtype, which overflows.
+        if mag < float("inf") and (
+            not isinstance(val, (float, torch.SymFloat)) or mag <= _FLOAT_MAX
+        ):
+            return True
     return False
 
 
