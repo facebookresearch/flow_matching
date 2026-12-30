@@ -3885,27 +3885,41 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
             return z.contiguous().view(int_view[z.dtype])
 
         with self.subTest(part=1):
-            # 1. Flush-to-zero: x1 - x0 of two close normal numbers flushes to 0, but rows
-            #    with t = 0 must still give +inf / -inf from the order of the endpoints.
-            for dt_f in (torch.float32, torch.float64):
-                tiny = torch.finfo(dt_f).tiny
-                near = float(
-                    torch.tensor(tiny, dtype=dt_f) * (1 + torch.finfo(dt_f).eps)
-                )
-                x0_f = torch.tensor([[tiny, near]], dtype=dt_f)
-                x1_f = torch.tensor([[near, tiny]], dtype=dt_f)
-                if not torch.set_flush_denormal(True):
-                    break
-                try:
-                    with torch.no_grad():
-                        dx_f = (
-                            AffineProbPath(PolynomialConvexScheduler(0.5))
-                            .sample(x0_f, x1_f, torch.zeros(1, dtype=dt_f))
-                            .dx_t
-                        )
-                finally:
-                    torch.set_flush_denormal(False)
-                self.assertEqual(dx_f.tolist(), [[math.inf, -math.inf]])
+            # 1. Flush-to-zero (isolated in a subprocess so the parent process's
+            #    MXCSR FTZ state is never mutated): x1 - x0 of two close normal
+            #    numbers flushes to 0, but rows with t = 0 must still give +inf / -inf
+            #    from the order of the endpoints.
+            import subprocess
+            import sys
+
+            ftz_script = (
+                "import math, torch\n"
+                "from flow_matching.path import AffineProbPath\n"
+                "from flow_matching.path.scheduler import PolynomialConvexScheduler\n"
+                "if torch.set_flush_denormal(True):\n"
+                "    for dt_f in (torch.float32, torch.float64):\n"
+                "        fi = torch.finfo(dt_f)\n"
+                "        tiny = fi.tiny\n"
+                "        near = float(torch.tensor(tiny, dtype=dt_f) * (1 + fi.eps))\n"
+                "        x0_f = torch.tensor([[tiny, near]], dtype=dt_f)\n"
+                "        x1_f = torch.tensor([[near, tiny]], dtype=dt_f)\n"
+                "        with torch.no_grad():\n"
+                "            dx_f = (\n"
+                "                AffineProbPath(PolynomialConvexScheduler(0.5))\n"
+                "                .sample(x0_f, x1_f, torch.zeros(1, dtype=dt_f))\n"
+                "                .dx_t\n"
+                "            )\n"
+                "        if dx_f.tolist() != [[math.inf, -math.inf]]:\n"
+                "            raise AssertionError(f'{dt_f}: {dx_f.tolist()}')\n"
+            )
+            res_ftz = subprocess.run(
+                [sys.executable, "-c", ftz_script],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            msg_ftz = res_ftz.stderr or res_ftz.stdout
+            self.assertEqual(res_ftz.returncode, 0, msg=msg_ftz)
 
         with self.subTest(part=2):
             # 2. A cotangent subclass that rejects in-place ops (VPScheduler VJP, t = 1 rows).
