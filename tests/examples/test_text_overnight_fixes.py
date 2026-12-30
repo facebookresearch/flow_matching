@@ -8,12 +8,9 @@ import importlib
 import importlib.machinery
 import importlib.util
 import pathlib
-import sys
-import types
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List
 from unittest.mock import patch
 
 import torch
@@ -24,63 +21,18 @@ _TEXT_DIR = str(_REPO_ROOT / "examples" / "text")
 _HAS_OMEGACONF = importlib.util.find_spec("omegaconf") is not None
 _HAS_EINOPS = importlib.util.find_spec("einops") is not None
 
-_TEXT_ROOT_NAMES = ("data", "logic", "model", "scripts", "utils", "train", "run_train")
-
-
-def _make_stub_module(name: str, is_package: bool = False) -> types.ModuleType:
-    mod = types.ModuleType(name)
-    mod.__spec__ = importlib.machinery.ModuleSpec(
-        name, loader=None, is_package=is_package
+if __package__:
+    from ._example_test_utils import (
+        dummy_hf_stubs as _dummy_hf_stubs,
+        make_stub_module as _make_stub_module,
+        scoped_text_env as _scoped_text_env,
     )
-    if is_package:
-        mod.__path__ = []  # type: ignore[attr-defined]
-    return mod
-
-
-def _dummy_hf_stubs() -> Dict[str, Any]:
-    ds_mod = _make_stub_module("datasets")
-    ds_mod.DatasetDict = dict  # type: ignore[attr-defined]
-    ds_mod.load_dataset = lambda *a, **kw: None  # type: ignore[attr-defined]
-    tr_mod = _make_stub_module("transformers", is_package=True)
-    tr_mod.GPT2TokenizerFast = SimpleNamespace(from_pretrained=lambda *a, **kw: None)  # type: ignore[attr-defined]
-    tu_mod = _make_stub_module("transformers.tokenization_utils")
-    tu_mod.PreTrainedTokenizer = object  # type: ignore[attr-defined]
-    tr_mod.tokenization_utils = tu_mod  # type: ignore[attr-defined]
-    return {
-        "datasets": ds_mod,
-        "transformers": tr_mod,
-        "transformers.tokenization_utils": tu_mod,
-    }
-
-
-@contextmanager
-def _scoped_text_env(stubs: Optional[Dict[str, Any]] = None) -> Iterator[None]:
-    saved_path = list(sys.path)
-    stub_keys = set(stubs.keys()) if stubs else set()
-    saved_mods = {
-        k: v
-        for k, v in sys.modules.items()
-        if k in _TEXT_ROOT_NAMES
-        or any(k.startswith(f"{r}.") for r in _TEXT_ROOT_NAMES)
-        or k in stub_keys
-    }
-    for k in list(saved_mods.keys()):
-        sys.modules.pop(k, None)
-    if stubs:
-        sys.modules.update(stubs)
-    sys.path.insert(0, _TEXT_DIR)
-    try:
-        yield
-    finally:
-        for k in list(sys.modules.keys()):
-            if (
-                k in _TEXT_ROOT_NAMES
-                or any(k.startswith(f"{r}.") for r in _TEXT_ROOT_NAMES)
-                or k in stub_keys
-            ):
-                sys.modules.pop(k, None)
-        sys.modules.update(saved_mods)
-        sys.path[:] = saved_path
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        dummy_hf_stubs as _dummy_hf_stubs,
+        make_stub_module as _make_stub_module,
+        scoped_text_env as _scoped_text_env,
+    )
 
 
 class TestTextOvernightFixes(unittest.TestCase):

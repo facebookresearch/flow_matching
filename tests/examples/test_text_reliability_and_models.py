@@ -14,9 +14,8 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, List, Optional
 from unittest.mock import patch
 
 import torch
@@ -29,71 +28,33 @@ _HAS_HYDRA = importlib.util.find_spec("hydra") is not None
 _HAS_EINOPS = importlib.util.find_spec("einops") is not None
 _HAS_TQDM = importlib.util.find_spec("tqdm") is not None
 
-_TEXT_ROOT_NAMES = ("data", "logic", "model", "scripts", "utils", "train", "run_train")
-
-
-@contextmanager
-def _scoped_text_env(stubs: Optional[Dict[str, Any]] = None) -> Iterator[None]:
-    saved_path = list(sys.path)
-    stub_keys = set(stubs.keys()) if stubs else set()
-    saved_mods = {
-        k: v
-        for k, v in sys.modules.items()
-        if k in _TEXT_ROOT_NAMES
-        or k.startswith(tuple(f"{n}." for n in _TEXT_ROOT_NAMES))
-        or k in stub_keys
-    }
-    for k in list(saved_mods):
-        sys.modules.pop(k, None)
-    if stubs:
-        sys.modules.update(stubs)
-    sys.path.insert(0, _TEXT_DIR)
-    try:
-        yield
-    finally:
-        for k in list(sys.modules):
-            if (
-                k in _TEXT_ROOT_NAMES
-                or k.startswith(tuple(f"{n}." for n in _TEXT_ROOT_NAMES))
-                or k in stub_keys
-            ):
-                sys.modules.pop(k, None)
-        sys.modules.update(saved_mods)
-        sys.path[:] = saved_path
+if __package__:
+    from ._example_test_utils import (
+        dummy_hf_stubs as _base_hf_stubs,
+        make_stub_module as _make_stub_module,
+        scoped_text_env as _scoped_text_env,
+    )
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        dummy_hf_stubs as _base_hf_stubs,
+        make_stub_module as _make_stub_module,
+        scoped_text_env as _scoped_text_env,
+    )
 
 
 def _dummy_hf_stubs() -> Dict[str, Any]:
-    ds_mod = types.ModuleType("datasets")
-    ds_mod.DatasetDict = dict  # type: ignore[attr-defined]
-    ds_mod.load_dataset = lambda *a, **kw: None  # type: ignore[attr-defined]
-
-    tf_mod = types.ModuleType("transformers")
-    tf_mod.GPT2TokenizerFast = object  # type: ignore[attr-defined]
-    tf_mod.GPT2LMHeadModel = object  # type: ignore[attr-defined]
-
-    tf_tok = types.ModuleType("transformers.tokenization_utils")
-    tf_tok.PreTrainedTokenizer = object  # type: ignore[attr-defined]
-
-    stubs: Dict[str, Any] = {
-        "datasets": ds_mod,
-        "transformers": tf_mod,
-        "transformers.tokenization_utils": tf_tok,
-    }
+    stubs = _base_hf_stubs()
     if not _HAS_OMEGACONF:
-        oc_stub = types.ModuleType("omegaconf")
-        oc_stub.__path__ = []  # type: ignore[attr-defined]
-        oc_stub.OmegaConf = SimpleNamespace(is_config=lambda _x: False)  # type: ignore[attr-defined]
-        oc_dc = types.ModuleType("omegaconf.dictconfig")
-        oc_dc.DictConfig = dict  # type: ignore[attr-defined]
+        oc_stub = _make_stub_module(
+            "omegaconf",
+            {"OmegaConf": SimpleNamespace(is_config=lambda _x: False)},
+            is_package=True,
+        )
+        oc_dc = _make_stub_module("omegaconf.dictconfig", {"DictConfig": dict})
         stubs["omegaconf"] = oc_stub
         stubs["omegaconf.dictconfig"] = oc_dc
     if not _HAS_TQDM:
-        tq = types.ModuleType("tqdm")
-        tq.tqdm = lambda it, **kw: it  # type: ignore[attr-defined]
-        stubs["tqdm"] = tq
-    for mod_name, mod_obj in stubs.items():
-        if getattr(mod_obj, "__spec__", None) is None:
-            mod_obj.__spec__ = importlib.util.spec_from_loader(mod_name, None)
+        stubs["tqdm"] = _make_stub_module("tqdm", {"tqdm": lambda it, **kw: it})
     return stubs
 
 
@@ -418,7 +379,8 @@ class TestTextReliabilityAndModels(unittest.TestCase):
                 logits_ref.flatten(0, 1), torch.zeros(16, dtype=torch.long)
             )
             loss_ref.backward()
-            assert b_ref.grad is not None
+            if b_ref.grad is None:
+                self.fail("missing reference float32 cross-entropy gradient")
             g0 = captured_grads[0][0]
             self.assertLess(float(g0.item()), -1e-6)
             torch.testing.assert_close(g0.float(), b_ref.grad[0], rtol=1e-2, atol=1e-7)

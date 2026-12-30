@@ -8,11 +8,9 @@ import gc
 import importlib
 import importlib.util
 import pathlib
-import sys
 import unittest
 import weakref
-from contextlib import contextmanager
-from typing import Iterator, List
+from typing import List
 
 import torch
 import torch.nn as nn
@@ -27,40 +25,21 @@ _HAS_EINOPS = importlib.util.find_spec("einops") is not None
 _HAS_OMEGACONF = importlib.util.find_spec("omegaconf") is not None
 
 
+if __package__:
+    from ._example_test_utils import (
+        load_module_from_file,
+        scoped_sys_path as _scoped_dir,
+    )
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        load_module_from_file,
+        scoped_sys_path as _scoped_dir,
+    )
+
+
 def _load_timestep_embedder_module():
     """Load timestep_embedder.py directly without pulling optional einops via model/__init__.py."""
-    spec = importlib.util.spec_from_file_location(
-        "_test_r3_timestep_embedder", _TIMESTEP_EMBEDDER_PATH
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-@contextmanager
-def _scoped_dir(directory: str, top_names: tuple) -> Iterator[None]:
-    added = directory not in sys.path
-    if added:
-        sys.path.insert(0, directory)
-    prefixes = tuple(f"{name}." for name in top_names)
-    saved = {
-        k: sys.modules[k]
-        for k in list(sys.modules)
-        if k in top_names or k.startswith(prefixes)
-    }
-    try:
-        for k in list(saved):
-            sys.modules.pop(k, None)
-        yield
-    finally:
-        for k in [
-            k for k in list(sys.modules) if k in top_names or k.startswith(prefixes)
-        ]:
-            sys.modules.pop(k, None)
-        sys.modules.update(saved)
-        if added and directory in sys.path:
-            sys.path.remove(directory)
+    return load_module_from_file(_TIMESTEP_EMBEDDER_PATH, "_test_r3_timestep_embedder")
 
 
 class TestExamplesR3Models(unittest.TestCase):

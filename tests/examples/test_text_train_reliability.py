@@ -15,7 +15,7 @@ import tempfile
 import types
 import unittest
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List
 from unittest.mock import patch
 
 import torch
@@ -28,53 +28,22 @@ _HAS_HYDRA = importlib.util.find_spec("hydra") is not None
 _MISSING = object()
 
 
-def _make_stub_module(
-    name: str, attrs: Optional[Dict[str, Any]] = None
-) -> types.ModuleType:
-    mod = types.ModuleType(name)
-    mod.__spec__ = importlib.util.spec_from_loader(name, None)
-    if attrs:
-        for k, v in attrs.items():
-            setattr(mod, k, v)
-    return mod
+if __package__:
+    from ._example_test_utils import (
+        load_module_from_file as _load_module_from_file,
+        make_stub_module as _make_stub_module,
+        scoped_text_env as _shared_scoped_text_env,
+    )
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        load_module_from_file as _load_module_from_file,
+        make_stub_module as _make_stub_module,
+        scoped_text_env as _shared_scoped_text_env,
+    )
 
 
-@contextmanager
-def _scoped_text_modules(
-    extra_stubs: Optional[Dict[str, types.ModuleType]] = None,
-) -> Iterator[None]:
-    added = _TEXT_DIR not in sys.path
-    if added:
-        sys.path.insert(0, _TEXT_DIR)
-    top_names = ("data", "logic", "model", "utils", "train", "run_train")
-    prefixes = tuple(f"{name}." for name in top_names)
-    saved_local = {
-        k: sys.modules[k]
-        for k in list(sys.modules)
-        if k in top_names or k.startswith(prefixes)
-    }
-    stubs: Dict[str, types.ModuleType] = {}
-    if extra_stubs:
-        stubs.update(extra_stubs)
-    saved_stubs: Dict[str, Any] = {k: sys.modules.get(k, _MISSING) for k in stubs}
-    try:
-        for k in list(saved_local):
-            sys.modules.pop(k, None)
-        sys.modules.update(stubs)
-        yield
-    finally:
-        for k in [
-            k for k in list(sys.modules) if k in top_names or k.startswith(prefixes)
-        ]:
-            sys.modules.pop(k, None)
-        sys.modules.update(saved_local)
-        for k, old in saved_stubs.items():
-            if old is _MISSING:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = old
-        if added and _TEXT_DIR in sys.path:
-            sys.path.remove(_TEXT_DIR)
+def _scoped_text_modules(extra_stubs: Any = None) -> Any:
+    return _shared_scoped_text_env(stubs=extra_stubs)
 
 
 class _DummySampler:
@@ -247,12 +216,9 @@ class TestTextTrainReliability(unittest.TestCase):
                     sys.modules["einops"] = _make_stub_module(
                         "einops", {"repeat": lambda tensor, *_a, **_kw: tensor}
                     )
-                spec = importlib.util.spec_from_file_location(
-                    "_test_text_rotary_isolated", rotary_path
+                rot_mod = _load_module_from_file(
+                    str(rotary_path), "_test_text_rotary_isolated"
                 )
-                assert spec is not None and spec.loader is not None
-                rot_mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(rot_mod)
             finally:
                 if need_einops_stub:
                     if prev_einops is _MISSING:
@@ -297,13 +263,10 @@ class TestTextTrainReliability(unittest.TestCase):
             def parse_overrides(self, _items: Any) -> List[Any]:
                 return []
 
-        real_dist_utils = importlib.util.spec_from_file_location(
+        dist_utils_mod = _load_module_from_file(
+            str(pathlib.Path(_TEXT_DIR) / "utils" / "dist_utils.py"),
             "utils.dist_utils",
-            pathlib.Path(_TEXT_DIR) / "utils" / "dist_utils.py",
         )
-        assert real_dist_utils is not None and real_dist_utils.loader is not None
-        dist_utils_mod = importlib.util.module_from_spec(real_dist_utils)
-        real_dist_utils.loader.exec_module(dist_utils_mod)
 
         stubs: Dict[str, types.ModuleType] = {
             "train": _make_stub_module(

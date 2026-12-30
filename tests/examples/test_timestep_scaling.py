@@ -21,13 +21,12 @@ import torch
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
-def _load_module(rel_path: str, name: str):
-    path = _REPO_ROOT / rel_path
-    spec = importlib.util.spec_from_file_location(name, str(path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+if __package__:
+    from ._example_test_utils import load_module_from_file as _load_module
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        load_module_from_file as _load_module,
+    )
 
 
 @contextmanager
@@ -265,8 +264,8 @@ class TestTimestepScaling(unittest.TestCase):
             encoding="utf-8"
         )
         match = re.search(r"^\s*time_factor:\s*([0-9]+(?:\.[0-9]+)?)\b", cfg_text, re.M)
-        self.assertIsNotNone(match)
-        assert match is not None
+        if match is None:
+            self.fail("examples/text/configs/config.yaml missing time_factor entry")
         cfg_time_factor = float(match.group(1))
         self.assertEqual(cfg_time_factor, 1000.0)
 

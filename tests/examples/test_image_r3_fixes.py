@@ -14,8 +14,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
-from typing import Any, Iterator, List
+from typing import Any, List
 from unittest.mock import patch
 
 import numpy as np
@@ -31,30 +30,12 @@ _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 _HAS_PIL = importlib.util.find_spec("PIL") is not None
 
 
-@contextmanager
-def _scoped_image_env() -> Iterator[None]:
-    added = _IMAGE_DIR not in sys.path
-    if added:
-        sys.path.insert(0, _IMAGE_DIR)
-    top_names = ("models", "training", "train", "train_arg_parser", "submitit_train")
-    prefixes = tuple(f"{n}." for n in top_names)
-    saved = {
-        k: sys.modules[k]
-        for k in list(sys.modules)
-        if k in top_names or k.startswith(prefixes)
-    }
-    try:
-        for k in list(saved):
-            sys.modules.pop(k, None)
-        yield
-    finally:
-        for k in [
-            k for k in list(sys.modules) if k in top_names or k.startswith(prefixes)
-        ]:
-            sys.modules.pop(k, None)
-        sys.modules.update(saved)
-        if added and _IMAGE_DIR in sys.path:
-            sys.path.remove(_IMAGE_DIR)
+if __package__:
+    from ._example_test_utils import scoped_image_env as _scoped_image_env
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        scoped_image_env as _scoped_image_env,
+    )
 
 
 def _three_rank_empty_shard_worker(

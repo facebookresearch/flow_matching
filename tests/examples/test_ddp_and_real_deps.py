@@ -11,8 +11,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
-from typing import Iterator
 
 import torch
 import torch.distributed as dist
@@ -98,30 +96,12 @@ def _run_ddp_unet_worker(rank: int, world_size: int, store_path: str) -> None:
         dist.destroy_process_group()
 
 
-@contextmanager
-def _scoped_sys_path(directory: str, shadowed: tuple) -> Iterator[None]:
-    prev_modules = dict(sys.modules)
-    stashed = {}
-    for name in list(sys.modules.keys()):
-        if name in shadowed or any(name.startswith(f"{pkg}.") for pkg in shadowed):
-            stashed[name] = sys.modules.pop(name)
-    sys.path.insert(0, directory)
-    try:
-        yield
-    finally:
-        if directory in sys.path:
-            sys.path.remove(directory)
-        for name in list(sys.modules.keys()):
-            if name not in prev_modules:
-                mod = sys.modules.get(name)
-                mod_file = getattr(mod, "__file__", None)
-                if (
-                    name in shadowed
-                    or any(name.startswith(f"{pkg}.") for pkg in shadowed)
-                    or (isinstance(mod_file, str) and mod_file.startswith(directory))
-                ):
-                    sys.modules.pop(name, None)
-        sys.modules.update(stashed)
+if __package__:
+    from ._example_test_utils import scoped_sys_path as _scoped_sys_path
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        scoped_sys_path as _scoped_sys_path,
+    )
 
 
 class TestDDPAndRealExampleDeps(unittest.TestCase):

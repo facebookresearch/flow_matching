@@ -7,10 +7,7 @@
 import importlib
 import math
 import os
-import sys
 import unittest
-from contextlib import contextmanager
-from typing import Iterable, Iterator
 
 import torch
 
@@ -18,40 +15,12 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")
 _IMAGE_DIR = os.path.join(_REPO_ROOT, "examples", "image")
 
 
-def _path_is_under(path: str, directory: str) -> bool:
-    try:
-        return os.path.commonpath([os.path.abspath(path), directory]) == directory
-    except ValueError:
-        return False
-
-
-def _module_under_directory(mod: object, directory: str) -> bool:
-    mod_file = getattr(mod, "__file__", None)
-    if isinstance(mod_file, str) and _path_is_under(mod_file, directory):
-        return True
-    mod_path = getattr(mod, "__path__", None)
-    if isinstance(mod_path, Iterable):
-        return any(
-            isinstance(entry, str) and _path_is_under(entry, directory)
-            for entry in mod_path
-        )
-    return False
-
-
-@contextmanager
-def _scoped_image_path() -> Iterator[None]:
-    prev_modules = set(sys.modules.keys())
-    sys.path.insert(0, _IMAGE_DIR)
-    try:
-        yield
-    finally:
-        if _IMAGE_DIR in sys.path:
-            sys.path.remove(_IMAGE_DIR)
-        for name in list(sys.modules.keys()):
-            if name not in prev_modules and _module_under_directory(
-                sys.modules[name], _IMAGE_DIR
-            ):
-                sys.modules.pop(name, None)
+if __package__:
+    from ._example_test_utils import scoped_image_env as _scoped_image_path
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        scoped_image_env as _scoped_image_path,
+    )
 
 
 def _reference_qkv_attention(
@@ -340,8 +309,10 @@ class TestImageUNetSDPA(unittest.TestCase):
                                     primal_y, tangent_y = (
                                         torch.autograd.forward_ad.unpack_dual(dual_y)
                                     )
-                                    self.assertIsNotNone(tangent_y)
-                                    assert tangent_y is not None
+                                    if tangent_y is None:
+                                        self.fail(
+                                            "forward AD unpack_dual returned None tangent"
+                                        )
                                     torch.testing.assert_close(
                                         primal_y.double(), y_ref, rtol=tol, atol=tol
                                     )
@@ -667,7 +638,10 @@ class TestImageUNetSDPA(unittest.TestCase):
                     finally:
                         F.scaled_dot_product_attention = orig_sdpa  # type: ignore[assignment]
                     self.assertEqual(sdpa_calls, 2)
-                    assert x_n.grad is not None and x_sc.grad is not None
+                    if x_n.grad is None or x_sc.grad is None:
+                        self.fail(
+                            "expected non-None input gradients for SDPA parity check"
+                        )
                     self.assertIsNot(x_sc, x_n)
                     torch.testing.assert_close(
                         x_sc.grad, x_n.grad, rtol=1e-5, atol=1e-5

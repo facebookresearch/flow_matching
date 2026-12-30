@@ -12,14 +12,13 @@ import logging
 import os
 import pathlib
 import socket
-import sys
 import tempfile
 import time
 import types
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from contextlib import redirect_stderr
 from types import SimpleNamespace
-from typing import Any, Iterator, List
+from typing import Any, List
 from unittest.mock import patch
 
 import torch
@@ -35,59 +34,20 @@ _HAS_TQDM = importlib.util.find_spec("tqdm") is not None
 _HAS_WANDB = importlib.util.find_spec("wandb") is not None
 
 
-@contextmanager
-def _scoped_text_env(extra_stubs: dict | None = None) -> Iterator[None]:
-    added = _TEXT_DIR not in sys.path
-    if added:
-        sys.path.insert(0, _TEXT_DIR)
-    top_names = ("data", "logic", "model", "scripts", "utils", "train", "run_train")
-    prefixes = tuple(f"{n}." for n in top_names)
-    saved = {
-        k: sys.modules[k]
-        for k in list(sys.modules)
-        if k in top_names or k.startswith(prefixes)
-    }
-    saved_stubs = {}
-    if extra_stubs:
-        for k, v in extra_stubs.items():
-            saved_stubs[k] = sys.modules.get(k)
-            sys.modules[k] = v
-    try:
-        for k in list(saved):
-            sys.modules.pop(k, None)
-        yield
-    finally:
-        for k in [
-            k for k in list(sys.modules) if k in top_names or k.startswith(prefixes)
-        ]:
-            sys.modules.pop(k, None)
-        sys.modules.update(saved)
-        for k, orig in saved_stubs.items():
-            if orig is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = orig
-        if added and _TEXT_DIR in sys.path:
-            sys.path.remove(_TEXT_DIR)
+if __package__:
+    from ._example_test_utils import (
+        dummy_hf_stubs as _dummy_hf_stubs,
+        scoped_text_env as _shared_scoped_text_env,
+    )
+else:
+    from _example_test_utils import (  # type: ignore[import-not-found,no-redef]
+        dummy_hf_stubs as _dummy_hf_stubs,
+        scoped_text_env as _shared_scoped_text_env,
+    )
 
 
-def _dummy_hf_stubs() -> dict:
-    ds_mod = types.ModuleType("datasets")
-    ds_mod.DatasetDict = dict  # type: ignore[attr-defined]
-    ds_mod.load_dataset = lambda *a, **kw: None  # type: ignore[attr-defined]
-
-    tf_mod = types.ModuleType("transformers")
-    tf_mod.GPT2TokenizerFast = object  # type: ignore[attr-defined]
-    tf_mod.GPT2LMHeadModel = object  # type: ignore[attr-defined]
-
-    tf_tok = types.ModuleType("transformers.tokenization_utils")
-    tf_tok.PreTrainedTokenizer = object  # type: ignore[attr-defined]
-
-    return {
-        "datasets": ds_mod,
-        "transformers": tf_mod,
-        "transformers.tokenization_utils": tf_tok,
-    }
+def _scoped_text_env(extra_stubs: Any = None) -> Any:
+    return _shared_scoped_text_env(stubs=extra_stubs)
 
 
 class TestTextR3Fixes(unittest.TestCase):
