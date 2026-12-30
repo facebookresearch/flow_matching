@@ -2099,22 +2099,96 @@ class TestCFGModelWrapper(unittest.TestCase):
                         .item()
                     )
 
-                # 2. guidance_interval isolates x.grad and forward-AD tangents on
-                #    outside-interval rows even when the unconditional branch produces
-                #    NaN (both modes, batched=False and batched=True)!
-                yc = torch.tensor([[0.0, 1.0], [0.0, 1.0]], device=dev)
+                # Scale > float32 finfo.max (1e40) on equal [0.5, 0.5] stays [0.5, 0.5]
+                # (no inf * 0 = NaN), and empty last axis (2, 0) stays empty!
+                eq_p = torch.tensor([[0.5, 0.5]], device=dev)
+                torch.testing.assert_close(
+                    _blend_cfg(eq_p, eq_p, 1e40, "log_prob"),
+                    eq_p,
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+                emp_p = torch.empty(2, 0, device=dev)
+                self.assertEqual(
+                    tuple(_blend_cfg(emp_p, emp_p, 1e37, "log_prob").shape), (2, 0)
+                )
+
+                # 2. guidance_interval preserves exact cross-sample (batched=False)
+                #    and cross-feature gradients while isolating downstream blend
+                #    overflows (finite model Jacobian with matched inactive masks)!
+                class _BatchMeanModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return x.mean(dim=0, keepdim=True).expand_as(x) + y
+
+                class _FlipModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return x.flip(-1) + y
+
+                x_bm = torch.tensor(
+                    [[1.0, -1.0], [3.0, 1.0], [0.0, 2.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                for w_bm in (0.0, 2.0):
+                    cfg_bm = CFGModelWrapper(
+                        _BatchMeanModel(),
+                        uncond_kwargs={"y": torch.ones_like(x_bm)},
+                        guidance_scale=w_bm,
+                        guidance_interval=(0.2, 0.8),
+                        mode="linear",
+                        batched=False,
+                    )
+                    out_bm = cfg_bm(
+                        x_bm,
+                        torch.tensor([0.5, 0.9, 0.9], dtype=torch.float64, device=dev),
+                        y=torch.zeros_like(x_bm),
+                    )
+                    (g_bm,) = torch.autograd.grad(out_bm[0, 0], (x_bm,))
+                    self.assertAlmostEqual(
+                        float(g_bm[1, 0].item()), 1.0 / 3.0, places=12
+                    )
+
+                for batched_fl in (False, True):
+                    x_fl = torch.tensor(
+                        [[1.0, 2.0], [3.0, 4.0]],
+                        dtype=torch.float64,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    cfg_fl = CFGModelWrapper(
+                        _FlipModel(),
+                        uncond_kwargs={"y": torch.ones_like(x_fl)},
+                        guidance_scale=2.0,
+                        guidance_interval=(0.2, 0.8),
+                        mode="linear",
+                        batched=batched_fl,
+                    )
+                    out_fl = cfg_fl(
+                        x_fl,
+                        torch.tensor(
+                            [[0.5, 0.9], [0.5, 0.9]], dtype=torch.float64, device=dev
+                        ),
+                        y=torch.zeros_like(x_fl),
+                    )
+                    (g_fl,) = torch.autograd.grad(out_fl[0, 0], (x_fl,))
+                    self.assertAlmostEqual(float(g_fl[0, 1].item()), 1.0, places=12)
+
+                # Constant NaN on an inactive unconditional row stays isolated by the
+                # matched safe_cond/safe_uncond downstream mask (both modes & batching).
+                class _AddYModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return x + y
+
+                yc = torch.tensor([[0.2, 0.8], [0.3, 0.7]], device=dev)
                 yu = torch.tensor(
-                    [[1.0, 0.0], [float("nan"), float("nan")]], device=dev
+                    [[0.4, 0.6], [float("nan"), float("nan")]], device=dev
                 )
                 t_mix = torch.tensor([0.5, 0.9], device=dev)
-                m_sm = _SoftmaxAddModel()
-                x_ref = torch.zeros(2, 2, device=dev, requires_grad=True)
-                ref_out = m_sm(x_ref, t_mix, y=yc)
-                (ref_gx,) = torch.autograd.grad(ref_out[1, 0], (x_ref,))
                 for mode in ("linear", "log_prob"):
                     for batched in (False, True):
                         cfg = CFGModelWrapper(
-                            m_sm,
+                            _AddYModel(),
                             uncond_kwargs={"y": yu},
                             guidance_scale=2.0,
                             guidance_interval=(0.2, 0.8),
@@ -2123,33 +2197,33 @@ class TestCFGModelWrapper(unittest.TestCase):
                         )
                         x_in = torch.zeros(2, 2, device=dev, requires_grad=True)
                         out = cfg(x_in, t_mix, y=yc)
-                        torch.testing.assert_close(
-                            out[1], ref_out[1].detach(), rtol=1e-6, atol=1e-6
-                        )
+                        torch.testing.assert_close(out[1], yc[1], rtol=1e-6, atol=1e-6)
                         (gx,) = torch.autograd.grad(out[1, 0], (x_in,))
-                        self.assertTrue(torch.isfinite(gx).all().item())
                         torch.testing.assert_close(
-                            gx[1], ref_gx[1], rtol=1e-5, atol=1e-6
+                            gx[1],
+                            torch.tensor([1.0, 0.0], device=dev),
+                            rtol=1e-5,
+                            atol=1e-6,
                         )
-                        # Forward-mode AD (jvp) also keeps outside-interval tangent finite!
                         dx = torch.tensor([[0.0, 0.0], [1.0, -1.0]], device=dev)
                         jvp_out = torch.func.jvp(
                             lambda xx: cfg(xx, t_mix, y=yc),
                             (torch.zeros(2, 2, device=dev),),
                             (dx,),
                         )
-                        self.assertTrue(torch.isfinite(jvp_out[1][1]).all().item())
+                        torch.testing.assert_close(
+                            jvp_out[1][1], dx[1], rtol=1e-5, atol=1e-6
+                        )
 
-        # Compiled fullgraph=True with guidance_interval keeps outside-row isolation!
+        # Compiled fullgraph=True with guidance_interval and huge w = 2^122 keeps
+        # exact finite inactive-row gradients!
         try:
             torch._dynamo.reset()
             cfg_c = CFGModelWrapper(
                 _SoftmaxAddModel(),
-                uncond_kwargs={
-                    "y": torch.tensor([[1.0, 0.0], [float("nan"), float("nan")]])
-                },
-                guidance_scale=2.0,
-                guidance_interval=(0.2, 0.8),
+                uncond_kwargs={"y": torch.zeros(2, 2)},
+                guidance_scale=float(2**122),
+                guidance_interval=(0.25, 0.75),
                 mode="log_prob",
                 batched=True,
             )
@@ -2158,12 +2232,12 @@ class TestCFGModelWrapper(unittest.TestCase):
                 backend="aot_eager",
                 fullgraph=True,
             )
-            x_c = torch.zeros(2, 2, requires_grad=True)
-            out_c = comp_cfg(
-                x_c, torch.tensor([0.5, 0.9]), torch.tensor([[0.0, 1.0], [0.0, 1.0]])
-            )
+            x_c = torch.tensor([[0.0, 0.0], [1.0, 2.0]], requires_grad=True)
+            out_c = comp_cfg(x_c, torch.tensor([0.5, 0.875]), torch.zeros(2, 2))
             (gx_c,) = torch.autograd.grad(out_c[1, 0], (x_c,))
-            self.assertTrue(torch.isfinite(gx_c[1]).all().item())
+            torch.testing.assert_close(
+                gx_c[1], torch.tensor([0.19661193, -0.19661193]), rtol=1e-5, atol=1e-6
+            )
         finally:
             torch._dynamo.reset()
 
