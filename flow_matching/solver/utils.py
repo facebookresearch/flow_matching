@@ -24,7 +24,7 @@ _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", 
 
 def _is_compiling() -> bool:
     if _TORCH_IS_COMPILING is not None:
-        return _TORCH_IS_COMPILING()
+        return bool(_TORCH_IS_COMPILING())
     # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
     return "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
 
@@ -42,23 +42,59 @@ def _has_active_proxy_mode() -> bool:
     pt_mod = getattr(exp_mod, "proxy_tensor", None) if exp_mod is not None else None
     if pt_mod is None:
         return False
-    for getter_name in ("get_proxy_mode", "get_innermost_proxy_mode"):
-        getter = getattr(pt_mod, getter_name, None)
-        if getter is not None and getter() is not None:
+    # On PyTorch >= 2.5, get_proxy_mode() covers both regular and pre-dispatch
+    # PROXY infra modes and respects disable_proxy_modes_tracing().
+    get_proxy_mode = getattr(pt_mod, "get_proxy_mode", None)
+    if get_proxy_mode is not None:
+        return bool(get_proxy_mode() is not None)
+    proxy_cls = getattr(pt_mod, "ProxyTorchDispatchMode", None)
+    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
+    get_stack = getattr(pd, "_get_current_dispatch_mode_stack", None)
+    if (
+        proxy_cls is not None
+        and get_stack is not None
+        and any(
+            isinstance(m, proxy_cls) and getattr(m, "enable_tracing", True)
+            for m in get_stack()
+        )
+    ):
+        return True
+    # PyTorch 2.1-2.4 pre-dispatch tracing keeps its proxy mode off the regular
+    # stack and pushes a PreDispatchTorchFunctionMode.
+    pre_cls = getattr(pt_mod, "PreDispatchTorchFunctionMode", None)
+    get_tf = getattr(
+        getattr(torch, "overrides", None), "_get_current_function_mode_stack", None
+    )
+    if (
+        pre_cls is None
+        or get_tf is None
+        or not any(isinstance(m, pre_cls) for m in get_tf())
+    ):
+        return False
+    # PyTorch 2.4 disable_proxy_modes_tracing() unsets the pre-dispatch PROXY
+    # mode; PyTorch 2.1 has no such slot and keeps tracing inside it.
+    get_pre = getattr(
+        getattr(torch, "_ops", None), "_get_dispatch_mode_pre_dispatch", None
+    )
+    mode_keys = getattr(torch._C, "_TorchDispatchModeKey", None)
+    proxy_key = getattr(mode_keys, "PROXY", None)
+    if get_pre is not None and proxy_key is not None:
+        return get_pre(proxy_key) is not None
+    return True
+
+
+def _is_in_transform(*tensors: Tensor) -> bool:
+    if _is_compiling() or _has_active_proxy_mode() or torch.jit.is_tracing():
+        return True
+    for tensor in tensors:
+        if (
+            tensor.is_meta
+            or _is_fake_tensor(tensor)
+            or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
+            or (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
             return True
     return False
-
-
-def _is_in_transform(tensor: Tensor) -> bool:
-    if _is_compiling() or _has_active_proxy_mode():
-        return True
-    return (
-        tensor.is_meta
-        or _is_fake_tensor(tensor)
-        or torch.jit.is_tracing()
-        or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
-        or (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
-    )
 
 
 def _exact_abs_diff_f64(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
