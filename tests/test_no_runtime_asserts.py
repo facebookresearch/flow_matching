@@ -56,7 +56,10 @@ class TestNoRuntimeAsserts(unittest.TestCase):
                 "must_raise(lambda: RiemannianODESolver(Sphere(), M(torch.nn.Identity())).sample(torch.tensor([[1.,0.,0.]]), step_size=0.1, method='bad'))",
                 "must_raise(lambda: MixtureDiscreteEulerSolver(M(torch.nn.Identity()), MixtureDiscreteProbPath(CondOTScheduler()), vocabulary_size=3, source_distribution_p=torch.ones(2)))",
                 "must_raise(lambda: ConditionalFlowMatchingLoss(prediction_type='bad'), ValueError)",
-                "must_raise(lambda: sinkhorn_plan(torch.zeros(2, 3), torch.ones(2, 3), reg=0.0), ValueError)",
+                # Each sinkhorn_plan reg below is rejected by exactly one guard
+                # (reg=0.0 is rejected by both, so it pins neither under -O).
+                "must_raise(lambda: sinkhorn_plan(torch.zeros(2, 3), torch.ones(2, 3), reg=float('inf')), ValueError)",
+                "must_raise(lambda: sinkhorn_plan(torch.zeros(2, 3), torch.ones(2, 3), reg=1e-39), ValueError)",
                 "must_raise(lambda: CFGModelWrapper(M(torch.nn.Identity()), uncond_kwargs={'x': None}), ValueError)",
                 "must_raise(lambda: SDESolver(M(torch.nn.Identity()), CondOTScheduler()).sample(torch.zeros(2, 3), step_size=0.5, diffusion_coeff=-1.0), ValueError)",
                 "must_raise(lambda: edm_time_grid(0), ValueError)",
