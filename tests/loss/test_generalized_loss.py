@@ -1059,6 +1059,16 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
 
         from torch.fx.experimental.proxy_tensor import make_fx
 
+        def _replay_grad(
+            out: torch.Tensor, inputs: tuple[torch.Tensor, ...]
+        ) -> tuple[torch.Tensor, ...]:
+            # An in-place op inlined into the graph makes backward through a replay
+            # raise; report that as a failed check, not as a test error.
+            try:
+                return torch.autograd.grad(out, inputs)
+            except RuntimeError as exc:
+                self.fail(f"backward through the replayed graph raised: {exc}")
+
         modes: tuple[Literal["real", "fake", "symbolic"], ...] = (
             "real",
             "fake",
@@ -1101,7 +1111,7 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                         u = z_int.clone().requires_grad_(True)
                         out = gm(u, idx_int, idx_int.clone(), t_int)
                         torch.testing.assert_close(out, exp_loss, rtol=1e-12, atol=0.0)
-                        (gu,) = torch.autograd.grad(out, (u,))
+                        (gu,) = _replay_grad(out, (u,))
                         torch.testing.assert_close(gu, exp_gz, rtol=1e-12, atol=0.0)
 
         # Endpoint replay (aligned point mass at t=1 or t=0 + interior row) with BOTH
@@ -1141,7 +1151,7 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                         u_in = lg_ep.clone().requires_grad_(True)
                         t_in = t_rep.clone().requires_grad_(True)
                         out_ep = gm(u_in, x0_ep, x0_ep.clone(), t_in)
-                        gu_ep, gt_ep = torch.autograd.grad(out_ep, (u_in, t_in))
+                        gu_ep, gt_ep = _replay_grad(out_ep, (u_in, t_in))
                         torch.testing.assert_close(
                             gu_ep, gu_ref, rtol=1e-12, atol=1e-12
                         )
@@ -1176,7 +1186,7 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                             u_nf = torch.zeros((2, 3, 2), dtype=torch.float64)
                             u_nf[0] = bad_val
                             u_nf.requires_grad_(True)
-                            (gu_nf,) = torch.autograd.grad(
+                            (gu_nf,) = _replay_grad(
                                 gm(u_nf, idx_int, idx_int.clone(), t_int), (u_nf,)
                             )
                             self.assertTrue(torch.isnan(gu_nf[0]).all())
@@ -1193,9 +1203,7 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                 z_dt.clone().requires_grad_(True), i_dt, i_dt.clone(), t_dt
             )
             u_dt = z_dt.clone().requires_grad_(True)
-            (gu_dt,) = torch.autograd.grad(
-                gm_dt(u_dt, i_dt, i_dt.clone(), t_dt), (u_dt,)
-            )
+            (gu_dt,) = _replay_grad(gm_dt(u_dt, i_dt, i_dt.clone(), t_dt), (u_dt,))
             u_dt_r = z_dt.clone().requires_grad_(True)
             (gu_dt_r,) = torch.autograd.grad(
                 kl_co(u_dt_r, i_dt, i_dt.clone(), t_dt), (u_dt_r,)
@@ -1218,7 +1226,7 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         )
         u_zri = z_zri.clone().requires_grad_(True)
         t_zri = torch.tensor([0.0, 0.5], dtype=torch.float64, requires_grad=True)
-        gu_zri, gt_zri = torch.autograd.grad(
+        gu_zri, gt_zri = _replay_grad(
             gm_zri(u_zri, x1_zri, xt_zri, t_zri), (u_zri, t_zri)
         )
         self.assertTrue(torch.isfinite(gu_zri).all() and torch.isfinite(gt_zri).all())
@@ -1246,7 +1254,7 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         )
         u_c = z_int.clone().requires_grad_(True)
         t_c = t_int.clone().requires_grad_(True)
-        gu_c, gt_c = torch.autograd.grad(
+        gu_c, gt_c = _replay_grad(
             gm_cust(u_c, idx_int, idx_int.clone(), t_c), (u_c, t_c)
         )
         u_cr = z_int.clone().requires_grad_(True)
@@ -1368,12 +1376,22 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                 gw_dis.append(gw_d)
             return x_in + 1.0
 
-        _ = make_fx(_with_disabled, tracing_mode="real", pre_dispatch=False)(
-            torch.zeros(2, dtype=torch.float64)
-        )
-        self.assertEqual(exp_dis, [0])
-        self.assertEqual(len(gw_dis), 1)
-        self.assertTrue(torch.isfinite(gw_dis[0]).all())
+        torch_mm = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
+        for pre_disp in (False, True):
+            with self.subTest(
+                case="disable_proxy_modes_tracing", pre_dispatch=pre_disp
+            ):
+                exp_dis.clear()
+                gw_dis.clear()
+                _ = make_fx(_with_disabled, tracing_mode="real", pre_dispatch=pre_disp)(
+                    torch.zeros(2, dtype=torch.float64)
+                )
+                # PyTorch 2.1-2.2 still record ops inside the context under
+                # pre_dispatch=True, so the capture-safe pure path is expected there.
+                still_recorded = pre_disp and torch_mm < (2, 3)
+                self.assertEqual(exp_dis, [1 if still_recorded else 0])
+                self.assertEqual(len(gw_dis), 1)
+                self.assertTrue(torch.isfinite(gw_dis[0]).all())
 
 
 if __name__ == "__main__":

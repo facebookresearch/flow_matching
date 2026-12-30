@@ -38,6 +38,15 @@ except ImportError:  # pragma: no cover
     _GET_PROXY_MODE = None
     _GUARD_OR_FALSE = None
 _PRE_DISPATCH_KEY = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", None)
+# PyTorch >= 2.3: the pre-dispatch PROXY mode slot, which disable_proxy_modes_tracing()
+# clears while the PreDispatch TLS key stays set (PyTorch 2.1-2.2 have no slot and keep
+# recording inside that context).
+_GET_PRE_DISPATCH_MODE = getattr(
+    getattr(torch, "_ops", None), "_get_dispatch_mode_pre_dispatch", None
+)
+_PROXY_MODE_KEY = getattr(
+    getattr(torch._C, "_TorchDispatchModeKey", None), "PROXY", None
+)
 if _TORCH_MM == (2, 3):
     # Work around an upstream PyTorch 2.3 bug where lazy-importing Dynamo inside
     # a custom autograd.Function jvp transform on a cold process raises
@@ -825,7 +834,11 @@ class MixturePathGeneralizedKL(_Loss):
         on PyTorch ``>= 2.2``. Forward-only graph capture (``make_fx``,
         ``torch.jit.trace``, ``torch.export``) preserves removable masked
         hazards (``0 / 0``, ``0 * (-inf)``, ``inf * 0``), while unmasked
-        singularities follow plain ATen backward rules.
+        singularities follow plain ATen backward rules (an unselected
+        all-``-inf`` logit row then gives ``NaN`` shared gradients). ``make_fx``
+        and ``aot_function`` graphs are not bitwise equal to eager calls, and
+        run unfused with grad they need about 5x-6x (``float32``) or 10x-11x
+        (``bfloat16``, ``float16``) the logits bytes.
 
     Args:
         path (MixtureDiscreteProbPath): Probability path (x-prediction training).
@@ -961,6 +974,11 @@ class MixturePathGeneralizedKL(_Loss):
                 _PRE_DISPATCH_KEY is not None
                 and bool(
                     torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY)
+                )
+                and (
+                    _GET_PRE_DISPATCH_MODE is None
+                    or _PROXY_MODE_KEY is None
+                    or _GET_PRE_DISPATCH_MODE(_PROXY_MODE_KEY) is not None
                 )
             )
         )
