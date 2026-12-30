@@ -2284,9 +2284,10 @@ class TestCFGModelWrapper(unittest.TestCase):
                         self.assertEqual(tuple(out0.shape), ())
                         self.assertEqual(float(out0.item()), 1.0)
 
-                # 2. Class-varying times: inactive classes with no conditional mass
-                #    leave the guided distribution, which stays exact over the active
-                #    classes: p ~ u^(1 - w) * c^w (hand-computed oracle).
+                # 2. Class-varying times at the scales below (the softmax blend runs;
+                #    w = 0 skips it and does not renormalize): with no conditional mass
+                #    on inactive classes, the output is exact over the active classes:
+                #    p ~ u^(1 - w) * c^w (hand-computed oracle).
                 yc = torch.tensor(
                     [[0.6, 0.4, 0.0], [0.0, 1.0, 0.0]],
                     dtype=torch.float64,

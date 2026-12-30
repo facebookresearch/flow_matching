@@ -384,9 +384,10 @@ class CFGModelWrapper(ModelWrapper):
             unconditional input graph is kept intact for models that couple
             samples or features, so a non-finite unconditional Jacobian at
             inactive entries still reaches reverse-mode gradients (``0 * nan``).
-            For ``mode="log_prob"`` with times that vary along the last axis,
-            inactive classes leave the unconditional distribution, and the
-            output sums to 1 only when they carry no conditional mass.
+            For ``mode="log_prob"``, a time that varies along the last (class)
+            axis mixes guided and conditional entries within one distribution,
+            so the output need not sum to 1; use one time per distribution
+            (for example of shape ``(B,)``, ``(B, 1)`` or ``(B, L, 1)``).
             Defaults to ``(0.0, 1.0)``.
         batched (bool): If ``True``, concatenate conditional and unconditional
             inputs along batch dimension ``0`` into a single model forward pass
@@ -770,8 +771,8 @@ class CFGModelWrapper(ModelWrapper):
             # log_prob blends whole distributions, so activity is decided per row of
             # the last axis: a row without active classes blends matched ones (log 0
             # on both sides, also across dtypes); a row with an active class keeps
-            # the per-class rule (inactive classes leave the unconditional
-            # distribution), which gives a simplex when they carry no conditional mass.
+            # the per-class rule (inactive unconditional entries are zeroed). Times
+            # that vary along the class axis need not give a normalized output.
             row_active = mask.any(dim=-1, keepdim=True)
             safe_cond = torch.where(row_active, u_cond, u_cond.new_ones(()))
             safe_uncond = torch.where(
