@@ -253,9 +253,132 @@ def bad(ode: ODESolver, x: Tensor) -> tuple[Tensor, Tensor]:
 
             strict_path = pathlib.Path(tmpdir) / "strict_consumer.py"
             strict_path.write_text(
-                "from flow_matching.path import CondOTProbPath\n\n"
-                "def make_path() -> CondOTProbPath:\n"
-                "    return CondOTProbPath()\n",
+                """import torch
+from torch import nn, Tensor
+import flow_matching
+from flow_matching.loss import (
+    ConditionalFlowMatchingLoss,
+    MixturePathGeneralizedKL,
+)
+from flow_matching.path import (
+    AffineProbPath,
+    CondOTProbPath,
+    DiscretePathSample,
+    GeodesicProbPath,
+    MixtureDiscreteProbPath,
+    PathSample,
+    ProbPath,
+    sample_ot_coupling,
+    sinkhorn_plan,
+)
+from flow_matching.path.scheduler import (
+    CondOTScheduler,
+    ConvexScheduler,
+    CosineScheduler,
+    edm_time_grid,
+    LinearVPScheduler,
+    logsnr_time_grid,
+    PolynomialConvexScheduler,
+    sample_logit_normal,
+    sample_u_shaped,
+    Scheduler,
+    SchedulerOutput,
+    ScheduleTransformedModel,
+    VPScheduler,
+)
+from flow_matching.solver import (
+    MixtureDiscreteEulerSolver,
+    ODESolver,
+    RiemannianODESolver,
+    score_to_velocity,
+    SDESolver,
+    Solver,
+    velocity_to_score,
+)
+from flow_matching.utils import (
+    categorical,
+    CFGModelWrapper,
+    expand_tensor_like,
+    gradient,
+    ModelWrapper,
+    unsqueeze_to_match,
+)
+from flow_matching.utils.manifolds import (
+    Euclidean,
+    FlatTorus,
+    geodesic,
+    Manifold,
+    PoincareBall,
+    ProductManifold,
+    SO3,
+    Sphere,
+)
+
+
+def exercise_all_exports(
+    model: nn.Module, x: Tensor, t: Tensor, probs: Tensor
+) -> tuple[str, Tensor, Tensor, Tensor]:
+    all_symbols: tuple[object, ...] = (
+        ConditionalFlowMatchingLoss,
+        MixturePathGeneralizedKL,
+        AffineProbPath,
+        CondOTProbPath,
+        DiscretePathSample,
+        GeodesicProbPath,
+        MixtureDiscreteProbPath,
+        PathSample,
+        ProbPath,
+        sample_ot_coupling,
+        sinkhorn_plan,
+        CondOTScheduler,
+        ConvexScheduler,
+        CosineScheduler,
+        edm_time_grid,
+        LinearVPScheduler,
+        logsnr_time_grid,
+        PolynomialConvexScheduler,
+        sample_logit_normal,
+        sample_u_shaped,
+        Scheduler,
+        SchedulerOutput,
+        ScheduleTransformedModel,
+        VPScheduler,
+        MixtureDiscreteEulerSolver,
+        ODESolver,
+        RiemannianODESolver,
+        score_to_velocity,
+        SDESolver,
+        Solver,
+        velocity_to_score,
+        categorical,
+        CFGModelWrapper,
+        expand_tensor_like,
+        gradient,
+        ModelWrapper,
+        unsqueeze_to_match,
+        Euclidean,
+        FlatTorus,
+        geodesic,
+        Manifold,
+        PoincareBall,
+        ProductManifold,
+        SO3,
+        Sphere,
+    )
+    assert len(all_symbols) == 45
+    path = CondOTProbPath()
+    loss_fn = ConditionalFlowMatchingLoss(
+        prediction_type="x_1", path=path, loss_weight="min_snr"
+    )
+    cfg = CFGModelWrapper(model, uncond_kwargs={"y": None}, guidance_scale=1.5)
+    t_draw = sample_logit_normal((4,), dtype=torch.float32)
+    t_grid = edm_time_grid(4, scheduler=CondOTScheduler())
+    sample = path.sample(x_0=x, x_1=x, t=t)
+    loss_val = loss_fn(cfg(x, t, y=x), sample)
+    geo_pt = geodesic(Euclidean(), x, x)(t_grid[0])
+    tok = categorical(probs, rescale=True)
+    return flow_matching.__version__, loss_val + t_draw.sum(), geo_pt, tok
+""",
                 encoding="utf-8",
             )
             strict_cache_dir = pathlib.Path(tmpdir) / ".mypy_cache_strict"
