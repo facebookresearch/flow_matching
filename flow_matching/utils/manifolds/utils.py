@@ -11,6 +11,8 @@ from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
 from flow_matching.utils.manifolds.manifold import (
+    _all_finite_eager,
+    _can_cpu_data_branch,
     _euclidean_half_disp,
     _euclidean_interp,
     _promoted_float_dtype,
@@ -137,12 +139,38 @@ def geodesic(
             )
             x0_e = start_point.to(dtype=acc_euc_dtype)
             x1_e = end_point.to(dtype=acc_euc_dtype)
+            t_e = t.to(dtype=acc_euc_dtype)
+            t_grad = t_e.requires_grad and torch.is_grad_enabled()
+            if not t_grad and _can_cpu_data_branch(x0_e, x1_e, t_e):
+                u_e = (
+                    deferred_disp.to(dtype=acc_euc_dtype)
+                    if deferred_disp is not None
+                    else (x1_e - x0_e)
+                )
+                if _all_finite_eager(u_e):
+                    if t.ndim == 0:
+                        if bool((t_e > 0.5).item()):
+                            out_e = x1_e + (t_e - 1.0) * u_e
+                        else:
+                            out_e = x0_e + t_e * u_e
+                    else:
+                        t_col = t_e.unsqueeze(-1)
+                        near_end = t_col > 0.5
+                        base = torch.where(
+                            near_end, x1_e.unsqueeze(-2), x0_e.unsqueeze(-2)
+                        )
+                        coef = torch.where(near_end, t_col - 1.0, t_col)
+                        out_e = base + coef * u_e.unsqueeze(-2)
+                    return (
+                        out_e.to(dtype=out_euc_dtype)
+                        if out_e.dtype != out_euc_dtype
+                        else out_e
+                    )
             half_e = (
                 deferred_disp.to(dtype=acc_euc_dtype) * 0.5
                 if deferred_disp is not None
                 else _euclidean_half_disp(x0_e, x1_e)
             )
-            t_e = t.to(dtype=acc_euc_dtype)
             if t.ndim == 0:
                 out_e = _euclidean_interp(x0_e, x1_e, t_e, half_e)
             else:
