@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import inspect
 import sys
 from typing import Any, cast, Optional
 
@@ -20,6 +21,17 @@ _VALID_REDUCTIONS = ("mean", "sum", "none")
 
 _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 _TORCH_MM = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
+try:
+    from torch.fx.experimental import proxy_tensor as _PROXY_TENSOR_MOD
+
+    _GET_PROXY_MODE = getattr(
+        _PROXY_TENSOR_MOD,
+        "get_proxy_mode",
+        getattr(_PROXY_TENSOR_MOD, "get_innermost_proxy_mode", None),
+    )
+except ImportError:  # pragma: no cover
+    _GET_PROXY_MODE = None
+_PRE_DISPATCH_KEY = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", None)
 if _TORCH_MM == (2, 3):
     # Work around an upstream PyTorch 2.3 bug where lazy-importing Dynamo inside
     # a custom autograd.Function jvp transform on a cold process raises
@@ -267,21 +279,28 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         )
         p = F.softmax(logits, dim=-1, dtype=p_dtype)
         z_max, argmax = logits.max(dim=-1, keepdim=True)
-        z_max_acc = z_max.to(dtype=acc_dtype)
-        an_s = (
-            torch.isneginf(z_max_acc)
-            | torch.isposinf(z_max_acc)
-            | torch.isnan(z_max_acc)
-        ).squeeze(-1)
+        z_max_s = (
+            z_max.squeeze(-1)
+            if logits.dtype == acc_dtype
+            else z_max.to(dtype=acc_dtype).squeeze(-1)
+        )
+        an_s = (z_max_s - z_max_s) != 0.0
 
         x1_idx = x_1.unsqueeze(-1)
         xt_idx = x_t.unsqueeze(-1)
-        p_max = p.gather(-1, argmax).to(dtype=acc_dtype).squeeze(-1)
-        p_xt = p.gather(-1, xt_idx).to(dtype=acc_dtype).squeeze(-1)
-        p_x1 = p.gather(-1, x1_idx).to(dtype=acc_dtype).squeeze(-1)
-        dz_x1 = logits.gather(-1, x1_idx).to(dtype=acc_dtype).squeeze(
-            -1
-        ) - z_max_acc.squeeze(-1)
+        p_max_raw = p.gather(-1, argmax).squeeze(-1)
+        p_xt_raw = p.gather(-1, xt_idx).squeeze(-1)
+        p_x1_raw = p.gather(-1, x1_idx).squeeze(-1)
+        if p_dtype == acc_dtype:
+            p_max, p_xt, p_x1 = p_max_raw, p_xt_raw, p_x1_raw
+        else:
+            p_max = p_max_raw.to(dtype=acc_dtype)
+            p_xt = p_xt_raw.to(dtype=acc_dtype)
+            p_x1 = p_x1_raw.to(dtype=acc_dtype)
+        z_x1 = logits.gather(-1, x1_idx).squeeze(-1)
+        dz_x1 = (
+            z_x1 if logits.dtype == acc_dtype else z_x1.to(dtype=acc_dtype)
+        ) - z_max_s
 
         # Single full-vocabulary sum pass: scatter both argmax and xt_idx to 0.0
         # on the private softmax buffer, sum once for s_rest, and recover s_other
@@ -299,8 +318,8 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
 
         # log(p_max) without cancellation near p_max -> 1 or p_max -> 0.
         dom = s_other < 0.5
-        safe_s = torch.where(dom, s_other, torch.zeros_like(s_other))
-        safe_pm = torch.where(dom, torch.ones_like(p_max), p_max)
+        safe_s = torch.where(dom, s_other, 0.0)
+        safe_pm = torch.where(dom, 1.0, p_max)
         log_p_max = torch.where(dom, torch.log1p(-safe_s), torch.log(safe_pm))
 
         # Aligned: p_xt - 1 = -s_other when x_t == argmax, else p_xt - 1.
@@ -310,7 +329,7 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         # p_xt + log(1 - s_other) = -s_rest + (log1p(-s_other) + s_other) <= 0 always.
         tail_thresh = 1e-3 if acc_dtype == torch.float64 else 1e-2
         small_s = s_other < tail_thresh
-        s_t = torch.where(small_s, s_other, torch.zeros_like(s_other))
+        s_t = torch.where(small_s, s_other, 0.0)
         tail_log = torch.where(
             small_s,
             -(s_t * s_t) * (0.5 + s_t * (1.0 / 3.0 + s_t * (0.25 + 0.2 * s_t))),
@@ -321,10 +340,20 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         un_val = torch.where(x1_is_max & (~xt_is_max), un_x1_max, un_other)
 
         bracket = torch.where(aligned, al_val, un_val)
-        bracket = torch.where(an_s, torch.full_like(bracket, float("nan")), bracket)
+        bracket = torch.where(an_s, float("nan"), bracket)
 
         ctx.save_for_backward(
-            logits, x_1, x_t, argmax, p_xt, p_x1, s_other, s_rest, an_s
+            logits,
+            x_1,
+            x_t,
+            aligned,
+            xt_is_max,
+            x1_is_max,
+            p_xt,
+            p_x1,
+            s_other,
+            s_rest,
+            an_s,
         )
         ctx.acc_dtype = acc_dtype
         return bracket
@@ -334,7 +363,19 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         ctx: Any, *grad_outputs: Tensor
     ) -> tuple[Tensor | None, None, None, None]:
         grad_out = grad_outputs[0]
-        logits, x_1, x_t, argmax, p_xt, p_x1, s_other, s_rest, an_s = ctx.saved_tensors
+        (
+            logits,
+            x_1,
+            x_t,
+            aligned,
+            xt_is_max,
+            x1_is_max,
+            p_xt,
+            p_x1,
+            s_other,
+            s_rest,
+            an_s,
+        ) = ctx.saved_tensors
         acc_dtype: torch.dtype = ctx.acc_dtype
 
         # Higher-order AD (create_graph=True) or batched VJP (legacy _vmap_internals /
@@ -362,11 +403,7 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
 
         x1_idx = x_1.unsqueeze(-1)
         xt_idx = x_t.unsqueeze(-1)
-        aligned = x_1 == x_t
-        am_s = argmax.squeeze(-1)
-        xt_is_max = x_t == am_s
-        x1_is_max = x_1 == am_s
-        g = grad_out.to(dtype=acc_dtype)
+        g = grad_out if grad_out.dtype == acc_dtype else grad_out.to(dtype=acc_dtype)
         # Recompute single fused softmax (promote to acc_dtype for float16 or
         # float64 accumulation so exp(-20) tails do not underflow fp16's 6e-8 floor
         # or lose precision against float64 rates; native dtype for bf16/fp32/fp64
@@ -379,7 +416,9 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         p = F.softmax(logits, dim=-1, dtype=p_dtype)
         unaligned_f = (~aligned).to(dtype=acc_dtype)
         scale = -(p_xt + unaligned_f) * g
-        p.mul_(scale.to(dtype=p_dtype).unsqueeze(-1))
+        p.mul_(
+            (scale if p_dtype == acc_dtype else scale.to(dtype=p_dtype)).unsqueeze(-1)
+        )
 
         # Exact cancellation-free closed forms at k = x_t and k = x_1 without any
         # full-vocab sum pass (also avoids dumping V-term bf16 rounding onto argmax):
@@ -387,9 +426,15 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         # - unaligned at x_t: -g * p_xt^2 (exact even when x_t == argmax)
         # - unaligned at x_1: g * (s_rest + p_xt * s_other) when x_1 == argmax,
         #   else g * (1 - (1 + p_xt) * p_x1)
-        al_xt = g * p_xt * torch.where(xt_is_max, s_other, 1.0 - p_xt)
+        al_xt = (g * p_xt) * torch.where(xt_is_max, s_other, 1.0 - p_xt)
         val_xt = torch.where(aligned, al_xt, -g * (p_xt * p_xt))
-        p.scatter_(-1, xt_idx, val_xt.to(dtype=p_dtype).unsqueeze(-1))
+        p.scatter_(
+            -1,
+            xt_idx,
+            (val_xt if p_dtype == acc_dtype else val_xt.to(dtype=p_dtype)).unsqueeze(
+                -1
+            ),
+        )
 
         val_x1 = torch.where(
             x1_is_max,
@@ -397,10 +442,11 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
             g * (1.0 - (1.0 + p_xt) * p_x1),
         )
         cur_x1 = p.gather(-1, x1_idx).squeeze(-1)
+        val_x1_p = val_x1 if p_dtype == acc_dtype else val_x1.to(dtype=p_dtype)
         p.scatter_(
             -1,
             x1_idx,
-            torch.where(aligned, cur_x1, val_x1.to(dtype=p_dtype)).unsqueeze(-1),
+            torch.where(aligned, cur_x1, val_x1_p).unsqueeze(-1),
         )
 
         # Propagate NaN to every logit on non-finite rows (0 where the row's upstream
@@ -529,8 +575,10 @@ class _ZeroSafeRateMulFn(torch.autograd.Function):
         ctx.save_for_backward(d_kappa, denom, bracket)
 
     @staticmethod
-    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0])
+    def backward(
+        ctx: Any, *grad_outputs: Tensor
+    ) -> tuple[Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
+        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0], ctx.needs_input_grad)
 
 
 class _ZeroSafeRateMulJvpFn(_ZeroSafeRateMulFn):
@@ -576,35 +624,46 @@ class _ZeroSafeRateMulJvpFn(_ZeroSafeRateMulFn):
 
 
 def _zero_safe_rate_mul_backward(
-    ctx: Any, grad_out: Tensor
-) -> tuple[Tensor, Tensor, Tensor]:
+    ctx: Any, grad_out: Tensor, needs_input_grad: tuple[bool, ...]
+) -> tuple[Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     d_kappa, denom, bracket = ctx.saved_tensors
+    need_dk, need_den, need_br = needs_input_grad
     z_out = grad_out == 0
-    dk_s = torch.where(
-        z_out & (~torch.isfinite(d_kappa)), torch.zeros_like(d_kappa), d_kappa
-    )
     den_s = torch.where(
         z_out & ((denom == 0) | (~torch.isfinite(denom))),
-        torch.ones_like(denom),
+        1.0,
         denom,
     )
-    br_s = torch.where(
-        z_out & (~torch.isfinite(bracket)), torch.zeros_like(bracket), bracket
-    )
     inv_den = 1.0 / den_s
-    term_dk = -br_s * inv_den
-    term_den = (dk_s * inv_den) * (br_s * inv_den)
-    term_br = -dk_s * inv_den
-    safe_dk = torch.where(
-        z_out & (~torch.isfinite(term_dk)), torch.zeros_like(term_dk), term_dk
+    dk_s = (
+        torch.where(z_out & (~torch.isfinite(d_kappa)), 0.0, d_kappa)
+        if (need_den or need_br)
+        else None
     )
-    safe_den = torch.where(
-        z_out & (~torch.isfinite(term_den)), torch.zeros_like(term_den), term_den
+    br_s = (
+        torch.where(z_out & (~torch.isfinite(bracket)), 0.0, bracket)
+        if (need_dk or need_den)
+        else None
     )
-    safe_br = torch.where(
-        z_out & (~torch.isfinite(term_br)), torch.zeros_like(term_br), term_br
-    )
-    return grad_out * safe_dk, grad_out * safe_den, grad_out * safe_br
+    grad_dk: Optional[Tensor] = None
+    if need_dk and br_s is not None:
+        term_dk = -br_s * inv_den
+        grad_dk = grad_out * torch.where(
+            z_out & (~torch.isfinite(term_dk)), 0.0, term_dk
+        )
+    grad_den: Optional[Tensor] = None
+    if need_den and dk_s is not None and br_s is not None:
+        term_den = (dk_s * inv_den) * (br_s * inv_den)
+        grad_den = grad_out * torch.where(
+            z_out & (~torch.isfinite(term_den)), 0.0, term_den
+        )
+    grad_br: Optional[Tensor] = None
+    if need_br and dk_s is not None:
+        term_br = -dk_s / den_s
+        grad_br = grad_out * torch.where(
+            z_out & (~torch.isfinite(term_br)), 0.0, term_br
+        )
+    return grad_dk, grad_den, grad_br
 
 
 class _ZeroSafeRateMulLegacyFn(torch.autograd.Function):
@@ -616,8 +675,36 @@ class _ZeroSafeRateMulLegacyFn(torch.autograd.Function):
         return (-d_kappa / denom) * bracket
 
     @staticmethod
-    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0])
+    def backward(
+        ctx: Any, *grad_outputs: Tensor
+    ) -> tuple[Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
+        # Dynamo 2.2-2.3 cannot unpack ``ctx.needs_input_grad`` in a compiled
+        # backward, so this compile-only variant computes all three gradients.
+        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0], (True, True, True))
+
+
+class _ZeroSafeScaleMulFn(torch.autograd.Function):
+    """Fast 2-input ``rate * bracket`` isolating unselected singular rows when ``rate`` needs no grad."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(rate: Tensor, bracket: Tensor) -> Tensor:
+        return rate * bracket
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        rate, _ = inputs
+        ctx.save_for_backward(rate)
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[None, Tensor]:
+        (rate,) = ctx.saved_tensors
+        grad_out = grad_outputs[0]
+        z_out = grad_out == 0
+        non_fin = (rate - rate) != 0.0
+        safe_rate = torch.where(z_out & non_fin, 0.0, rate)
+        return None, grad_out * safe_rate
 
 
 def _jump_rate_parts(
@@ -626,27 +713,18 @@ def _jump_rate_parts(
     acc_dtype: torch.dtype,
     rate_dtype: torch.dtype,
 ) -> tuple[Tensor, Tensor]:
-    """Return ``(d_kappa_t, one_minus_kappa_t)`` in ``rate_dtype`` for the KL jump rate.
+    """Return ``(d_kappa_t, one_minus_kappa_t)`` in ``rate_dtype`` for non-unit-slope schedulers.
 
-    Evaluates concrete built-in schedulers (``CondOTScheduler`` and
-    ``PolynomialConvexScheduler``) directly in ``rate_dtype`` (``float64`` on
-    CPU/CUDA, ``float32`` on MPS), using ``1 - t`` for ``n == 1`` and monotonic
-    ``-expm1(n * log(t))`` near ``t = 1`` for ``n != 1``. Custom
-    ``ConvexScheduler`` subclasses receive ``t.to(dtype=acc_dtype)`` so
-    ``float32`` layers and buffers keep their expected input dtype, and their
-    outputs are promoted to ``rate_dtype`` before computing ``-d_kappa / denom``.
+    Evaluates concrete ``PolynomialConvexScheduler(n != 1)`` directly in
+    ``rate_dtype`` (``float64`` on CPU/CUDA, ``float32`` on MPS) using monotonic
+    ``-expm1(n * log(t))`` near ``t = 1``. Custom ``ConvexScheduler`` subclasses
+    receive ``t.to(dtype=acc_dtype)`` so ``float32`` layers and buffers keep
+    their expected input dtype, and their outputs are promoted to ``rate_dtype``.
     """
     sched = path.scheduler
-    if type(sched) is CondOTScheduler:
-        t_w = t.to(dtype=rate_dtype)
-        return torch.ones_like(t_w), 1.0 - t_w
     if type(sched) is PolynomialConvexScheduler:
         n = float(sched.n)
         t_w = t.to(dtype=rate_dtype)
-        if n == 1.0:
-            one_minus_k = 1.0 - t_w
-            d_kappa = torch.ones_like(t_w)
-            return d_kappa, one_minus_k
         # Evaluate on a sanitized copy of t (non-finite rows -> 0.5), then put NaN
         # (with a gradient path to t) back on those rows only, so unselected
         # non-finite rows send exact zero gradients to their siblings.
@@ -731,6 +809,30 @@ class MixturePathGeneralizedKL(_Loss):
         super().__init__(None, None, reduction)
         self.path = path
 
+    def extra_repr(self) -> str:
+        """Return a concise parameter summary for ``repr(self)``.
+
+        Prints type names (plus ``n`` for ``PolynomialConvexScheduler``) and reads
+        the path's attributes statically, so it never runs user ``__repr__`` or
+        ``__getattr__`` code and never raises.
+        """
+        reduction = getattr(self, "reduction", None)
+        path = getattr(self, "path", None)
+        red = (
+            repr(reduction)
+            if reduction is None or type(reduction) is str
+            else type(reduction).__name__
+        )
+        if path is None:
+            return f"reduction={red}, path=None"
+        sched = inspect.getattr_static(path, "scheduler", None)
+        sched_repr = "None" if sched is None else type(sched).__name__
+        if type(sched) is PolynomialConvexScheduler:
+            n = inspect.getattr_static(sched, "n", None)
+            if type(n) is float or type(n) is int:
+                sched_repr = f"{sched_repr}(n={n!r})"
+        return f"reduction={red}, path={type(path).__name__}(scheduler={sched_repr})"
+
     def forward(self, logits: Tensor, x_1: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Evaluates the generalized KL loss.
 
@@ -744,10 +846,10 @@ class MixturePathGeneralizedKL(_Loss):
             Tensor: Generalized KL loss (scalar for ``'mean'`` / ``'sum'``, or
             per-coordinate tensor matching ``x_1.shape`` for ``'none'``),
             returned in at least ``float32`` (``float32`` for ``float16`` /
-            ``bfloat16`` inputs, ``float64`` when ``logits`` or ``t`` is
-            ``float64``, matching :class:`ConditionalFlowMatchingLoss`) to
-            prevent overflow from a final cast back to ``float16`` /
-            ``bfloat16``; gradients retain the input dtypes.
+            ``bfloat16`` inputs, matching :class:`ConditionalFlowMatchingLoss`;
+            ``float64`` when ``logits`` or ``t`` is ``float64``) to prevent
+            overflow from a final cast back to ``float16`` / ``bfloat16``;
+            gradients retain the input dtypes.
 
         Raises:
             TypeError: If ``logits`` is not a floating-point tensor, if ``x_1`` or
@@ -805,8 +907,8 @@ class MixturePathGeneralizedKL(_Loss):
             else out_dtype
         )
 
-        x_1_long = x_1.to(dtype=torch.long)
-        x_t_long = x_t.to(dtype=torch.long)
+        x_1_long = x_1 if x_1.dtype == torch.long else x_1.to(dtype=torch.long)
+        x_t_long = x_t if x_t.dtype == torch.long else x_t.to(dtype=torch.long)
         # Inline check: a separate helper frame can be compiled on its own by Dynamo
         # (for example after Inductor skips a bf16 frame on Turing GPUs) and then
         # erroneously return True during eager execution.
@@ -832,53 +934,126 @@ class MixturePathGeneralizedKL(_Loss):
             )
 
         rate_dtype = torch.float32 if t.device.type == "mps" else torch.float64
-        d_kappa, one_minus_k = _jump_rate_parts(self.path, t, acc_dtype, rate_dtype)
-        bracket_rate = bracket.to(dtype=rate_dtype)
-        d_kappa_exp = unsqueeze_to_match(d_kappa, bracket_rate)
-        denom_exp = unsqueeze_to_match(one_minus_k, bracket_rate)
+        bracket_rate = (
+            bracket if bracket.dtype == rate_dtype else bracket.to(dtype=rate_dtype)
+        )
+        sched = self.path.scheduler
+        is_unit_slope = type(sched) is CondOTScheduler or (
+            type(sched) is PolynomialConvexScheduler and float(sched.n) == 1.0
+        )
+        if is_unit_slope:
+            one_minus_k = 1.0 - t.to(dtype=rate_dtype)
+            d_kappa: Optional[Tensor] = None
+        else:
+            d_kappa, one_minus_k = _jump_rate_parts(self.path, t, acc_dtype, rate_dtype)
 
-        # Mask exact 0 / 0 (t = 1 aligned point mass) and 0 * (-inf) (zero jump
-        # rate with -inf target logit) before arithmetic so values and gradients
-        # stay finite while preserving NaN propagation on NaN logits.
-        zero_over_zero = (denom_exp == 0) & (bracket_rate == 0)
-        inf_rate_zero = torch.isinf(d_kappa_exp) & (bracket_rate == 0)
-        zero_rate_inf = (
-            (d_kappa_exp == 0) & (denom_exp != 0) & torch.isinf(bracket_rate)
+        has_rate_fwd_ad = not compiling and (
+            _has_single_level_fwd_ad(one_minus_k, bracket_rate)
+            if d_kappa is None
+            else _has_single_level_fwd_ad(d_kappa, one_minus_k, bracket_rate)
         )
-        zero_out = zero_over_zero | inf_rate_zero | zero_rate_inf
-        one_r = denom_exp.new_ones(())
-        zero_r = denom_exp.new_zeros(())
-        safe_denom = torch.where(zero_over_zero, one_r, denom_exp)
-        safe_d_kappa = torch.where(inf_rate_zero, zero_r, d_kappa_exp)
-        safe_bracket = torch.where(zero_out, zero_r, bracket_rate)
-        has_rate_fwd_ad = not compiling and _has_single_level_fwd_ad(
-            safe_d_kappa, safe_denom, safe_bracket
-        )
-        needs_rate_fn = (
+        rate_needs_grad = (
             torch.is_grad_enabled()
             and (
-                safe_d_kappa.requires_grad
-                or safe_denom.requires_grad
-                or safe_bracket.requires_grad
+                one_minus_k.requires_grad
+                or (d_kappa is not None and d_kappa.requires_grad)
             )
         ) or has_rate_fwd_ad
+
+        # Take the fast path only in plain eager calls: torch.compile and
+        # torch.export (both report compiling), jit.trace and make_fx capture use
+        # the general path, which masks before the division, so a graph traced
+        # with constant t stays finite when replayed with differentiable t at
+        # t = 1.  Checking ``compiling`` first keeps the probes out of Dynamo.
         if (
-            not needs_rate_fn
-            or torch.jit.is_tracing()
-            or (compiling and _TORCH_MM < (2, 2))
+            not rate_needs_grad
+            and not compiling
+            and not torch.jit.is_tracing()
+            and not (_GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None)
+            and not (
+                _PRE_DISPATCH_KEY is not None
+                and bool(
+                    torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY)
+                )
+            )
+            and not torch._C._are_functorch_transforms_active()
         ):
-            loss_acc = ((-safe_d_kappa / safe_denom) * safe_bracket).to(dtype=acc_dtype)
+            # Fast path (99%+ of training/eval): compute rate = -d_kappa / (1 - kappa)
+            # once at shape (B,) instead of broadcasting (B, L) float64 d_kappa & denom,
+            # and skip unused time-gradient kernels in backward.
+            denom_exp = unsqueeze_to_match(one_minus_k, bracket_rate)
+            br_is_zero = bracket_rate == 0
+            zero_out = (denom_exp == 0) & br_is_zero
+            if d_kappa is None:
+                rate_1d = -1.0 / one_minus_k
+            else:
+                dk_is_inf = unsqueeze_to_match(torch.isinf(d_kappa), bracket_rate)
+                dk_is_zero = unsqueeze_to_match(
+                    (d_kappa == 0) & (one_minus_k != 0), bracket_rate
+                )
+                zero_out = (
+                    zero_out
+                    | (dk_is_inf & br_is_zero)
+                    | (dk_is_zero & torch.isinf(bracket_rate))
+                )
+                rate_1d = -d_kappa / one_minus_k
+            rate_exp = unsqueeze_to_match(rate_1d, bracket_rate)
+            safe_rate = torch.where(zero_out, 0.0, rate_exp)
+            safe_bracket = torch.where(zero_out, 0.0, bracket_rate)
+            if (
+                not (torch.is_grad_enabled() and safe_bracket.requires_grad)
+                or torch.jit.is_tracing()
+            ):
+                loss_rate = safe_rate * safe_bracket
+            else:
+                loss_rate = cast(
+                    Tensor, _ZeroSafeScaleMulFn.apply(safe_rate, safe_bracket)
+                )
+            loss_acc = (
+                loss_rate if rate_dtype == acc_dtype else loss_rate.to(dtype=acc_dtype)
+            )
         else:
-            d_k_b, den_b, br_b = torch.broadcast_tensors(
-                safe_d_kappa, safe_denom, safe_bracket
+            d_kappa_t = torch.ones_like(one_minus_k) if d_kappa is None else d_kappa
+            d_kappa_exp = unsqueeze_to_match(d_kappa_t, bracket_rate)
+            denom_exp = unsqueeze_to_match(one_minus_k, bracket_rate)
+            # Mask exact 0 / 0 (t = 1 aligned point mass) and 0 * (-inf) (zero jump
+            # rate with -inf target logit) before arithmetic so values and gradients
+            # stay finite while preserving NaN propagation on NaN logits.
+            zero_over_zero = (denom_exp == 0) & (bracket_rate == 0)
+            inf_rate_zero = torch.isinf(d_kappa_exp) & (bracket_rate == 0)
+            zero_rate_inf = (
+                (d_kappa_exp == 0) & (denom_exp != 0) & torch.isinf(bracket_rate)
             )
-            fn_rate = (
-                _ZeroSafeRateMulLegacyFn
-                if (compiling and _TORCH_MM < (2, 4))
-                else (_ZeroSafeRateMulFn if compiling else _ZeroSafeRateMulJvpFn)
-            )
-            loss_acc = cast(Tensor, fn_rate.apply(d_k_b, den_b, br_b)).to(
-                dtype=acc_dtype
+            zero_out = zero_over_zero | inf_rate_zero | zero_rate_inf
+            safe_denom = torch.where(zero_over_zero, 1.0, denom_exp)
+            safe_d_kappa = torch.where(inf_rate_zero, 0.0, d_kappa_exp)
+            safe_bracket = torch.where(zero_out, 0.0, bracket_rate)
+            needs_rate_fn = (
+                torch.is_grad_enabled()
+                and (
+                    safe_d_kappa.requires_grad
+                    or safe_denom.requires_grad
+                    or safe_bracket.requires_grad
+                )
+            ) or has_rate_fwd_ad
+            if (
+                not needs_rate_fn
+                or torch.jit.is_tracing()
+                or (compiling and _TORCH_MM < (2, 2))
+            ):
+                loss_rate = (-safe_d_kappa / safe_denom) * safe_bracket
+            else:
+                d_k_b, den_b, br_b = torch.broadcast_tensors(
+                    safe_d_kappa, safe_denom, safe_bracket
+                )
+                fn_rate = (
+                    _ZeroSafeRateMulLegacyFn
+                    if (compiling and _TORCH_MM < (2, 4))
+                    else (_ZeroSafeRateMulFn if compiling else _ZeroSafeRateMulJvpFn)
+                )
+                loss_rate = cast(Tensor, fn_rate.apply(d_k_b, den_b, br_b))
+            loss_acc = (
+                loss_rate if rate_dtype == acc_dtype else loss_rate.to(dtype=acc_dtype)
             )
 
         # Return in acc_dtype (>= float32, preserving float64, matching
