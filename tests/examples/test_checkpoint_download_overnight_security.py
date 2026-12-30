@@ -6,6 +6,7 @@
 
 import base64
 import email.message
+import errno
 import hashlib
 import importlib
 import io
@@ -13,6 +14,7 @@ import os
 import pathlib
 import socket
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -97,9 +99,7 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             self.assertEqual(read_calls, [])
             self.assertEqual(len(captured), 1)
             next_req = captured[0]
-            all_hdr_keys = {k.lower() for k in next_req.headers} | {
-                k.lower() for k in next_req.unredirected_hdrs
-            }
+            all_hdr_keys = {k.lower() for k, _ in next_req.header_items()}
             self.assertNotIn("proxy-authorization", all_hdr_keys)
             self.assertNotIn("authorization", all_hdr_keys)
             self.assertNotIn("cookie", all_hdr_keys)
@@ -299,27 +299,57 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             self.assertIs(res, fake_pub)
             self.assertEqual(connected_addrs, [("93.184.216.34", 443)])
 
-            # Proxy tunnel check must convert non-ASCII hostnames to IDNA punycode before
-            # calling socket.getaddrinfo (so Linux glibc never raises gaierror and skips check).
+            # Post-connect peer check must still reject and close a socket whose connected
+            # peer is disallowed even when DNS returned a public address.
+            class _FakeLoopbackPeerSock(_FakePublicSock):
+                def getpeername(self):
+                    return ("127.0.0.1", 443)
+
+            loop_sock = _FakeLoopbackPeerSock()
+            with (
+                patch.object(
+                    socket,
+                    "getaddrinfo",
+                    return_value=[
+                        (
+                            socket.AF_INET,
+                            socket.SOCK_STREAM,
+                            6,
+                            "",
+                            ("93.184.216.34", 443),
+                        )
+                    ],
+                ),
+                patch.object(socket, "create_connection", return_value=loop_sock),
+                self.assertRaises(ValueError),
+            ):
+                conn._checked_create_connection(("public.example.org", 443))
+            self.assertTrue(loop_sock.closed)
+
+            # Proxy tunnel check rejects non-ASCII IDNA hostnames resolving to disallowed IPs
+            # and closes the proxy socket cleanly.
             proxy_conn = _CheckedConn("proxy.local", 8080)
             proxy_conn.set_tunnel("münchen.example", 443)
             proxy_sock = _FakePublicSock()
-            seen_hosts: list[str] = []
+            looked_up: list[str] = []
 
-            def _fake_gai(h, p, *a, **kw):
-                seen_hosts.append(h)
-                if not h.isascii():
-                    raise socket.gaierror("non-ASCII lookup failed")
+            def _cpython_like_gai(h: str, p: Any, *a: Any, **kw: Any):
+                # socket.getaddrinfo IDNA-encodes str hosts before the resolver sees them.
+                looked_up.append(h.encode("idna").decode("ascii"))
                 return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))]
 
             with (
                 patch.object(socket, "create_connection", return_value=proxy_sock),
-                patch.object(socket, "getaddrinfo", side_effect=_fake_gai),
+                patch.object(socket, "getaddrinfo", side_effect=_cpython_like_gai),
                 self.assertRaises(ValueError),
             ):
                 proxy_conn._checked_create_connection(("proxy.local", 8080))
-            self.assertEqual(seen_hosts, ["xn--mnchen-3ya.example"])
+            self.assertEqual(looked_up, ["xn--mnchen-3ya.example"])
             self.assertTrue(proxy_sock.closed)
+
+            # Invalid IDNA hostnames fail loud with ValueError.
+            with self.assertRaises(ValueError):
+                cd_mod._idna_ascii_host("a" * 64 + "ü.example")
 
     def test_cached_symlink_fifo_rejection_httperror_redaction_and_nfkc_scheme_userinfo(
         self,
@@ -331,28 +361,140 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             cd_mod = importlib.import_module("training.checkpoint_download")
             ls_mod = importlib.import_module("training.load_and_save")
 
-            # 1. Leaf symlink at cached_file must fail with OSError (ELOOP) WITHOUT
-            # hashing or leaking the target file's SHA-256 digest.
+            class _MemResp(io.BytesIO):
+                def __init__(self, body: bytes, final_url: str) -> None:
+                    super().__init__(body)
+                    self._final_url = final_url
+
+                def geturl(self) -> str:
+                    return self._final_url
+
+                def __enter__(self) -> "_MemResp":
+                    return self
+
+                def __exit__(self, *exc: Any) -> None:
+                    self.close()
+
+            class _MemOpener:
+                def __init__(self, body: bytes, final_url: str) -> None:
+                    self._body = body
+                    self._final_url = final_url
+
+                def open(self, req: Any, timeout: Any = None) -> _MemResp:
+                    return _MemResp(self._body, self._final_url)
+
+            # 1. Leaf symlink at cached_file is treated as a cache miss (never read or
+            # hashed): a wrong download raises RuntimeError without leaking the symlink
+            # target's SHA-256, and a valid download atomically replaces the link itself
+            # (self-repairing stale or dangling links without modifying the target).
             secret_target = pathlib.Path(tmpdir) / "outside_secret.txt"
             secret_target.write_bytes(b"SECRET_LOCAL_FILE_CONTENT")
             secret_sha = hashlib.sha256(secret_target.read_bytes()).hexdigest()
 
-            url = f"https://example.org/run/ckpt-sha256-{'0' * 64}.pth"
-            url_digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
-            cache_dir = pathlib.Path(tmpdir) / url_digest
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cached_link = cache_dir / f"ckpt-sha256-{'0' * 64}.pth"
-            os.symlink(secret_target, cached_link)
+            bad_pin_url = f"https://example.org/run/ckpt-sha256-{'0' * 64}.pth"
+            bad_pin_dir = (
+                pathlib.Path(tmpdir)
+                / hashlib.sha256(bad_pin_url.encode("utf-8")).hexdigest()[:16]
+            )
+            bad_pin_dir.mkdir(parents=True, exist_ok=True)
+            bad_cached_link = bad_pin_dir / f"ckpt-sha256-{'0' * 64}.pth"
+            os.symlink(secret_target, bad_cached_link)
 
-            with self.assertRaises(OSError) as sym_ctx:
+            with self.assertRaises(RuntimeError) as sym_ctx:
                 cd_mod.download_https_checkpoint(
-                    url,
+                    bad_pin_url,
                     url_validator=ls_mod._validate_download_hop,
                     model_dir=tmpdir,
+                    opener=_MemOpener(b"wrong-download-bytes", bad_pin_url),
                 )
             self.assertNotIn(secret_sha[:8], str(sym_ctx.exception))
+            self.assertEqual(secret_target.read_bytes(), b"SECRET_LOCAL_FILE_CONTENT")
 
-            # 2. FIFO at cached_file must fail immediately (non-blocking) with ValueError.
+            good_bytes = b"VERIFIED_CHECKPOINT_PAYLOAD"
+            good_prefix = hashlib.sha256(good_bytes).hexdigest()[:12]
+            for link_case, link_target in (
+                ("dangling", pathlib.Path(tmpdir) / "missing_target.pth"),
+                ("live_target", secret_target),
+            ):
+                with self.subTest(link_case=link_case):
+                    ok_url = (
+                        f"https://example.org/{link_case}/ckpt-sha256-{good_prefix}.pth"
+                    )
+                    ok_dir = (
+                        pathlib.Path(tmpdir)
+                        / hashlib.sha256(ok_url.encode("utf-8")).hexdigest()[:16]
+                    )
+                    ok_dir.mkdir(parents=True, exist_ok=True)
+                    ok_link = ok_dir / f"ckpt-sha256-{good_prefix}.pth"
+                    os.symlink(link_target, ok_link)
+                    repaired = cd_mod.download_https_checkpoint(
+                        ok_url,
+                        url_validator=ls_mod._validate_download_hop,
+                        model_dir=tmpdir,
+                        opener=_MemOpener(good_bytes, ok_url),
+                    )
+                    self.assertFalse(repaired.is_symlink())
+                    self.assertEqual(repaired.read_bytes(), good_bytes)
+                    self.assertEqual(
+                        secret_target.read_bytes(), b"SECRET_LOCAL_FILE_CONTENT"
+                    )
+
+            # 1b. A peer process (another DDP rank on this node) may repair the link right
+            # after this process's O_NOFOLLOW open failed: still a cache miss, never ELOOP.
+            race_url = f"https://example.org/race/ckpt-sha256-{good_prefix}.pth"
+            race_dir = (
+                pathlib.Path(tmpdir)
+                / hashlib.sha256(race_url.encode("utf-8")).hexdigest()[:16]
+            )
+            race_dir.mkdir(parents=True, exist_ok=True)
+            race_link = race_dir / f"ckpt-sha256-{good_prefix}.pth"
+            os.symlink(pathlib.Path(tmpdir) / "missing_target.pth", race_link)
+            real_open_nofollow = cd_mod.open_regular_file_readonly_nofollow
+
+            def _open_then_peer_repairs(path: pathlib.Path) -> Any:
+                try:
+                    return real_open_nofollow(path)
+                finally:
+                    peer_tmp = path.with_name("peer.tmp")
+                    peer_tmp.write_bytes(good_bytes)
+                    os.replace(peer_tmp, path)
+
+            with patch.object(
+                cd_mod,
+                "open_regular_file_readonly_nofollow",
+                side_effect=_open_then_peer_repairs,
+            ):
+                try:
+                    raced = cd_mod.download_https_checkpoint(
+                        race_url,
+                        url_validator=ls_mod._validate_download_hop,
+                        model_dir=tmpdir,
+                        opener=_MemOpener(good_bytes, race_url),
+                    )
+                except OSError as exc:
+                    self.fail(f"a concurrent repair made the cache miss fail: {exc!r}")
+            self.assertFalse(raced.is_symlink())
+            self.assertEqual(raced.read_bytes(), good_bytes)
+
+            # 1c. Non-symlink OSErrors (e.g. EACCES) must still fail closed (never cache miss).
+            with (
+                patch.object(
+                    cd_mod,
+                    "open_regular_file_readonly_nofollow",
+                    side_effect=OSError(errno.EACCES, "Permission denied"),
+                ),
+                self.assertRaises(OSError) as eacces_ctx,
+            ):
+                cd_mod.download_https_checkpoint(
+                    race_url,
+                    url_validator=ls_mod._validate_download_hop,
+                    model_dir=tmpdir,
+                    opener=_MemOpener(good_bytes, race_url),
+                )
+            self.assertEqual(eacces_ctx.exception.errno, errno.EACCES)
+
+            # 2. FIFO at cached_file must fail immediately (non-blocking) with ValueError
+            # without attempting any network fetch.
             if hasattr(os, "mkfifo"):
                 fifo_url = "https://example.org/run/fifo-sha256-deadbeef.pth"
                 fifo_digest = hashlib.sha256(fifo_url.encode("utf-8")).hexdigest()[:16]
@@ -360,12 +502,36 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
                 fifo_dir.mkdir(parents=True, exist_ok=True)
                 fifo_path = fifo_dir / "fifo-sha256-deadbeef.pth"
                 os.mkfifo(fifo_path)
-                with self.assertRaises(ValueError):
-                    cd_mod.download_https_checkpoint(
-                        fifo_url,
-                        url_validator=ls_mod._validate_download_hop,
-                        model_dir=tmpdir,
-                    )
+                fifo_result: list[BaseException] = []
+
+                class _NoNetworkOpener:
+                    def open(self, req: Any, timeout: Any = None):
+                        raise AssertionError(
+                            "a FIFO cache entry must not be re-fetched"
+                        )
+
+                def _open_fifo_entry() -> None:
+                    try:
+                        cd_mod.download_https_checkpoint(
+                            fifo_url,
+                            url_validator=ls_mod._validate_download_hop,
+                            model_dir=tmpdir,
+                            opener=_NoNetworkOpener(),
+                        )
+                    except Exception as exc:
+                        fifo_result.append(exc)
+
+                worker = threading.Thread(target=_open_fifo_entry, daemon=True)
+                worker.start()
+                worker.join(timeout=10)
+                if worker.is_alive():
+                    os.close(os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK))
+                    worker.join(timeout=5)
+                    self.fail("opening a FIFO cache entry blocked")
+                self.assertEqual(len(fifo_result), 1)
+                self.assertIsInstance(fifo_result[0], ValueError)
+                # The message names the cache entry to remove (its directory is a URL hash).
+                self.assertIn(str(fifo_path), str(fifo_result[0]))
 
             # 3. 4xx/5xx HTTPError after redirect to signed CDN URL must redact exc.url,
             # exc.filename, and exc.fp.url, AND close exc.fp cleanly.
@@ -398,7 +564,8 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             self.assertNotIn("CDN_SECRET_999", str(http_ctx.exception.filename))
             self.assertNotIn("CDN_SECRET_999", str(getattr(err_fp, "url", "")))
 
-            # 4. NFKC look-alike `@` and look-alike delimiters before `@` must be redacted.
+            # 4. NFKC look-alike `@` and look-alike delimiters before `@` (including `//`)
+            # must be redacted across redaction and validation.
             for bad_url in (
                 "https:/user:SECRETPW\uff20cdn.example.org/ckpt.pth?token=TOK999",
                 "https:user:SECRETPW\uff20cdn.example.org/ckpt.pth?token=TOK999",
@@ -410,6 +577,13 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
                 "https:/user:SECRETPW\uff3c@cdn.example.org/ckpt.pth",
                 "//user:SECRETPW\uff0f@cdn.example.org/ckpt.pth",
                 "https://user:SECRETPW\uff0f\uff20cdn.example.org/ckpt.pth",
+                "//user:SECRETPW\uff0f\uff20cdn.example.org/ckpt.pth?token=TOK999",
+                "//SECRETPW\uff1f:pw\uff20cdn.example.org",
+                "https:/a@SECRETPW\uff0f\uff20cdn.example.org/ckpt.pth",
+                "https:a@SECRETPW\uff20cdn.example.org/ckpt.pth",
+                # NFKC expands U+2105 / U+2100 inside a `;param` to `c/o` / `a/c`.
+                "//user:SECRETPW\uff20cdn.example.org/run;\u2105sid=TOK999/ckpt.pth",
+                "https://cdn.example.org\uff0fx/run;\u2100sid=TOK999/ckpt.pth",
             ):
                 with self.subTest(bad_url=bad_url):
                     redacted = str(

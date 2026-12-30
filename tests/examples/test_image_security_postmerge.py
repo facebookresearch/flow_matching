@@ -15,6 +15,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from datetime import timedelta
@@ -107,6 +108,118 @@ def _ddp_rank0_toctou_worker(
                     probe = torch.tensor([1])
                     dist.all_reduce(probe)
                     out_q.put((rank, str(exc), int(probe.item()) == world_size))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _ddp_rank0_cache_hit_worker(
+    rank: int, world_size: int, init_file: str, hub_dir: str, mode: str, out_q: Any
+) -> None:
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        with _scoped_sys_path(_IMAGE_DIR, ("training", "models")):
+            cd_mod = importlib.import_module("training.checkpoint_download")
+            ls_mod = importlib.import_module("training.load_and_save")
+            url = pathlib.Path(hub_dir, "url.txt").read_text(encoding="utf-8")
+            evil_bytes = pathlib.Path(hub_dir, "evil.bin").read_bytes()
+            real_dl = cd_mod.download_https_checkpoint
+            real_load = torch.load
+            cached = (
+                pathlib.Path(hub_dir)
+                / "checkpoints"
+                / hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+                / url.rsplit("/", 1)[1]
+            )
+
+            def _dl_then_swap(*args: Any, **kwargs: Any) -> pathlib.Path:
+                path = real_dl(*args, **kwargs)
+                if rank == 0:
+                    swap = path.parent / "swap.tmp"
+                    swap.write_bytes(evil_bytes)
+                    os.replace(swap, path)
+                return path
+
+            def _load_then_append(f: Any, *args: Any, **kwargs: Any) -> Any:
+                out = real_load(f, *args, **kwargs)
+                if rank == 0:
+                    with open(cached, "ab") as g:
+                        g.write(b"tamper")
+                return out
+
+            class _MemResp(io.BytesIO):
+                def geturl(self) -> str:
+                    return url
+
+                def __enter__(self) -> "_MemResp":
+                    return self
+
+                def __exit__(self, *exc: Any) -> None:
+                    self.close()
+
+            class _MemOpener:
+                def open(self, request: Any, timeout: Any = None) -> _MemResp:
+                    return _MemResp(pathlib.Path(hub_dir, "good.bin").read_bytes())
+
+            def _dl_in_memory(*args: Any, **kwargs: Any) -> pathlib.Path:
+                kwargs["opener"] = _MemOpener()
+                return real_dl(*args, **kwargs)
+
+            real_bcast = dist.broadcast_object_list
+
+            def _link_then_bcast(obj: Any, *args: Any, **kwargs: Any) -> Any:
+                # Rank 0 holds its verified FD; the path rank 1 reuses is now a leaf
+                # symlink to a valid copy (as a node-local cache entry on a peer node).
+                if rank == 0:
+                    copy = cached.parent.parent / "valid_copy.pth"
+                    copy.write_bytes(pathlib.Path(hub_dir, "good.bin").read_bytes())
+                    link_tmp = cached.parent / "link.tmp"
+                    os.symlink(copy, link_tmp)
+                    os.replace(link_tmp, cached)
+                return real_bcast(obj, *args, **kwargs)
+
+            patches = [patch.object(torch.hub, "get_dir", return_value=hub_dir)]
+            if mode == "swap_after_download":
+                patches.append(
+                    patch.object(
+                        cd_mod, "download_https_checkpoint", side_effect=_dl_then_swap
+                    )
+                )
+            elif mode == "peer_finds_live_link":
+                patches.append(
+                    patch.object(
+                        dist, "broadcast_object_list", side_effect=_link_then_bcast
+                    )
+                )
+                patches.append(
+                    patch.object(
+                        cd_mod, "download_https_checkpoint", side_effect=_dl_in_memory
+                    )
+                )
+            else:
+                patches.append(
+                    patch.object(ls_mod.torch, "load", side_effect=_load_then_append)
+                )
+            for p in patches:
+                p.start()
+            try:
+                ls_mod._load_checkpoint(url)
+                outcome = "LOADED"
+            except (OSError, RuntimeError) as exc:
+                outcome = str(exc)
+            finally:
+                for p in patches:
+                    p.stop()
+            probe = torch.tensor([1])
+            dist.all_reduce(probe)
+            out_q.put((rank, outcome, int(probe.item()) == world_size))
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -226,6 +339,10 @@ class TestImageSecurityPostmerge(unittest.TestCase):
             def _fresh_cache() -> None:
                 cached.parent.mkdir(parents=True, exist_ok=True)
                 cached.write_bytes(good_bytes)
+                # Backdate mtime by 2s so same-size in-place rewrites always advance
+                # st_mtime_ns even on coarse-tick filesystems (Linux <= 6.12 jiffies).
+                past = time.time() - 2.0
+                os.utime(cached, (past, past))
 
             real_stream = cd_mod._sha256_stream
             real_dl = cd_mod.download_https_checkpoint
@@ -273,6 +390,22 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 ):
                     ls_mod._load_checkpoint(url)
 
+                # 3b. A same-size rewrite of the open inode is caught through st_mtime_ns.
+                def _load_then_rewrite(*args: Any, **kwargs: Any) -> Any:
+                    out = real_load(*args, **kwargs)
+                    with open(cached, "r+b") as f:
+                        f.write(evil_bytes)
+                    return out
+
+                _fresh_cache()
+                with (
+                    patch.object(ls_mod.torch, "load", side_effect=_load_then_rewrite),
+                    self.assertRaisesRegex(
+                        RuntimeError, "changed while it was being loaded"
+                    ),
+                ):
+                    ls_mod._load_checkpoint(url)
+
                 # 4. torch.load reads the verified open file: replacing the path just
                 # before the load must not change what is loaded.
                 def _swap_then_load(f: Any, *args: Any, **kwargs: Any) -> Any:
@@ -298,6 +431,139 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 dated_path.write_bytes(good_bytes)
                 dated_epoch = ls_mod._load_checkpoint(dated_url)["epoch"]
                 self.assertEqual(dated_epoch, 1)
+
+                # 6. A same-size rewrite that restores mtime after the verified download
+                # is still caught (st_ctime_ns is part of the reused identity).
+                def _dl_then_rewrite_keep_mtime(
+                    *args: Any, **kwargs: Any
+                ) -> pathlib.Path:
+                    path = real_dl(*args, **kwargs)
+                    st = os.stat(path)
+                    with open(path, "r+b") as f:
+                        f.write(evil_bytes)
+                    # Advance past one clock tick on coarse-timestamp kernels so
+                    # st_ctime_ns updates deterministically when restoring st_mtime_ns.
+                    deadline = time.monotonic() + 0.5
+                    while True:
+                        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                        if (
+                            os.stat(path).st_ctime_ns != st.st_ctime_ns
+                            or time.monotonic() >= deadline
+                        ):
+                            break
+                        time.sleep(0.001)
+                    return path
+
+                self.assertEqual(len(evil_bytes), len(good_bytes))
+                _fresh_cache()
+                with (
+                    patch.object(
+                        cd_mod,
+                        "download_https_checkpoint",
+                        side_effect=_dl_then_rewrite_keep_mtime,
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "failed SHA256 check on load"),
+                ):
+                    ls_mod._load_checkpoint(url)
+
+                # 7. A change while the cache hit is being hashed: the digest is not reused.
+                hashed = [0]
+
+                def _hash_then_rewrite(fp: Any) -> str:
+                    digest = real_stream(fp)
+                    hashed[0] += 1
+                    if hashed[0] == 1:
+                        with open(cached, "r+b") as f:
+                            f.write(evil_bytes)
+                    return digest
+
+                _fresh_cache()
+                with (
+                    patch.object(
+                        cd_mod, "_sha256_stream", side_effect=_hash_then_rewrite
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "failed SHA256 check on load"),
+                ):
+                    ls_mod._load_checkpoint(url)
+
+                # 8. A fresh download is hashed once, while it streams (no second pass).
+                class _MemResp(io.BytesIO):
+                    def geturl(self) -> str:
+                        return url
+
+                    def __enter__(self) -> "_MemResp":
+                        return self
+
+                    def __exit__(self, *exc: Any) -> None:
+                        self.close()
+
+                class _MemOpener:
+                    def open(self, request: Any, timeout: Any = None) -> _MemResp:
+                        return _MemResp(good_bytes)
+
+                def _fresh_dl(*args: Any, **kwargs: Any) -> pathlib.Path:
+                    kwargs["opener"] = _MemOpener()
+                    return real_dl(*args, **kwargs)
+
+                cached.unlink()
+                with (
+                    patch.object(
+                        cd_mod, "download_https_checkpoint", side_effect=_fresh_dl
+                    ),
+                    patch.object(
+                        cd_mod, "_sha256_stream", side_effect=real_stream
+                    ) as spy,
+                ):
+                    loaded = ls_mod._load_checkpoint(url)
+                self.assertEqual(loaded["epoch"], 1)
+                self.assertEqual(spy.call_count, 0)
+
+                # 9. DDP rank 0 (real download, pinned cache hit): a swap after the
+                # download and a change during rank 0's torch.load fail on both ranks.
+                if dist.is_available() and dist.is_gloo_available():
+                    (pathlib.Path(tmpdir) / "url.txt").write_text(url, encoding="utf-8")
+                    (pathlib.Path(tmpdir) / "evil.bin").write_bytes(evil_bytes)
+                    (pathlib.Path(tmpdir) / "good.bin").write_bytes(good_bytes)
+                    for mode, expected in (
+                        ("swap_after_download", "failed SHA256 check on rank 0 load"),
+                        ("rewrite_during_load", "changed while rank 0 was loading it"),
+                        ("peer_finds_live_link", "LOADED"),
+                    ):
+                        _fresh_cache()
+                        ctx = mp.get_context("spawn")
+                        q: Any = ctx.Queue()
+                        init_file = str(pathlib.Path(tmpdir) / f"ddp_init_{mode}")
+                        procs = [
+                            ctx.Process(
+                                target=_ddp_rank0_cache_hit_worker,
+                                args=(r, 2, init_file, tmpdir, mode, q),
+                            )
+                            for r in range(2)
+                        ]
+                        try:
+                            for p in procs:
+                                p.start()
+                            for p in procs:
+                                p.join(timeout=60)
+                                self.assertFalse(p.is_alive())
+                                self.assertEqual(p.exitcode, 0)
+                            results = sorted([q.get(timeout=10), q.get(timeout=10)])
+                        finally:
+                            for p in procs:
+                                if p.is_alive():
+                                    p.kill()
+                                    p.join(timeout=5)
+                            q.cancel_join_thread()
+                            q.close()
+                        for rank_id, outcome, pg_ok in results:
+                            with self.subTest(ddp_mode=mode, rank=rank_id):
+                                if expected == "LOADED":
+                                    self.assertEqual(outcome, "LOADED")
+                                else:
+                                    self.assertNotEqual(outcome, "LOADED")
+                                if rank_id == 0 or mode == "swap_after_download":
+                                    self.assertIn(expected, outcome)
+                                self.assertTrue(pg_ok)
 
     def test_validate_url_blocks_semicolon_params_multicast_reserved_sitelocal_and_gcp_metadata(
         self,
@@ -327,6 +593,7 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 "64:ff9b::93.184.216.34",
                 "::ffff:93.184.216.34",
                 "::ffff:0:93.184.216.34",
+                "::93.184.216.34",
             ):
                 with self.subTest(ok_ip=ok_ip):
                     self.assertFalse(
@@ -531,6 +798,62 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                     sorted(p.name for p in pathlib.Path(tmpdir).glob(".*.tmp")), []
                 )
                 args_path.unlink()
+                args_path.write_text("{}", encoding="utf-8")
+                old_ino = args_path.stat().st_ino
+                train_mod._write_json_atomic(args_path, {"a": 3})
+                self.assertNotEqual(args_path.stat().st_ino, old_ino)
+                args_path.unlink()
+
+                # A regular file or FIFO planted between ENOENT and open("x").
+                real_open = open
+
+                def _plant_then_open(
+                    plant: Any, file: Any, mode: str = "r", *a: Any, **k: Any
+                ) -> Any:
+                    if mode == "x":
+                        plant(os.fspath(file))
+                    return real_open(file, mode, *a, **k)
+
+                race_dir = pathlib.Path(tmpdir) / "race"
+                race_dir.mkdir()
+
+                def _plant_regular(path: str) -> None:
+                    with real_open(path, "w", encoding="utf-8") as f:
+                        f.write("RACE\n")
+
+                with patch.object(
+                    train_mod,
+                    "open",
+                    side_effect=lambda *a, **k: _plant_then_open(
+                        _plant_regular, *a, **k
+                    ),
+                    create=True,
+                ):
+                    train_mod._append_log(str(race_dir), {"epoch": 0})
+                self.assertEqual(
+                    (race_dir / "log.txt").read_text(encoding="utf-8"),
+                    'RACE\n{"epoch": 0}\n',
+                )
+                if hasattr(os, "mkfifo"):
+                    fifo_race = pathlib.Path(tmpdir) / "race_fifo"
+                    fifo_race.mkdir()
+                    with (
+                        patch.object(
+                            train_mod,
+                            "open",
+                            side_effect=lambda *a, **k: _plant_then_open(
+                                os.mkfifo, *a, **k
+                            ),
+                            create=True,
+                        ),
+                        self.assertRaises(ValueError),
+                    ):
+                        _call_unblocked_fifo(
+                            self,
+                            fifo_race / "log.txt",
+                            lambda: train_mod._append_log(str(fifo_race), {"epoch": 0}),
+                            unblock_mode=os.O_RDONLY,
+                        )
 
                 # 3. Modes follow the umask like open(); existing files keep their modes.
                 for umask, expected in ((0o022, 0o644), (0o002, 0o664), (0o077, 0o600)):
