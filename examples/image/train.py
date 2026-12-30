@@ -43,9 +43,19 @@ def _get_host_id() -> str:
     return socket.gethostname()
 
 
+def _check_imagenet_data_path(data_path: str) -> None:
+    if not Path(data_path).is_dir():
+        raise FileNotFoundError(
+            f"ImageNet dataset directory not found: {data_path!r}. "
+            "Pass --data_path pointing to an ImageFolder directory containing "
+            "class subfolders, or pass --dataset cifar10 to auto-download CIFAR-10."
+        )
+
+
 def _build_dataset(args: argparse.Namespace) -> torch.utils.data.Dataset:
     transform_train = data_transform.get_train_transform()
     if args.dataset == "imagenet":
+        _check_imagenet_data_path(args.data_path)
         return datasets.ImageFolder(args.data_path, transform=transform_train)
     if args.dataset == "cifar10":
         if distributed_mode.is_dist_avail_and_initialized():
@@ -300,14 +310,22 @@ def main(args: argparse.Namespace) -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     created_pg = distributed_mode.init_distributed_mode(args)
+    root_logger = logging.getLogger()
+    prev_root_level = root_logger.level
+    changed_root_level = not distributed_mode.is_main_process()
+    if changed_root_level:
+        root_logger.setLevel(logging.WARNING)
     try:
         _run(args)
     finally:
+        if changed_root_level:
+            root_logger.setLevel(prev_root_level)
         if created_pg:
             distributed_mode.cleanup_distributed_mode()
 
 
-def _run(args: argparse.Namespace) -> None:
+def _check_startup_args(args: argparse.Namespace) -> torch.device:
+    """Run the startup checks on this rank and return the training device."""
     if args.discrete_flow_matching and args.cfg_scale != 0.0:
         raise ValueError(
             "CFG scaling is not supported with --discrete_flow_matching; "
@@ -345,12 +363,94 @@ def _run(args: argparse.Namespace) -> None:
         raise ValueError(
             f"num_workers must be a non-negative integer, got {args.num_workers!r}."
         )
+    if args.discrete_flow_matching and float(args.time_factor) != 1.0:
+        raise ValueError(
+            "--time_factor != 1.0 is not supported with --discrete_flow_matching "
+            f"(got {args.time_factor!r})."
+        )
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                f"Requested --device {args.device!r}, but no CUDA GPU is available; "
+                "pass --device cpu to run on CPU."
+            )
+        n_cuda = torch.cuda.device_count()
+        if device.index is not None and not (0 <= device.index < n_cuda):
+            raise RuntimeError(
+                f"Requested --device {args.device!r}, but only {n_cuda} CUDA device(s) "
+                "are available."
+            )
+        if (
+            getattr(args, "distributed", False)
+            and getattr(args, "world_size", 1) > 1
+            and device.index is not None
+            and getattr(args, "gpu", None) is not None
+            and device.index != args.gpu
+        ):
+            raise ValueError(
+                f"Conflicting --device {args.device!r} under distributed launch "
+                f"(assigned local GPU {args.gpu}); pass --device cuda so each rank "
+                "uses its assigned GPU."
+            )
+    if args.resume:
+        resume_str = os.fspath(args.resume)
+        is_url = "://" in resume_str or resume_str.lower().startswith("file:/")
+        if not is_url:
+            try:
+                st = os.stat(args.resume)
+            except FileNotFoundError:
+                raise FileNotFoundError(
+                    f"Resume checkpoint not found: {args.resume!r}."
+                ) from None
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(
+                    f"Resume checkpoint must be a regular file: {args.resume!r}."
+                )
+    if args.dataset == "imagenet":
+        # The data directory can be on a rank-local disk too.
+        _check_imagenet_data_path(args.data_path)
+    return device
+
+
+def _raise_startup_error_on_all_ranks(local_exc: Optional[Exception]) -> None:
+    """Raise a startup failure on every rank together.
+
+    Some checks depend on the rank (a --resume path on a rank-local disk, or a
+    --device that matches only one rank's GPU). One gathered status keeps the
+    other ranks from going on into the dataset collectives and waiting there
+    until the process-group timeout.
+    """
+    if (
+        distributed_mode.is_dist_avail_and_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        errors: List[Optional[str]] = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(
+            errors,
+            None if local_exc is None else f"{type(local_exc).__name__}: {local_exc}",
+        )
+        if local_exc is not None:
+            raise local_exc
+        for peer, err in enumerate(errors):
+            if err is not None:
+                raise RuntimeError(f"Rank {peer} failed startup checks: {err}")
+    elif local_exc is not None:
+        raise local_exc
+
+
+def _run(args: argparse.Namespace) -> None:
+    startup_exc: Optional[Exception] = None
+    device = torch.device("cpu")
+    try:
+        device = _check_startup_args(args)
+    except Exception as exc:  # re-raised below on every rank together
+        startup_exc = exc
+    _raise_startup_error_on_all_ranks(startup_exc)
     logger.info("job dir: %s", os.path.dirname(os.path.realpath(__file__)))
     logger.info(
         "%s", str(argparse.Namespace(**_serialized_args(args))).replace(", ", ",\n")
     )
-
-    device = torch.device(args.device)
 
     seed = args.seed + distributed_mode.get_rank()
     torch.manual_seed(seed)
@@ -450,6 +550,10 @@ def _run(args: argparse.Namespace) -> None:
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:
+        if not args.resume:
+            logger.warning(
+                "Running --eval_only without --resume: evaluating randomly initialized weights."
+            )
         # Log and name snapshots with the evaluated checkpoint's epoch.
         eval_epoch = (
             checkpoint_epoch if checkpoint_epoch is not None else args.start_epoch
@@ -462,6 +566,8 @@ def _run(args: argparse.Namespace) -> None:
             fid_samples=local_fid_samples,
             args=args,
         )
+        if eval_stats and distributed_mode.is_main_process():
+            logger.info("Eval epoch %d: %s", eval_epoch, eval_stats)
         _append_log(
             args.output_dir,
             {
@@ -471,6 +577,13 @@ def _run(args: argparse.Namespace) -> None:
         )
         return
 
+    if args.start_epoch >= args.epochs:
+        logger.warning(
+            "start_epoch (%d) >= epochs (%d): nothing to train. "
+            "Pass a larger --epochs to continue training.",
+            args.start_epoch,
+            args.epochs,
+        )
     logger.info("Training from epoch %d to %d", args.start_epoch, args.epochs)
     start_time = time.time()
     for epoch in range(args.start_epoch, args.epochs):
@@ -520,6 +633,8 @@ def _run(args: argparse.Namespace) -> None:
                 fid_samples=local_fid_samples,
                 args=args,
             )
+            if eval_stats and distributed_mode.is_main_process():
+                logger.info("Eval epoch %d: %s", epoch, eval_stats)
             log_stats.update({f"eval_{k}": v for k, v in eval_stats.items()})
 
         _append_log(args.output_dir, log_stats)

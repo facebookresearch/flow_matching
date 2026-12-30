@@ -197,7 +197,7 @@ def timestep_embedding(timesteps, dim, max_period=10000, time_factor=1.0):
     :param max_period: controls the minimum frequency of the embeddings.
     :param time_factor: optional multiplier applied to ``timesteps`` before
                         sinusoidal encoding. Defaults to 1.0 to preserve
-                        compatibility with released image checkpoints.
+                        compatibility with existing/legacy image checkpoints.
     :return: an [N x dim] Tensor of positional embeddings.
     """
     max_period_f, time_factor_f = validate_timestep_embedding_params(

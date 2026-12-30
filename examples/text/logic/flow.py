@@ -61,7 +61,10 @@ def get_path(scheduler_type: str, exponent: Optional[float] = None) -> ProbPath:
     if scheduler_type == "polynomial":
         scheduler = PolynomialConvexScheduler(n=exponent)
     else:
-        raise ValueError(f"{scheduler_type} is not supported")
+        raise ValueError(
+            f"Unsupported scheduler_type {scheduler_type!r} "
+            "(supported: ['polynomial'])."
+        )
 
     return MixtureDiscreteProbPath(scheduler=scheduler)
 
@@ -74,7 +77,10 @@ def get_source_distribution(
     elif source_distribution == "uniform":
         return UniformSourceDistribution(vocab_size=vocab_size)
     else:
-        raise ValueError(f"{source_distribution} is not supported")
+        raise ValueError(
+            f"Unsupported source_distribution {source_distribution!r} "
+            "(supported: ['mask', 'uniform'])."
+        )
 
 
 def get_loss_function(loss_function: str, path: Optional[ProbPath] = None) -> _Loss:
@@ -86,4 +92,7 @@ def get_loss_function(loss_function: str, path: Optional[ProbPath] = None) -> _L
 
         return MixturePathGeneralizedKL(path=path)
     else:
-        raise ValueError(f"{loss_function} is not supported")
+        raise ValueError(
+            f"Unsupported loss_function {loss_function!r} "
+            "(supported: ['cross_entropy', 'generalized_kl'])."
+        )

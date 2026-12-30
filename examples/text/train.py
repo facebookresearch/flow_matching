@@ -293,6 +293,20 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     eval_iter: Any = None
     failed = False
     try:
+        # Validate flow path, loss, and source distribution after TrainLogger's
+        # W&B resolver check and before tokenizer/model/dataset downloads.
+        path = flow.get_path(
+            scheduler_type=cfg.flow.scheduler_type, exponent=cfg.flow.exponent
+        )
+        loss_fn = flow.get_loss_function(
+            loss_function=cfg.flow.loss_function, path=path
+        )
+        # Elbo may have singularity at 1
+        time_epsilon = 1e-3 if isinstance(loss_fn, MixturePathGeneralizedKL) else 0.0
+        flow.get_source_distribution(
+            source_distribution=cfg.flow.source_distribution, vocab_size=1
+        )
+
         logger.info(work_dirs)
         logger.info(cfg)
 
@@ -374,17 +388,12 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
             state.compile_model()
             torch.set_float32_matmul_precision("high")
 
-        # Flow matching
-        path = flow.get_path(
-            scheduler_type=cfg.flow.scheduler_type, exponent=cfg.flow.exponent
-        )
-        loss_fn = flow.get_loss_function(
-            loss_function=cfg.flow.loss_function, path=path
-        )
-        # Elbo may have singularity at 1
-        time_epsilon = 1e-3 if isinstance(loss_fn, MixturePathGeneralizedKL) else 0.0
-
         num_train_steps = cfg.optim.n_iters
+        if state.step > num_train_steps:
+            getattr(logger, "warning", logger.info)(
+                f"Resumed step ({state.step}) > optim.n_iters ({num_train_steps}); "
+                "nothing to train. Pass a larger optim.n_iters to continue training."
+            )
         logger.info(f"Starting training loop at step {state.step}.")
 
         train_loss_values = []
@@ -467,6 +476,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                     sequence_length=cfg.model.length,
                     sampling_steps=cfg.flow.sampling_steps,
                     time_epsilon=time_epsilon,
+                    verbose=(rank == 0),
                 )
 
                 perplexity = _all_reduce_mean(
@@ -569,12 +579,19 @@ def _all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def setup(rank: int, world_size: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-
     use_cuda = torch.cuda.is_available()
     if use_cuda:
+        n_cuda = torch.cuda.device_count()
+        if world_size > n_cuda or not (0 <= rank < n_cuda):
+            raise RuntimeError(
+                f"Requested world_size={world_size} (rank={rank}), but only "
+                f"{n_cuda} CUDA device(s) are available; pass compute.ngpus={n_cuda} "
+                "(or fewer) for this host."
+            )
         torch.cuda.set_device(rank)
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
 
     timeout = datetime.timedelta(minutes=30)
     backend = "nccl" if use_cuda else "gloo"

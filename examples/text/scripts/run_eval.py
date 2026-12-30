@@ -55,6 +55,16 @@ def main(args: argparse.Namespace):
             f"perplexity_n_samples ({args.perplexity_n_samples}) must be positive "
             f"and divisible by ngpus ({args.ngpus}) when --eval_perplexity is enabled."
         )
+    n_discretization = getattr(args, "n_discretization", 1024)
+    if (
+        isinstance(n_discretization, bool)
+        or not isinstance(n_discretization, int)
+        or n_discretization <= 0
+    ):
+        raise ValueError(
+            f"n_discretization must be a positive integer, got {n_discretization!r}."
+        )
+    cache_dir = getattr(args, "cache_dir", None)
     port = find_free_port()
     per_gpu_perplexity_samples = (
         args.perplexity_n_samples // args.ngpus if args.eval_perplexity else 0
@@ -73,6 +83,8 @@ def main(args: argparse.Namespace):
             elbo_data=args.elbo_data,
             perplexity_n_samples=per_gpu_perplexity_samples,
             port=port,
+            n_discretization=n_discretization,
+            cache_dir=cache_dir,
         )
     else:
         mp.spawn(
@@ -88,30 +100,98 @@ def main(args: argparse.Namespace):
                 args.elbo_data,
                 per_gpu_perplexity_samples,
                 port,
+                n_discretization,
+                cache_dir,
             ),
             nprocs=args.ngpus,
             join=True,
         )
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def get_args_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Evaluate a trained discrete Flow Matching text model "
+            "(generalized KL / ELBO and/or GPT-2 Large generative perplexity)."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
 
-    parser.add_argument("--work_dir", type=str, required=True)
-
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--batch_size", type=int, default=256)
-    parser.add_argument("--ngpus", type=int, default=8)
-
-    parser.add_argument("--eval_elbo", action="store_true")
-    parser.add_argument("--eval_perplexity", action="store_true")
+    parser.add_argument(
+        "--work_dir",
+        type=str,
+        required=True,
+        default=argparse.SUPPRESS,
+        help="Training output directory (containing checkpoints/run_config.yaml or .hydra/config.yaml) or direct path to a .pth checkpoint.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Base random seed (offset by rank in multi-GPU runs).",
+    )
+    parser.add_argument(
+        "--batch_size",
+        type=int,
+        default=256,
+        help="Global evaluation batch size split evenly across --ngpus (must be divisible by --ngpus).",
+    )
+    parser.add_argument(
+        "--ngpus",
+        type=int,
+        default=8,
+        help="Number of GPUs (or CPU ranks if CUDA is unavailable) to spawn.",
+    )
+    parser.add_argument(
+        "--eval_elbo",
+        action="store_true",
+        help="Compute generalized KL (nats/token) and exp(KL) on the validation split.",
+    )
+    parser.add_argument(
+        "--eval_perplexity",
+        action="store_true",
+        help="Generate samples and score generative perplexity using gpt2-large (~3.2 GB FP32 download).",
+    )
 
     # Perplexity parameters
-    parser.add_argument("--sampling_steps", type=int, default=1024)
-    parser.add_argument("--perplexity_n_samples", type=int, default=1024)
+    parser.add_argument(
+        "--sampling_steps",
+        type=int,
+        default=1024,
+        help="Number of discrete Euler sampling steps for --eval_perplexity.",
+    )
+    parser.add_argument(
+        "--perplexity_n_samples",
+        type=int,
+        default=1024,
+        help="Total number of generated samples for --eval_perplexity (must be divisible by --ngpus).",
+    )
 
     # ELBO parameters
-    parser.add_argument("--elbo_data", type=str, default="wikitext103")
+    parser.add_argument(
+        "--elbo_data",
+        type=str,
+        default="wikitext103",
+        help="Validation dataset name for --eval_elbo (defaults to wikitext103 regardless of cfg.data.valid).",
+    )
+    parser.add_argument(
+        "--n_discretization",
+        type=int,
+        default=1024,
+        help="Number of stratified time points per batch for --eval_elbo.",
+    )
+    parser.add_argument(
+        "--cache_dir",
+        type=str,
+        default=None,
+        help="Optional HuggingFace dataset cache directory override (defaults to cfg.data.cache_dir from the run config).",
+    )
+    return parser
 
+
+if __name__ == "__main__":
+    parser = get_args_parser()
     args = parser.parse_args()
+    if not args.eval_elbo and not args.eval_perplexity:
+        parser.error("Specify at least one of --eval_elbo or --eval_perplexity.")
     main(args)

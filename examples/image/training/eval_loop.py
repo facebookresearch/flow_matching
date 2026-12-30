@@ -376,11 +376,12 @@ def eval_model(
                 device=device,
                 args=args,
             )
-            logger.info(
-                "%d samples generated in %d evaluations.",
-                cur_batch,
-                cfg_scaled_model.get_nfe(),
-            )
+            if data_iter_step % PRINT_FREQUENCY == 0:
+                logger.info(
+                    "%d samples generated in %d evaluations.",
+                    cur_batch,
+                    cfg_scaled_model.get_nfe(),
+                )
             if fid_metric is not None:
                 fid_metric.update(synthetic_samples, real=False)
             num_synthetic += synthetic_samples.shape[0]
@@ -390,12 +391,13 @@ def eval_model(
                 and args.output_dir
                 and distributed_mode.is_main_process()
             ):
-                save_image(
-                    synthetic_samples,
-                    fp=Path(args.output_dir)
+                snapshot_fp = (
+                    Path(args.output_dir)
                     / "snapshots"
-                    / f"{epoch}_{data_iter_step}.png",
+                    / f"{epoch}_{data_iter_step}.png"
                 )
+                save_image(synthetic_samples, fp=snapshot_fp)
+                logger.info("Saved snapshot to %s", snapshot_fp)
                 snapshots_saved = True
 
             if should_save_fid:

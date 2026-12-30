@@ -7,11 +7,13 @@
 # which is released under MIT license
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from itertools import chain
-from typing import Dict, Iterable, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 import torch
-from datasets import DatasetDict, load_dataset
+import torch.distributed as dist
+from datasets import load_dataset
 from omegaconf import OmegaConf
 
 from torch.utils.data import DataLoader
@@ -21,32 +23,49 @@ from data.tokenizer import wt_detokenizer
 from data.utils import cycle_loader, StatefulDistributedSampler
 
 
-def _get_hf_dataset(
-    name: str,
-    mode: str,
-    cache_dir: str = None,
-    block_size: int = 1024,
-    num_proc: int = 8,
-) -> DatasetDict:
+def _validate_hf_dataset_args(block_size: int, num_proc: int) -> None:
     if type(block_size) is not int or block_size <= 0:
         raise ValueError(f"block_size must be a positive integer, got {block_size!r}.")
     if type(num_proc) is not int or num_proc < 0:
         raise ValueError(
             f"num_proc (data.num_workers) must be a non-negative integer, got {num_proc!r}."
         )
+
+
+def _get_hf_dataset(
+    name: str,
+    mode: str,
+    cache_dir: Optional[str] = None,
+    block_size: int = 1024,
+    num_proc: int = 8,
+) -> Any:
+    _validate_hf_dataset_args(block_size=block_size, num_proc=num_proc)
     detokenizer = None
 
     if name == "wikitext103":
-        data = load_dataset(
-            "wikitext", name="wikitext-103-raw-v1", cache_dir=cache_dir
-        )[mode]
+        loaded = load_dataset(
+            "Salesforce/wikitext", name="wikitext-103-raw-v1", cache_dir=cache_dir
+        )
         detokenizer = wt_detokenizer
     elif name == "fineweb-edu":
-        data = load_dataset(
+        loaded = load_dataset(
             "HuggingFaceFW/fineweb-edu", name="CC-MAIN-2024-10", cache_dir=cache_dir
-        )[mode]
+        )
     else:
-        data = load_dataset(name, cache_dir=cache_dir)[mode]
+        loaded = load_dataset(name, cache_dir=cache_dir)
+
+    if mode not in loaded:
+        available = list(loaded.keys()) if hasattr(loaded, "keys") else []
+        raise ValueError(
+            f"Dataset {name!r} has no split {mode!r} (available splits: {available})."
+        )
+    data = loaded[mode]
+    col_names = getattr(data, "column_names", None)
+    if col_names is not None and "text" not in col_names:
+        raise ValueError(
+            f"Dataset {name!r} split {mode!r} must contain a 'text' column "
+            f"(found columns: {list(col_names)})."
+        )
 
     def _apply_detokenizer(detokenizer):
         def detok(text):
@@ -117,9 +136,92 @@ def _get_hf_dataset(
     return chunked_dataset
 
 
+def _get_hf_dataset_rank0_first(
+    name: str,
+    mode: str,
+    cache_dir: Optional[str] = None,
+    block_size: int = 1024,
+    num_proc: int = 8,
+) -> Any:
+    _validate_hf_dataset_args(block_size=block_size, num_proc=num_proc)
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        # Prepare/cache on rank 0 first inside a dedicated long-timeout Gloo
+        # group kept open until every rank has finished, then all-gather each
+        # rank's (error, length) so slow cold downloads/tokenization on any rank
+        # never hit the 30-minute training process-group timeout and failures or
+        # mismatched split lengths propagate collectively to all ranks.
+        rank = dist.get_rank()
+        ds: Any = None
+        local_exc: Optional[BaseException] = None
+        rank0_err: list = [None]
+        statuses: list = [None] * dist.get_world_size()
+        prep_group = dist.new_group(backend="gloo", timeout=timedelta(days=2))
+        try:
+            if rank == 0:
+                try:
+                    ds = _get_hf_dataset(
+                        name=name,
+                        mode=mode,
+                        cache_dir=cache_dir,
+                        block_size=block_size,
+                        num_proc=num_proc,
+                    )
+                except Exception as exc:
+                    local_exc = exc
+                    rank0_err[0] = f"{type(exc).__name__}: {exc}"
+            dist.broadcast_object_list(rank0_err, src=0, group=prep_group)
+            if rank0_err[0] is None:
+                if rank != 0:
+                    try:
+                        ds = _get_hf_dataset(
+                            name=name,
+                            mode=mode,
+                            cache_dir=cache_dir,
+                            block_size=block_size,
+                            num_proc=num_proc,
+                        )
+                    except Exception as exc:
+                        local_exc = exc
+                status = (
+                    (f"{type(local_exc).__name__}: {local_exc}", None)
+                    if local_exc is not None
+                    else (None, len(ds))
+                )
+                dist.all_gather_object(statuses, status, group=prep_group)
+        finally:
+            dist.destroy_process_group(prep_group)
+        if rank0_err[0] is not None:
+            if local_exc is not None:
+                raise local_exc
+            raise RuntimeError(
+                f"Rank 0 failed to prepare dataset {name!r} ({mode!r}): {rank0_err[0]}"
+            )
+        if local_exc is not None:
+            raise local_exc
+        for peer, (peer_err, _) in enumerate(statuses):
+            if peer_err is not None:
+                raise RuntimeError(
+                    f"Rank {peer} failed to prepare dataset {name!r} ({mode!r}): {peer_err}"
+                )
+        lengths = [n for _, n in statuses]
+        if len(set(lengths)) != 1:
+            raise RuntimeError(
+                f"Ranks prepared different {mode!r} split lengths for dataset "
+                f"{name!r}: {lengths}."
+            )
+        return ds
+    return _get_hf_dataset(
+        name=name,
+        mode=mode,
+        cache_dir=cache_dir,
+        block_size=block_size,
+        num_proc=num_proc,
+    )
+
+
 @dataclass
 class Dataset:
-    dataset: DatasetDict = field(metadata={"help": "Huggingface dataset"})
+    dataset: Any = field(metadata={"help": "Huggingface dataset"})
     sampler: StatefulDistributedSampler = field(
         metadata={"help": "Stateful sampler for `dataset`"}
     )
@@ -153,7 +255,7 @@ def _get_dataset(
             f"by number of gpus ({ngpus!r})."
         )
 
-    dataset = _get_hf_dataset(
+    dataset = _get_hf_dataset_rank0_first(
         name=name,
         mode=mode,
         cache_dir=cache_dir,

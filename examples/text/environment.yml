@@ -1,8 +1,6 @@
 name: discrete_flow_matching
 channels:
-  - pytorch
   - conda-forge
-  - nvidia
 dependencies:
   - python=3.10
   - numpy

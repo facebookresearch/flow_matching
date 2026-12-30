@@ -92,14 +92,21 @@ def get_grad_norm_(
                 elif norm_type == math.inf:
                     per_tensor_norms.append(vals.abs().max().to(device))
                 else:
-                    per_tensor_norms.append(torch.norm(vals, norm_type).to(device))
+                    per_tensor_norms.append(
+                        torch.linalg.vector_norm(vals, ord=norm_type).to(device)
+                    )
             elif norm_type == math.inf:
                 per_tensor_norms.append(g.abs().max().to(device))
             else:
-                per_tensor_norms.append(torch.norm(g, norm_type).to(device))
+                per_tensor_norms.append(
+                    torch.linalg.vector_norm(g, ord=norm_type).to(device)
+                )
     else:
         for g in grads:
-            per_tensor_norms.append(torch.norm(g, norm_type).to(device))
+            vals = g.coalesce().values() if g.is_sparse else g
+            per_tensor_norms.append(
+                torch.linalg.vector_norm(vals, ord=norm_type).to(device)
+            )
 
     with torch.amp.autocast(device_type=device.type, enabled=False):
         stacked = torch.stack(per_tensor_norms)

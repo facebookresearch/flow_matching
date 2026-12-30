@@ -10,6 +10,7 @@ from typing import Any, Dict
 
 from models.model_configs import SUPPORTED_DATASETS
 from torchdiffeq._impl.odeint import SOLVERS
+from training.edm_time_discretization import validate_edm_options
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -125,27 +126,76 @@ class _ValidatedArgumentParser(argparse.ArgumentParser):
                 f"(unconditional training has no trained class embeddings; got {parsed.cfg_scale})."
             )
         if (
-            getattr(parsed, "edm_schedule", False)
-            and not getattr(parsed, "discrete_flow_matching", False)
-            and getattr(parsed, "ode_method", None) in _ADAPTIVE_ODE_METHODS
+            getattr(parsed, "discrete_flow_matching", False)
+            and float(getattr(parsed, "time_factor", 1.0)) != 1.0
         ):
             self.error(
-                "--edm_schedule specifies fixed step times and cannot be used with "
-                f"adaptive ODE solver {parsed.ode_method!r}; use a fixed-step solver "
-                "such as 'heun2', 'midpoint', or 'euler'."
+                "--time_factor != 1.0 is not supported with --discrete_flow_matching "
+                f"(got {parsed.time_factor})."
             )
+        if not getattr(parsed, "discrete_flow_matching", False):
+            ode_options = getattr(parsed, "ode_options", None)
+            if getattr(parsed, "edm_schedule", False):
+                if getattr(parsed, "ode_method", None) in _ADAPTIVE_ODE_METHODS:
+                    self.error(
+                        "--edm_schedule specifies fixed step times and cannot be used with "
+                        f"adaptive ODE solver {parsed.ode_method!r}; use a fixed-step solver "
+                        "such as 'heun2', 'midpoint', or 'euler'."
+                    )
+                if ode_options is not None:
+                    try:
+                        validate_edm_options(ode_options)
+                    except ValueError as exc:
+                        self.error(str(exc))
+            elif isinstance(ode_options, dict):
+                if "nfe" in ode_options:
+                    self.error(
+                        "'nfe' in --ode_options is only used with --edm_schedule; "
+                        "pass --edm_schedule or specify 'step_size'."
+                    )
+                unknown_keys = sorted(
+                    set(ode_options.keys()) - {"step_size", "atol", "rtol"}
+                )
+                if unknown_keys:
+                    self.error(
+                        f"Unsupported key(s) in --ode_options: {unknown_keys}. "
+                        "Supported keys without --edm_schedule are 'step_size', 'atol', and 'rtol'."
+                    )
+                for key in ("step_size", "atol", "rtol"):
+                    if key in ode_options and (
+                        key != "step_size" or ode_options[key] is not None
+                    ):
+                        val = ode_options[key]
+                        if (
+                            isinstance(val, bool)
+                            or not isinstance(val, (int, float))
+                            or not math.isfinite(val)
+                            or float(val) <= 0.0
+                        ):
+                            self.error(
+                                f"'{key}' in --ode_options must be a positive finite number, got {val!r}."
+                            )
         return parsed, extras
 
 
 def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
-    parser = _ValidatedArgumentParser("Image Flow Matching training", add_help=add_help)
+    parser = _ValidatedArgumentParser(
+        description="Image Flow Matching training and evaluation.",
+        add_help=add_help,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
     parser.add_argument(
         "--batch_size",
         default=32,
         type=_positive_int,
         help="Batch size per GPU (effective batch size is batch_size * accum_iter * world_size).",
     )
-    parser.add_argument("--epochs", default=921, type=_non_negative_int)
+    parser.add_argument(
+        "--epochs",
+        default=921,
+        type=_non_negative_int,
+        help="Total number of training epochs.",
+    )
     parser.add_argument(
         "--accum_iter",
         default=1,
@@ -203,7 +253,7 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
         "--data_path",
         default="./data/image_generation",
         type=str,
-        help="Path to dataset root folder.",
+        help="Dataset root folder (auto-downloads for cifar10; ImageFolder class subfolders for imagenet).",
     )
     parser.add_argument(
         "--output_dir",
@@ -245,7 +295,7 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
         "--cfg_scale",
         default=None,
         type=_finite_float,
-        help="Classifier-free guidance scale for sampling (defaults to 0.2 for continuous models and 0.0 for discrete models).",
+        help="Classifier-free guidance scale for class-conditional sampling (defaults to 0.2 for continuous models, or 0.0 for discrete models and --class_drop_prob 1.0).",
     )
     parser.add_argument(
         "--fid_samples",
@@ -268,14 +318,19 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
         "--time_factor",
         default=1.0,
         type=_positive_finite_float,
-        help="Multiplier applied to continuous [0, 1] timesteps before sinusoidal embedding (defaults to 1.0 for compatibility with released checkpoints).",
+        help="Multiplier applied to continuous [0, 1] timesteps before sinusoidal embedding (defaults to 1.0 for compatibility with existing/legacy checkpoints).",
     )
 
     # Runtime, checkpoint, and evaluation parameters
     parser.add_argument(
         "--device", default="cuda", help="Device for training and evaluation."
     )
-    parser.add_argument("--seed", default=0, type=_non_negative_int)
+    parser.add_argument(
+        "--seed",
+        default=0,
+        type=_non_negative_int,
+        help="Base random seed (offset by global rank in distributed runs).",
+    )
     parser.add_argument(
         "--resume", default="", help="Checkpoint path or URL to resume."
     )
@@ -289,13 +344,13 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval_only",
         action="store_true",
-        help="Skip training and run evaluation once.",
+        help="Skip training and run evaluation once (typically paired with --resume and matching model flags).",
     )
     parser.add_argument(
         "--eval_frequency",
         default=50,
         type=int,
-        help="Run evaluation and checkpointing every N epochs (-1 to disable).",
+        help="Run evaluation and checkpointing every N epochs (<= 0 disables periodic eval; final epoch still saves).",
     )
     parser.add_argument(
         "--compute_fid",
@@ -305,16 +360,27 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--save_fid_samples",
         action="store_true",
-        help="Save all generated FID images as PNG files.",
+        help="Save --fid_samples generated PNG images under --output_dir (requires non-empty --output_dir).",
     )
-    parser.add_argument("--num_workers", default=10, type=_non_negative_int)
+    parser.add_argument(
+        "--num_workers",
+        default=10,
+        type=_non_negative_int,
+        help="Number of DataLoader worker processes per rank.",
+    )
     parser.add_argument(
         "--pin_mem",
         action="store_true",
+        default=True,
         help="Pin CPU memory in DataLoader.",
     )
-    parser.add_argument("--no_pin_mem", action="store_false", dest="pin_mem")
-    parser.set_defaults(pin_mem=True)
+    parser.add_argument(
+        "--no_pin_mem",
+        action="store_false",
+        dest="pin_mem",
+        default=argparse.SUPPRESS,
+        help="Disable DataLoader CPU memory pinning.",
+    )
 
     # Distributed training parameters
     parser.add_argument(
@@ -323,7 +389,7 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
         type=_positive_int,
         help="Number of distributed processes.",
     )
-    parser.add_argument("--local_rank", default=-1, type=int)
+    parser.add_argument("--local_rank", default=-1, type=int, help=argparse.SUPPRESS)
     parser.add_argument(
         "--dist_url", default="env://", help="URL used to set up distributed training."
     )

@@ -161,7 +161,10 @@ def step(
                 t=path_sample.t,
             )
         else:
-            raise ValueError("Invalid loss function")
+            raise ValueError(
+                f"Invalid loss function {type(loss_fn).__name__!r} "
+                "(expected CrossEntropyLoss or MixturePathGeneralizedKL)."
+            )
 
         if loss.ndim > 0:
             loss = loss.mean()
