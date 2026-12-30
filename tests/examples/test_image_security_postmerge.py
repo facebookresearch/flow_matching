@@ -149,7 +149,12 @@ def _ddp_rank0_cache_hit_worker(
 
             def _load_then_append(f: Any, *args: Any, **kwargs: Any) -> Any:
                 out = real_load(f, *args, **kwargs)
-                if rank == 0:
+                target_rank = (
+                    1
+                    if mode in ("peer_rewrite_during_load", "peer_refresh_rewrite")
+                    else 0
+                )
+                if rank == target_rank:
                     with open(cached, "ab") as g:
                         g.write(b"tamper")
                 return out
@@ -169,6 +174,8 @@ def _ddp_rank0_cache_hit_worker(
                     return _MemResp(pathlib.Path(hub_dir, "good.bin").read_bytes())
 
             def _dl_in_memory(*args: Any, **kwargs: Any) -> pathlib.Path:
+                if mode == "peer_refresh_rewrite" and rank == 1:
+                    cached.unlink(missing_ok=True)
                 kwargs["opener"] = _MemOpener()
                 return real_dl(*args, **kwargs)
 
@@ -202,6 +209,29 @@ def _ddp_rank0_cache_hit_worker(
                     patch.object(
                         cd_mod, "download_https_checkpoint", side_effect=_dl_in_memory
                     )
+                )
+            elif mode == "peer_refresh_rewrite":
+                # Force rank 1 into needs_refresh by planting stale bytes before broadcast,
+                # then let _dl_in_memory refresh it and mutate the inode during rank 1's load.
+                def _stale_then_bcast(obj: Any, *args: Any, **kwargs: Any) -> Any:
+                    if rank == 0:
+                        stale_tmp = cached.parent / "stale.tmp"
+                        stale_tmp.write_bytes(evil_bytes)
+                        os.replace(stale_tmp, cached)
+                    return real_bcast(obj, *args, **kwargs)
+
+                patches.append(
+                    patch.object(
+                        dist, "broadcast_object_list", side_effect=_stale_then_bcast
+                    )
+                )
+                patches.append(
+                    patch.object(
+                        cd_mod, "download_https_checkpoint", side_effect=_dl_in_memory
+                    )
+                )
+                patches.append(
+                    patch.object(ls_mod.torch, "load", side_effect=_load_then_append)
                 )
             else:
                 patches.append(
@@ -518,8 +548,37 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 self.assertEqual(loaded["epoch"], 1)
                 self.assertEqual(spy.call_count, 0)
 
+                # Local --resume must follow user symlinks to regular checkpoints,
+                # but fail fast with ValueError on FIFOs (direct or symlinked) and /dev/zero.
+                local_ckpt = pathlib.Path(tmpdir) / "local_good.pth"
+                local_ckpt.write_bytes(good_bytes)
+                local_sym = pathlib.Path(tmpdir) / "local_link.pth"
+                os.symlink(local_ckpt, local_sym)
+                self.assertEqual(ls_mod._load_checkpoint(local_sym)["epoch"], 1)
+
+                if hasattr(os, "mkfifo"):
+                    local_fifo = pathlib.Path(tmpdir) / "local_fifo.pth"
+                    os.mkfifo(local_fifo)
+                    local_fifo_sym = pathlib.Path(tmpdir) / "local_fifo_link.pth"
+                    os.symlink(local_fifo, local_fifo_sym)
+                    for target_fifo in (local_fifo, local_fifo_sym):
+                        with (
+                            self.subTest(local_fifo=target_fifo.name),
+                            self.assertRaises(ValueError),
+                        ):
+                            _call_unblocked_fifo(
+                                self,
+                                local_fifo,
+                                lambda p=target_fifo: ls_mod._load_checkpoint(p),
+                                unblock_mode=os.O_WRONLY,
+                            )
+                if os.path.exists("/dev/zero"):
+                    with self.assertRaises(ValueError):
+                        ls_mod._load_checkpoint("/dev/zero")
+
                 # 9. DDP rank 0 (real download, pinned cache hit): a swap after the
-                # download and a change during rank 0's torch.load fail on both ranks.
+                # download, a change during rank 0 or peer rank's torch.load, and a
+                # peer live symlink.
                 if dist.is_available() and dist.is_gloo_available():
                     (pathlib.Path(tmpdir) / "url.txt").write_text(url, encoding="utf-8")
                     (pathlib.Path(tmpdir) / "evil.bin").write_bytes(evil_bytes)
@@ -527,6 +586,11 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                     for mode, expected in (
                         ("swap_after_download", "failed SHA256 check on rank 0 load"),
                         ("rewrite_during_load", "changed while rank 0 was loading it"),
+                        (
+                            "peer_rewrite_during_load",
+                            "changed while rank 1 was loading it",
+                        ),
+                        ("peer_refresh_rewrite", "changed while rank 1 was loading it"),
                         ("peer_finds_live_link", "LOADED"),
                     ):
                         _fresh_cache()
@@ -561,7 +625,25 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                                     self.assertEqual(outcome, "LOADED")
                                 else:
                                     self.assertNotEqual(outcome, "LOADED")
-                                if rank_id == 0 or mode == "swap_after_download":
+                                if (
+                                    (
+                                        rank_id == 0
+                                        and mode
+                                        not in (
+                                            "peer_rewrite_during_load",
+                                            "peer_refresh_rewrite",
+                                        )
+                                    )
+                                    or (
+                                        rank_id == 1
+                                        and mode
+                                        in (
+                                            "peer_rewrite_during_load",
+                                            "peer_refresh_rewrite",
+                                        )
+                                    )
+                                    or mode == "swap_after_download"
+                                ):
                                     self.assertIn(expected, outcome)
                                 self.assertTrue(pg_ok)
 
@@ -604,12 +686,18 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 "https://metadata/computeMetadata/v1/",
                 "https://metadata.goog/computeMetadata/v1/",
                 "https://sub.metadata.goog/ckpt.pth",
+                "https://169.254.169.254\\evil.com/ckpt.pth",
             ):
                 with (
                     self.subTest(bad_host_url=bad_host_url),
                     self.assertRaises(ValueError),
                 ):
                     ls_mod._validate_checkpoint_url(bad_host_url)
+                with (
+                    self.subTest(bad_hop_url=bad_host_url),
+                    self.assertRaises(ValueError),
+                ):
+                    ls_mod._validate_download_hop(bad_host_url)
 
             for bad_param_url in (
                 "https://example.org/ckpt.pth;token=SECRET_PARAM",

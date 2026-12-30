@@ -118,9 +118,12 @@ def _is_disallowed_ip(
 
 def _validate_checkpoint_url(url: str, *, allow_query: bool = False) -> str:
     redacted = _redact_checkpoint_url(url, assume_url=True)
-    if any(unicodedata.category(ch) == "Cc" or ch.isspace() for ch in url):
+    if "\\" in url or any(
+        unicodedata.category(ch) == "Cc" or ch.isspace() for ch in url
+    ):
         raise ValueError(
-            f"Checkpoint URL must not contain whitespace or control characters: {redacted!r}"
+            "Checkpoint URL must not contain backslashes, whitespace, or control "
+            f"characters: {redacted!r}"
         )
     try:
         parsed = urlparse(url)
@@ -400,6 +403,15 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                                     loaded = torch.load(
                                         fp, map_location="cpu", weights_only=True
                                     )
+                                    if _content_stamp(fp) != (
+                                        st_local.st_size,
+                                        st_local.st_mtime_ns,
+                                    ):
+                                        raise RuntimeError(
+                                            f"Downloaded checkpoint {_redact_checkpoint_url(resume_str)!r} "
+                                            f"changed while rank {torch.distributed.get_rank()} "
+                                            "was loading it."
+                                        )
                             if needs_refresh:
                                 fresh_path = download_https_checkpoint(
                                     resume_str,
@@ -409,6 +421,7 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                                 with _open_regular_checkpoint_readonly(
                                     fresh_path
                                 ) as fresh_fp:
+                                    fresh_stamp = _content_stamp(fresh_fp)
                                     fresh_digest = _sha256_stream(fresh_fp)
                                     if (
                                         expected_digest is not None
@@ -424,6 +437,12 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                                     loaded = torch.load(
                                         fresh_fp, map_location="cpu", weights_only=True
                                     )
+                                    if _content_stamp(fresh_fp) != fresh_stamp:
+                                        raise RuntimeError(
+                                            f"Downloaded checkpoint {_redact_checkpoint_url(resume_str)!r} "
+                                            f"changed while rank {torch.distributed.get_rank()} "
+                                            "was loading it."
+                                        )
                     except Exception as exc:
                         local_exc = exc
                         local_err = (
@@ -451,7 +470,11 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                         f"Distributed checkpoint load returned no data for {_redact_checkpoint_url(resume_str)!r}."
                     )
                 return loaded
-        return torch.load(resume_str, map_location="cpu", weights_only=True)
+        # Local checkpoints follow user symlinks but never block on FIFOs or read devices.
+        with _open_regular_checkpoint_readonly(
+            Path(resume_str), follow_symlinks=True
+        ) as local_fp:
+            return torch.load(local_fp, map_location="cpu", weights_only=True)
 
 
 def save_on_master(*args, **kwargs) -> None:

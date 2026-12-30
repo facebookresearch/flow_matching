@@ -104,6 +104,92 @@ class TestCheckpointDownloadOvernightSecurity(unittest.TestCase):
             self.assertNotIn("authorization", all_hdr_keys)
             self.assertNotIn("cookie", all_hdr_keys)
 
+            # 1b. HTTP 308 Permanent Redirect must work on Python 3.10 (where stdlib
+            # HTTPRedirectHandler.redirect_request rejects code 308 with HTTPError),
+            # and any HTTPError raised inside redirect_request must redact query secrets.
+            seen_codes: list[int] = []
+            real_super_redirect = urllib.request.HTTPRedirectHandler.redirect_request
+
+            def _py310_super_redirect(
+                self_h: Any,
+                r: urllib.request.Request,
+                r_fp: Any,
+                code: int,
+                msg: str,
+                hdrs: Any,
+                newurl: str,
+            ) -> Any:
+                seen_codes.append(code)
+                if code == 308:
+                    raise urllib.error.HTTPError(r.full_url, code, msg, hdrs, r_fp)
+                return real_super_redirect(self_h, r, r_fp, code, msg, hdrs, newurl)
+
+            req_308 = urllib.request.Request(
+                "https://hub.example.org/a?token=SECRET_308"
+            )
+            fp_308, _ = _make_redirect_response(
+                req_308.full_url,
+                308,
+                "Permanent Redirect",
+                location="https://cdn.example.org/b?sig=SECRET_SIG",
+            )
+            captured.clear()
+            with patch.object(
+                urllib.request.HTTPRedirectHandler,
+                "redirect_request",
+                _py310_super_redirect,
+            ):
+                handler.http_error_308(
+                    req_308, fp_308, 308, "Permanent Redirect", fp_308.headers
+                )
+            self.assertTrue(fp_308.closed)
+            self.assertEqual(seen_codes, [307])
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(
+                captured[0].full_url, "https://cdn.example.org/b?sig=SECRET_SIG"
+            )
+
+            # HTTPError raised by super().redirect_request (POST 307/308) must preserve
+            # the original status code, redact exc.url / exc.filename, and close exc & fp.
+            for post_code, post_msg in (
+                (307, "Temporary Redirect"),
+                (308, "Permanent Redirect"),
+            ):
+                post_req = urllib.request.Request(
+                    "https://hub.example.org/upload?token=POST_SECRET_99",
+                    data=b"payload",
+                    method="POST",
+                )
+                post_fp, _ = _make_redirect_response(
+                    post_req.full_url,
+                    post_code,
+                    post_msg,
+                    location="https://cdn.example.org/upload?sig=SIG_SECRET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as post_exc:
+                    handler.http_error_308(
+                        post_req, post_fp, post_code, post_msg, post_fp.headers
+                    )
+                self.assertEqual(post_exc.exception.code, post_code)
+                self.assertTrue(post_fp.closed)
+                self.assertTrue(post_exc.exception.closed)
+                self.assertNotIn("POST_SECRET_99", str(post_exc.exception.url))
+                self.assertNotIn("POST_SECRET_99", str(post_exc.exception.filename))
+
+            # Direct redirect_request with fp=None also closes the HTTPError stream.
+            with self.assertRaises(urllib.error.HTTPError) as none_fp_exc:
+                handler.redirect_request(
+                    post_req,
+                    None,
+                    308,
+                    "Permanent Redirect",
+                    post_fp.headers,
+                    "https://cdn.example.org/upload?sig=SIG_SECRET",
+                )
+            self.assertEqual(none_fp_exc.exception.code, 308)
+            self.assertTrue(none_fp_exc.exception.closed)
+            self.assertNotIn("POST_SECRET_99", str(none_fp_exc.exception.url))
+
             # 2. Enforce exact max_redirects via redacted ValueError even on repeated
             # URLs (5 hops must raise ValueError, not HTTPError from max_repeats=4,
             # and max_redirects=12 must allow 12 hops rather than stopping at 10).
