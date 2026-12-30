@@ -15,6 +15,7 @@ from flow_matching.utils.manifolds.manifold import (
     _can_cpu_data_branch,
     _euclidean_half_disp,
     _euclidean_interp,
+    _is_compiling,
     _promoted_float_dtype,
     _promoted_geodesic_dtype,
     Euclidean,
@@ -108,6 +109,8 @@ def geodesic(
 
         Args:
             t (Tensor): 0-D scalar or 1-D tensor of times at which to compute points of the geodesic.
+                A 0-D CPU ``t`` is moved to the device of non-CPU endpoints; a 1-D ``t``
+                must already be on the endpoint device.
 
         Raises:
             TypeError: If ``t`` has a complex dtype.
@@ -124,16 +127,29 @@ def geodesic(
             raise ValueError(
                 f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
             )
-        # Allow a 0-D CPU scalar time with non-CPU endpoints across all manifolds
-        # (matching Euclidean scalar multiplication and AffineProbPath conventions);
-        # non-scalar device mismatches continue to raise RuntimeError.
-        if t.ndim == 0 and t.device.type == "cpu" and start_point.device.type != "cpu":
-            t = t.to(device=start_point.device)
-        if (
+        euclidean_closed_form = (
             is_plain_euclidean
             and isinstance(manifold, Euclidean)
             and manifold._has_default_expmap_logmap()
+        )
+        # Move a 0-D CPU scalar time to non-CPU endpoints (the einsum path needs it);
+        # the Euclidean closed form takes a plain 0-D CPU t as a CPU scalar and moves
+        # only functorch-wrapped times (vmap, jacfwd). Non-scalar device mismatches
+        # continue to raise RuntimeError.
+        if (
+            t.ndim == 0
+            and t.device.type == "cpu"
+            and start_point.device.type != "cpu"
+            and (
+                not euclidean_closed_form
+                or (
+                    not _is_compiling()
+                    and torch._C._functorch.is_functorch_wrapped_tensor(t)
+                )
+            )
         ):
+            t = t.to(device=start_point.device)
+        if euclidean_closed_form:
             out_euc_dtype = (
                 _promoted_float_dtype(t, t)
                 if both_int
