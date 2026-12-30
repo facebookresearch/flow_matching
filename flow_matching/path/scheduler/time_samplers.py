@@ -468,8 +468,11 @@ def sample_logit_normal(
     samples toward noise (:math:`t \to 0`).
 
     Args:
-        shape (ShapeLike): Output tensor shape (an ``int`` or sequence of
-            non-negative integers).
+        shape (ShapeLike): Output tensor shape: an ``int`` or a
+            ``Sequence[int]`` of non-negative integers, such as ``tuple``,
+            ``list``, ``torch.Size``, or ``range`` (``range`` is not
+            traceable under ``torch.compile(fullgraph=True)``). ``str``,
+            ``bytes``, ``bytearray``, and ``memoryview`` raise ``TypeError``.
         mean (float): Mean of the underlying normal distribution. Defaults to
             ``0.0``.
         std (float): Standard deviation of the underlying normal distribution
@@ -518,9 +521,17 @@ def sample_logit_normal(
     # than 64 standard deviations below the mean never occurs, so the default path
     # skips this branch and runs no extra full-size ops or peak memory.
     flush_logit = -700.0 if work_dtype == torch.float64 else -80.0
-    if mean_f - 64.0 * std_f < flush_logit:
+    neg_thresh = -40.0 if work_dtype == torch.float64 else -20.0
+    # With eps >= 2 * exp(neg_thresh), both paths clamp every draw below neg_thresh
+    # to eps, so the subnormal branch cannot change an output and is skipped too.
+    # A float16 output rounds every draw below neg_thresh (< 2.1e-9 < 2^-25) to
+    # 0.0 on both paths, so float16 skips it for every eps.
+    if (
+        out_dtype != torch.float16
+        and eps_f < 2.0 * math.exp(neg_thresh)
+        and mean_f - 64.0 * std_f < flush_logit
+    ):
         logits = z * std_f + mean_f
-        neg_thresh = -40.0 if work_dtype == torch.float64 else -20.0
         t = torch.where(
             logits < neg_thresh,
             torch.exp(logits.clamp(max=neg_thresh)),
@@ -561,8 +572,11 @@ def sample_u_shaped(
     :math:`t = 0.5` (bell-shaped).
 
     Args:
-        shape (ShapeLike): Output tensor shape (an ``int`` or sequence of
-            non-negative integers).
+        shape (ShapeLike): Output tensor shape: an ``int`` or a
+            ``Sequence[int]`` of non-negative integers, such as ``tuple``,
+            ``list``, ``torch.Size``, or ``range`` (``range`` is not
+            traceable under ``torch.compile(fullgraph=True)``). ``str``,
+            ``bytes``, ``bytearray``, and ``memoryview`` raise ``TypeError``.
         alpha (float): Symmetric Beta concentration parameter (must be ``> 0``).
             Defaults to ``0.5`` (U-shaped arcsine distribution).
         device (Optional[Union[torch.device, str]]): Target device. Defaults to
