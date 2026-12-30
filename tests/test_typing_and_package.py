@@ -4,15 +4,21 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import ast
+import importlib
 import importlib.resources
 import importlib.util
 import inspect
+import os
 import pathlib
+import pkgutil
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 
+import flow_matching
 from flow_matching.path import (
     AffineProbPath,
     GeodesicProbPath,
@@ -28,6 +34,47 @@ from flow_matching.solver import (
 )
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_MYPY_ERROR_RE = re.compile(r"^(?P<path>.+?\.py):\d+: error: .*\[(?P<code>[a-z-]+)\]$")
+
+
+def _raise_import_error(name: str) -> None:
+    raise ImportError(f"Could not import {name} while collecting public exports.")
+
+
+def _public_exports() -> dict[str, list[str]]:
+    """Map each flow_matching subpackage that defines ``__all__`` to its sorted names."""
+    exports: dict[str, list[str]] = {}
+    for info in pkgutil.walk_packages(
+        flow_matching.__path__, "flow_matching.", onerror=_raise_import_error
+    ):
+        if info.ispkg:
+            names = getattr(importlib.import_module(info.name), "__all__", None)
+            if names is not None:
+                exports[info.name] = sorted(names)
+    return exports
+
+
+def _imported_flow_matching_names(source: str) -> dict[str, list[str]]:
+    """Map each ``from flow_matching.<pkg> import ...`` module in ``source`` to its names."""
+    imported: dict[str, list[str]] = {}
+    for node in ast.parse(source).body:
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and node.module.startswith("flow_matching.")
+        ):
+            imported.setdefault(node.module, []).extend(a.name for a in node.names)
+    return {module: sorted(names) for module, names in imported.items()}
+
+
+def _mypy_error_codes(stdout: str) -> dict[str, list[str]]:
+    """Group the error codes in mypy output by the stem of the reported file."""
+    codes: dict[str, list[str]] = {}
+    for line in stdout.splitlines():
+        match = _MYPY_ERROR_RE.match(line)
+        if match is not None:
+            codes.setdefault(pathlib.Path(match["path"]).stem, []).append(match["code"])
+    return codes
 
 
 class TestTypingAndPackaging(unittest.TestCase):
@@ -226,6 +273,65 @@ def bad(ode: ODESolver, x: Tensor) -> tuple[Tensor, Tensor]:
 """,
         }
 
+        strict_invalid_cases = {
+            "strict_bad_cfm_loss_weight": """
+from flow_matching.loss import ConditionalFlowMatchingLoss
+
+def bad() -> ConditionalFlowMatchingLoss:
+    return ConditionalFlowMatchingLoss(loss_weight=1.0)
+""",
+            "strict_bad_cfm_forward_path_sample": """
+from torch import Tensor
+from flow_matching.loss import ConditionalFlowMatchingLoss
+
+def bad(loss_fn: ConditionalFlowMatchingLoss, x: Tensor) -> Tensor:
+    return loss_fn.forward(x, "sample")
+""",
+            "strict_bad_cfg_guidance_scale": """
+from torch import nn
+from flow_matching.utils import CFGModelWrapper
+
+def bad(model: nn.Module) -> CFGModelWrapper:
+    return CFGModelWrapper(model, uncond_kwargs={"y": None}, guidance_scale="1.5")
+""",
+            "strict_bad_cfg_forward_t": """
+from torch import Tensor
+from flow_matching.utils import CFGModelWrapper
+
+def bad(cfg: CFGModelWrapper, x: Tensor) -> Tensor:
+    return cfg.forward(x, 0.5)
+""",
+            "strict_bad_logit_normal_dtype": """
+from torch import Tensor
+from flow_matching.path.scheduler import sample_logit_normal
+
+def bad() -> Tensor:
+    return sample_logit_normal((4,), dtype="float32")
+""",
+            "strict_bad_edm_scheduler": """
+from torch import Tensor
+from flow_matching.path.scheduler import edm_time_grid
+
+def bad() -> Tensor:
+    return edm_time_grid(4, scheduler="cosine")
+""",
+            "strict_bad_geodesic_end_point": """
+from typing import Callable
+from torch import Tensor
+from flow_matching.utils.manifolds import Euclidean, geodesic
+
+def bad(x: Tensor) -> Callable[[Tensor], Tensor]:
+    return geodesic(Euclidean(), x, "x")
+""",
+            "strict_bad_categorical_rescale": """
+from torch import Tensor
+from flow_matching.utils import categorical
+
+def bad(probs: Tensor) -> Tensor:
+    return categorical(probs, rescale="yes")
+""",
+        }
+
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_dir = pathlib.Path(tmpdir) / ".mypy_cache"
             cache_args = ["--cache-dir", str(cache_dir)]
@@ -252,9 +358,12 @@ def bad(ode: ODESolver, x: Tensor) -> tuple[Tensor, Tensor]:
             )
 
             strict_path = pathlib.Path(tmpdir) / "strict_consumer.py"
-            strict_path.write_text(
-                """import torch
+            strict_snippet = """from typing import Callable
+
+import torch
 from torch import nn, Tensor
+from typing_extensions import assert_type
+
 import flow_matching
 from flow_matching.loss import (
     ConditionalFlowMatchingLoss,
@@ -315,71 +424,47 @@ from flow_matching.utils.manifolds import (
 )
 
 
-def exercise_all_exports(
+def exercise_typed_exports(
     model: nn.Module, x: Tensor, t: Tensor, probs: Tensor
 ) -> tuple[str, Tensor, Tensor, Tensor]:
-    all_symbols: tuple[object, ...] = (
-        ConditionalFlowMatchingLoss,
-        MixturePathGeneralizedKL,
-        AffineProbPath,
-        CondOTProbPath,
-        DiscretePathSample,
-        GeodesicProbPath,
-        MixtureDiscreteProbPath,
-        PathSample,
-        ProbPath,
-        sample_ot_coupling,
-        sinkhorn_plan,
-        CondOTScheduler,
-        ConvexScheduler,
-        CosineScheduler,
-        edm_time_grid,
-        LinearVPScheduler,
-        logsnr_time_grid,
-        PolynomialConvexScheduler,
-        sample_logit_normal,
-        sample_u_shaped,
-        Scheduler,
-        SchedulerOutput,
-        ScheduleTransformedModel,
-        VPScheduler,
-        MixtureDiscreteEulerSolver,
-        ODESolver,
-        RiemannianODESolver,
-        score_to_velocity,
-        SDESolver,
-        Solver,
-        velocity_to_score,
-        categorical,
-        CFGModelWrapper,
-        expand_tensor_like,
-        gradient,
-        ModelWrapper,
-        unsqueeze_to_match,
-        Euclidean,
-        FlatTorus,
-        geodesic,
-        Manifold,
-        PoincareBall,
-        ProductManifold,
-        SO3,
-        Sphere,
-    )
-    assert len(all_symbols) == 45
+    # nn.Module.__call__ returns Any, so call forward() to have mypy check the
+    # signatures and return types of the loss and the CFG wrapper.
     path = CondOTProbPath()
     loss_fn = ConditionalFlowMatchingLoss(
         prediction_type="x_1", path=path, loss_weight="min_snr"
     )
     cfg = CFGModelWrapper(model, uncond_kwargs={"y": None}, guidance_scale=1.5)
-    t_draw = sample_logit_normal((4,), dtype=torch.float32)
-    t_grid = edm_time_grid(4, scheduler=CondOTScheduler())
     sample = path.sample(x_0=x, x_1=x, t=t)
-    loss_val = loss_fn(cfg(x, t, y=x), sample)
-    geo_pt = geodesic(Euclidean(), x, x)(t_grid[0])
-    tok = categorical(probs, rescale=True)
-    return flow_matching.__version__, loss_val + t_draw.sum(), geo_pt, tok
-""",
-                encoding="utf-8",
+    pred = assert_type(cfg.forward(x, t, y=x), Tensor)
+    loss_val = assert_type(loss_fn.forward(pred, sample), Tensor)
+    t_draw = assert_type(sample_logit_normal((4,), dtype=torch.float32), Tensor)
+    t_grid = assert_type(edm_time_grid(4, scheduler=CondOTScheduler()), Tensor)
+    geo = assert_type(geodesic(Euclidean(), x, x), Callable[[Tensor], Tensor])
+    tok = assert_type(categorical(probs, rescale=True), Tensor)
+    version = assert_type(flow_matching.__version__, str)
+    return version, loss_val + t_draw.sum(), geo(t_grid[0]), tok
+"""
+            self.assertEqual(
+                _imported_flow_matching_names(strict_snippet),
+                _public_exports(),
+                "strict_consumer.py must import every name in the __all__ of every "
+                "flow_matching subpackage; update it when the public API changes.",
+            )
+            strict_path.write_text(strict_snippet, encoding="utf-8")
+            strict_paths = [strict_path]
+            for name, snippet in strict_invalid_cases.items():
+                case_path = pathlib.Path(tmpdir) / f"{name}.py"
+                case_path.write_text(snippet, encoding="utf-8")
+                strict_paths.append(case_path)
+            # Resolve flow_matching like a downstream project: from outside the
+            # checkout and through the import path, so mypy treats it as an
+            # installed package (py.typed required, library errors silenced).
+            package_parent = str(
+                pathlib.Path(flow_matching.__path__[0]).resolve().parent
+            )
+            strict_env = dict(os.environ)
+            strict_env["PYTHONPATH"] = os.pathsep.join(
+                p for p in (package_parent, os.environ.get("PYTHONPATH", "")) if p
             )
             strict_cache_dir = pathlib.Path(tmpdir) / ".mypy_cache_strict"
             strict_proc = subprocess.run(
@@ -392,18 +477,31 @@ def exercise_all_exports(
                     "--no-incremental",
                     "--cache-dir",
                     str(strict_cache_dir),
-                    str(strict_path),
+                    *[str(p) for p in strict_paths],
                 ],
-                cwd=str(_REPO_ROOT),
+                cwd=tmpdir,
+                env=strict_env,
                 capture_output=True,
                 text=True,
                 check=False,
             )
+            strict_output = f"{strict_proc.stdout}\n{strict_proc.stderr}"
+            # Exit status 1 means "type errors found"; 2 would mean mypy itself failed.
+            self.assertEqual(strict_proc.returncode, 1, strict_output)
+            strict_codes = _mypy_error_codes(strict_proc.stdout)
             self.assertEqual(
-                strict_proc.returncode,
-                0,
-                f"Expected strict consumer snippet to pass mypy --strict:\n{strict_proc.stdout}\n{strict_proc.stderr}",
+                strict_codes.pop("strict_consumer", []),
+                [],
+                f"Expected strict consumer snippet to pass mypy --strict:\n{strict_output}",
             )
+            for name in strict_invalid_cases:
+                with self.subTest(strict_invalid_case=name):
+                    self.assertEqual(
+                        strict_codes.pop(name, []),
+                        ["arg-type"],
+                        f"Expected one [arg-type] error for '{name}':\n{strict_output}",
+                    )
+            self.assertEqual(strict_codes, {}, strict_output)
 
             bad_paths = []
             for name, snippet in invalid_cases.items():
