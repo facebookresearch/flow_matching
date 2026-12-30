@@ -323,7 +323,8 @@ class ConditionalFlowMatchingLoss(_Loss):
             )
 
         if (
-            resolved_weight == "velocity_equivalent"
+            isinstance(resolved_weight, str)
+            and resolved_weight == "velocity_equivalent"
             and prediction_type != "velocity"
             and path is None
         ):
@@ -331,7 +332,11 @@ class ConditionalFlowMatchingLoss(_Loss):
                 "loss_weight='velocity_equivalent' with prediction_type="
                 f"{prediction_type!r} requires an AffineProbPath instance."
             )
-        if resolved_weight == "min_snr" and path is None:
+        if (
+            isinstance(resolved_weight, str)
+            and resolved_weight == "min_snr"
+            and path is None
+        ):
             raise ValueError(
                 "loss_weight='min_snr' requires an AffineProbPath instance."
             )
@@ -419,6 +424,16 @@ class ConditionalFlowMatchingLoss(_Loss):
             f"loss_weight={weight_repr}",
             f"reduction={self.reduction!r}",
         ]
+        if isinstance(self.loss_weight, str):
+            if self.loss_weight == "min_snr":
+                parts.append(f"min_snr_gamma={self.min_snr_gamma}")
+            # eps only clamps the velocity_equivalent x_1 / x_0 denominators.
+            if (
+                self.loss_weight == "velocity_equivalent"
+                and self.prediction_type != "velocity"
+                and self.eps != 1e-5
+            ):
+                parts.append(f"eps={self.eps}")
         if self.manifold is not None:
             parts.append(f"manifold={self.manifold.__class__.__name__}")
         return ", ".join(parts)
