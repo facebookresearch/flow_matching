@@ -125,6 +125,22 @@ Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
     ``NaN`` at ``r = 0``); start sampling at ``r > 0``.
   - For custom schedulers, an exact endpoint where both schedulers produce an indeterminate ``0 / 0``
     ratio returns ``NaN`` (start at a small ``r > 0`` or stop just before such a final endpoint).
+  - When ``new_scheduler`` is ``LinearVPScheduler``, non-identity transforms return ``NaN`` at its left
+    domain boundary ``r = -1`` by policy (the formula is singular there, and the one-sided limit depends
+    on the model — it can diverge or stay finite — so it is not estimated). Negative ``r`` is an
+    extrapolation outside ``[0, 1]``: ``CondOTScheduler`` and ``PolynomialConvexScheduler(n=1)`` originals
+    call the wrapped model at ``t < 0`` on ``(-1/sqrt(2), 0)`` and ``t > 1`` on ``(-1, -1/sqrt(2))``
+    (with a pole at ``r = -1/sqrt(2)`` where ``alpha_r + sigma_r = 0``), and ``CosineScheduler`` originals
+    call it at ``t < 0`` on ``(-1, 0)``; ``VPScheduler`` originals have no real ``t_r`` for ``r <= 0`` and
+    return ``NaN``; and ``PolynomialConvexScheduler`` originals with ``n != 1`` return ``NaN`` for ``r``
+    in ``(-1/sqrt(2), 0)``, where ``kappa < 0`` is outside the supported inverse branch (``kappa**(1/n)``
+    is not extended to negative ``kappa``, even where a real root exists such as odd integer ``n``), while
+    extrapolating to ``t > 1`` on ``(-1, -1/sqrt(2))`` (where ``kappa > 1``). In non-identity transforms,
+    rows with a non-finite ``t_r`` and ``r = -1`` rows return ``NaN`` and call the wrapped model at
+    ``t = 0.5``; for row-independent models with finite placeholder derivatives, the ``r = -1`` rows, the
+    ``VPScheduler`` rows in ``[-1, 0]`` (inside ``LinearVPScheduler``'s domain ``[-1, 1]``), and the
+    ``PolynomialConvexScheduler(n != 1)`` rows in ``(-1/sqrt(2), 0)`` add nothing to the gradients of
+    other rows.
 
 - Declining ``VPScheduler`` (``beta_min > beta_max``): ``snr_inverse(0)`` returns ``NaN``; derivative
   evaluation near ``t = 0`` avoids cancellation; where ``T >= 1600``, ``alpha_t = 0, sigma_t = 1`` with
