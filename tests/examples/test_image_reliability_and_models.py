@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import atexit
+import faulthandler
 import importlib
 import importlib.util
 import json
@@ -41,7 +43,15 @@ _HAS_PIL = importlib.util.find_spec("PIL") is not None
 _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 
 
+def _mark_gloo_worker_teardown(work_dir: str, rank: int) -> None:
+    # Runs only when the worker reaches interpreter teardown, which os._exit(0) skips.
+    (pathlib.Path(work_dir) / f"teardown_{rank}").write_text("1", encoding="utf-8")
+
+
 def _init_gloo_loopback_worker(rank: int, world_size: int, work_dir: str) -> None:
+    # Print Python stacks of all threads on stderr if a native signal (e.g. SIGABRT) fires.
+    faulthandler.enable(all_threads=True)
+    atexit.register(_mark_gloo_worker_teardown, work_dir, rank)
     torch.set_num_threads(1)
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     ready = pathlib.Path(work_dir) / f"ready_{rank}"
@@ -63,6 +73,33 @@ def _init_gloo_loopback_worker(rank: int, world_size: int, work_dir: str) -> Non
     )
 
 
+def _exit_gloo_worker_cleanly() -> None:
+    """Exit a Gloo worker right after destroy_process_group() so that interpreter
+    teardown, where CI aborts (SIGABRT) were seen, cannot fail a worker that has
+    already reported its result.
+
+    Only called on the normal completion path (never after an exception) so worker
+    failures still propagate through torch.multiprocessing.spawn normally.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
+def _gloo_probe_worker(rank: int, work_dir: str, should_raise: bool) -> None:
+    _init_gloo_loopback_worker(rank, 1, work_dir)
+    try:
+        if should_raise:
+            raise ValueError("expected-worker-failure-probe")
+        (pathlib.Path(work_dir) / f"rank_{rank}.json").write_text(
+            json.dumps("ok"), encoding="utf-8"
+        )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+    _exit_gloo_worker_cleanly()
+
+
 def _run_gloo_workers(
     worker_fn: Any, nprocs: int, work_dir: str, extra_args: tuple = ()
 ) -> Dict[str, Any]:
@@ -74,16 +111,29 @@ def _run_gloo_workers(
         start_method="spawn",
     )
     deadline = time.monotonic() + 180.0
-    while not ctx.join(timeout=1.0):
-        if time.monotonic() > deadline:
-            for p in ctx.processes:
-                p.terminate()
-            for p in ctx.processes:
-                p.join(timeout=5.0)
-                if p.is_alive():
-                    p.kill()
+    try:
+        while not ctx.join(timeout=1.0):
+            if time.monotonic() > deadline:
+                for p in ctx.processes:
+                    p.terminate()
+                for p in ctx.processes:
                     p.join(timeout=5.0)
-            raise TimeoutError(f"Gloo worker {worker_fn.__name__} timed out")
+                    if p.is_alive():
+                        p.kill()
+                        p.join(timeout=5.0)
+                raise TimeoutError(f"Gloo worker {worker_fn.__name__} timed out")
+    finally:
+        for err_path in getattr(ctx, "error_files", ()):
+            try:
+                os.unlink(err_path)
+            except FileNotFoundError:
+                pass
+    teardown = sorted(p.name for p in pathlib.Path(work_dir).glob("teardown_*"))
+    if teardown:
+        raise AssertionError(
+            f"Gloo worker {worker_fn.__name__} reached interpreter teardown "
+            f"instead of os._exit(0): {teardown}"
+        )
     return {
         str(rk): json.loads(
             (pathlib.Path(work_dir) / f"rank_{rk}.json").read_text(encoding="utf-8")
@@ -112,6 +162,7 @@ def _cifar_ddp_download_worker(rank: int, work_dir: str) -> None:
         dist.barrier()
     finally:
         dist.destroy_process_group()
+    _exit_gloo_worker_cleanly()
 
 
 def _cifar_ddp_error_worker(rank: int, work_dir: str) -> None:
@@ -140,6 +191,7 @@ def _cifar_ddp_error_worker(rank: int, work_dir: str) -> None:
         dist.barrier()
     finally:
         dist.destroy_process_group()
+    _exit_gloo_worker_cleanly()
 
 
 def _cifar_ddp_multinode_cold_worker(rank: int, work_dir: str) -> None:
@@ -171,6 +223,7 @@ def _cifar_ddp_multinode_cold_worker(rank: int, work_dir: str) -> None:
         dist.barrier()
     finally:
         dist.destroy_process_group()
+    _exit_gloo_worker_cleanly()
 
 
 def _cifar_ddp_probe_and_reopen_err_worker(rank: int, work_dir: str, mode: str) -> None:
@@ -208,6 +261,7 @@ def _cifar_ddp_probe_and_reopen_err_worker(rank: int, work_dir: str, mode: str) 
         dist.barrier()
     finally:
         dist.destroy_process_group()
+    _exit_gloo_worker_cleanly()
 
 
 class TestImageReliabilityAndModels(unittest.TestCase):
@@ -1062,6 +1116,39 @@ class TestImageReliabilityAndModels(unittest.TestCase):
 
             self.assertEqual(len(observed_left_col), 16)
             self.assertTrue(all(v == 1.0 for v in observed_left_col))
+
+    def test_gloo_worker_clean_exit_still_propagates_worker_exceptions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # torch.multiprocessing creates the per-worker error files in
+            # tempfile.gettempdir(); point it at an empty directory to see leftovers.
+            err_files = pathlib.Path(td) / "error_files"
+            err_files.mkdir()
+            ok_dir = pathlib.Path(td) / "ok"
+            ok_dir.mkdir()
+            with patch.object(tempfile, "tempdir", str(err_files)):
+                # Fails by assertion if the worker reaches interpreter teardown.
+                out = _run_gloo_workers(
+                    _gloo_probe_worker, 1, str(ok_dir), extra_args=(False,)
+                )
+            self.assertEqual(out, {"0": "ok"})
+
+            err_dir = pathlib.Path(td) / "err"
+            err_dir.mkdir()
+            with patch.object(tempfile, "tempdir", str(err_files)):
+                try:
+                    _run_gloo_workers(
+                        _gloo_probe_worker, 1, str(err_dir), extra_args=(True,)
+                    )
+                except mp.ProcessRaisedException as exc:
+                    raised = str(exc)
+                except Exception as exc:
+                    self.fail(f"worker exception did not propagate: {exc!r}")
+                else:
+                    self.fail("worker exception was swallowed")
+            self.assertIn("expected-worker-failure-probe", raised)
+            # A failing worker leaves through spawn's error path, not os._exit(0).
+            self.assertTrue((err_dir / "teardown_0").exists())
+            self.assertEqual(sorted(os.listdir(err_files)), [])
 
 
 if __name__ == "__main__":
