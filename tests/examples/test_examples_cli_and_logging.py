@@ -18,7 +18,7 @@ import unittest
 import warnings
 from contextlib import contextmanager, redirect_stderr
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 
@@ -574,7 +574,7 @@ def _image_startup_ddp_worker(
     rank: int,
     world_size: int,
     init_file: str,
-    scenario: str,
+    scenarios: List[str],
     work_dir: str,
 ) -> None:
     import datetime
@@ -587,13 +587,7 @@ def _image_startup_ddp_worker(
     torch.set_num_threads(1)
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     out_file = pathlib.Path(work_dir) / f"rank_{rank}.json"
-    rec: Dict[str, Any] = {
-        "rank": rank,
-        "reached_dataset": False,
-        "error": None,
-        "after_sum": None,
-        "gathers": 0,
-    }
+    results: Dict[str, Dict[str, Any]] = {}
     initialized = False
     try:
         sys.path.insert(0, _IMAGE_DIR)
@@ -618,101 +612,121 @@ def _image_startup_ddp_worker(
         )
         initialized = True
 
-        rank_dir = pathlib.Path(work_dir) / f"cwd_rank_{rank}"
-        rank_dir.mkdir(exist_ok=True)
-        has_file = (
-            scenario == "present_on_both"
-            or (scenario == "missing_on_rank1" and rank == 0)
-            or (scenario == "missing_on_rank0" and rank == 1)
-        )
-        if has_file:
-            (rank_dir / "local.pth").write_bytes(b"placeholder")
-        os.chdir(rank_dir)
-
-        if scenario == "imagenet_dir_on_rank0_only":
-            if rank == 0:
-                (rank_dir / "imagenet_root").mkdir()
-            argv = [
-                "--dataset",
-                "imagenet",
-                "--data_path",
-                "imagenet_root",
-                "--device",
-                "cpu",
-            ]
-        elif scenario == "device_conflict":
-            argv = ["--dataset", "cifar10", "--device", "cuda:0"]
-        else:
-            argv = ["--dataset", "cifar10", "--device", "cpu", "--resume", "local.pth"]
-        args = parser.parse_args(argv)
-        args.distributed = True
-        args.world_size = world_size
-        args.rank = rank
-        args.gpu = rank
-
         class _ReachedDataset(RuntimeError):
             pass
 
-        def _fake_build_dataset(_a: Any) -> Any:
-            rec["reached_dataset"] = True
-            buf = [None]
-            dist.broadcast_object_list(buf, src=0)
-            raise _ReachedDataset("dataset-sentinel")
-
         orig_gather = dist.all_gather_object
 
-        def _counting_gather(*a: Any, **kw: Any) -> Any:
-            rec["gathers"] += 1
-            return orig_gather(*a, **kw)
+        for scenario in scenarios:
+            rec: Dict[str, Any] = {
+                "rank": rank,
+                "reached_dataset": False,
+                "error": None,
+                "after_sum": None,
+                "gathers": 0,
+            }
+            rank_dir = pathlib.Path(work_dir) / scenario / f"cwd_rank_{rank}"
+            rank_dir.mkdir(parents=True, exist_ok=True)
+            has_file = (
+                scenario == "present_on_both"
+                or (scenario == "missing_on_rank1" and rank == 0)
+                or (scenario == "missing_on_rank0" and rank == 1)
+            )
+            if has_file:
+                (rank_dir / "local.pth").write_bytes(b"placeholder")
+            os.chdir(rank_dir)
 
-        if scenario == "device_conflict":
-            # Emulates a launcher-started run, where init_distributed_mode sets
-            # args.gpu from LOCAL_RANK (here: rank), so --device cuda:0 conflicts on
-            # rank 1. It is patched out because with this caller-owned group it would
-            # take args.gpu from the explicit --device cuda:0 on every rank (no
-            # conflict), and it would call torch.cuda.set_device() on CPU hosts.
-            with (
-                patch.object(
-                    train_mod, "_build_dataset", side_effect=_fake_build_dataset
-                ),
-                patch.object(dist, "all_gather_object", side_effect=_counting_gather),
-                patch.object(train_mod.torch.cuda, "is_available", return_value=True),
-                patch.object(train_mod.torch.cuda, "device_count", return_value=2),
-                patch.object(
-                    train_mod.distributed_mode,
-                    "init_distributed_mode",
-                    return_value=False,
-                ),
-            ):
-                try:
-                    train_mod.main(args)
-                except _ReachedDataset:
-                    pass
-                except BaseException as exc:
-                    rec["error"] = f"{type(exc).__name__}: {exc}"
-        else:
-            with (
-                patch.object(
-                    train_mod, "_build_dataset", side_effect=_fake_build_dataset
-                ),
-                patch.object(dist, "all_gather_object", side_effect=_counting_gather),
-            ):
-                try:
-                    train_mod.main(args)
-                except _ReachedDataset:
-                    pass
-                except BaseException as exc:
-                    rec["error"] = f"{type(exc).__name__}: {exc}"
+            if scenario == "imagenet_dir_on_rank0_only":
+                if rank == 0:
+                    (rank_dir / "imagenet_root").mkdir(exist_ok=True)
+                argv = [
+                    "--dataset",
+                    "imagenet",
+                    "--data_path",
+                    "imagenet_root",
+                    "--device",
+                    "cpu",
+                ]
+            elif scenario == "device_conflict":
+                argv = ["--dataset", "cifar10", "--device", "cuda:0"]
+            else:
+                argv = [
+                    "--dataset",
+                    "cifar10",
+                    "--device",
+                    "cpu",
+                    "--resume",
+                    "local.pth",
+                ]
+            args = parser.parse_args(argv)
+            args.distributed = True
+            args.world_size = world_size
+            args.rank = rank
+            args.gpu = rank
 
-        # Caller's subsequent collective on the same process group must still work cleanly.
-        t_sum = torch.tensor([rank + 1], dtype=torch.int64)
-        dist.all_reduce(t_sum, op=dist.ReduceOp.SUM)
-        rec["after_sum"] = int(t_sum.item())
-    except BaseException as exc:
-        if rec["error"] is None:
-            rec["error"] = f"{type(exc).__name__}: {exc}"
+            def _fake_build_dataset(_a: Any, _rec: Dict[str, Any] = rec) -> Any:
+                _rec["reached_dataset"] = True
+                buf = [None]
+                dist.broadcast_object_list(buf, src=0)
+                raise _ReachedDataset("dataset-sentinel")
+
+            def _counting_gather(*a: Any, _rec: Dict[str, Any] = rec, **kw: Any) -> Any:
+                _rec["gathers"] += 1
+                return orig_gather(*a, **kw)
+
+            if scenario == "device_conflict":
+                # Emulates a launcher-started run, where init_distributed_mode sets
+                # args.gpu from LOCAL_RANK (here: rank), so --device cuda:0 conflicts on
+                # rank 1. It is patched out because with this caller-owned group it would
+                # take args.gpu from the explicit --device cuda:0 on every rank (no
+                # conflict), and it would call torch.cuda.set_device() on CPU hosts.
+                with (
+                    patch.object(
+                        train_mod, "_build_dataset", side_effect=_fake_build_dataset
+                    ),
+                    patch.object(
+                        dist, "all_gather_object", side_effect=_counting_gather
+                    ),
+                    patch.object(
+                        train_mod.torch.cuda, "is_available", return_value=True
+                    ),
+                    patch.object(train_mod.torch.cuda, "device_count", return_value=2),
+                    patch.object(
+                        train_mod.distributed_mode,
+                        "init_distributed_mode",
+                        return_value=False,
+                    ),
+                ):
+                    try:
+                        train_mod.main(args)
+                    except _ReachedDataset:
+                        pass
+                    except BaseException as exc:
+                        rec["error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                with (
+                    patch.object(
+                        train_mod, "_build_dataset", side_effect=_fake_build_dataset
+                    ),
+                    patch.object(
+                        dist, "all_gather_object", side_effect=_counting_gather
+                    ),
+                ):
+                    try:
+                        train_mod.main(args)
+                    except _ReachedDataset:
+                        pass
+                    except BaseException as exc:
+                        rec["error"] = f"{type(exc).__name__}: {exc}"
+
+            # Caller's subsequent collective on the same process group must still work cleanly.
+            t_sum = torch.tensor([rank + 1], dtype=torch.int64)
+            dist.all_reduce(t_sum, op=dist.ReduceOp.SUM)
+            rec["after_sum"] = int(t_sum.item())
+            results[scenario] = rec
+        dist.barrier()
     finally:
-        out_file.write_text(json.dumps(rec), encoding="utf-8")
+        out_file.write_text(json.dumps(results), encoding="utf-8")
         if initialized:
             dist.destroy_process_group()
 
@@ -721,13 +735,13 @@ def _rank0_prep_ddp_worker(
     rank: int,
     world_size: int,
     init_file: str,
-    scenario: str,
+    scenarios: List[str],
+    timeout_s: int,
     work_dir: str,
 ) -> None:
     import datetime
     import importlib.machinery
     import json
-    import os
     import time
     from unittest.mock import patch
 
@@ -736,42 +750,9 @@ def _rank0_prep_ddp_worker(
     torch.set_num_threads(1)
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     out_file = pathlib.Path(work_dir) / f"rank_{rank}.json"
-    rec: Dict[str, Any] = {
-        "rank": rank,
-        "start": None,
-        "end": None,
-        "result": None,
-        "error": None,
-        "after_prep": None,
-        "broadcasts": 0,
-        "gathers": 0,
-        "new_groups": 0,
-        "destroys": 0,
-    }
+    results: Dict[str, Dict[str, Any]] = {}
     initialized = False
     try:
-        # Synchronize process startup via marker files before init_process_group so
-        # the short training-group timeout covers collectives rather than spawn skew.
-        (pathlib.Path(work_dir) / f"ready_{rank}").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 60.0
-        while not all(
-            (pathlib.Path(work_dir) / f"ready_{r}").exists() for r in range(world_size)
-        ):
-            if time.monotonic() > deadline:
-                raise TimeoutError("Timed out waiting for peer worker startup")
-            time.sleep(0.02)
-
-        pg_timeout = datetime.timedelta(
-            seconds=3 if scenario in ("slow_rank0", "equal_cold") else 30
-        )
-        dist.init_process_group(
-            "gloo",
-            init_method=f"file://{init_file}",
-            rank=rank,
-            world_size=world_size,
-            timeout=pg_timeout,
-        )
-        initialized = True
         for pkg in ("datasets", "transformers", "omegaconf"):
             if importlib.util.find_spec(pkg) is None:
                 m = types.ModuleType(pkg)
@@ -790,83 +771,132 @@ def _rank0_prep_ddp_worker(
         sys.path.insert(0, _TEXT_DIR)
         data_mod = importlib.import_module("data.data")
 
+        # Synchronize process startup via marker files before init_process_group so
+        # the short training-group timeout covers collectives rather than spawn/import skew.
+        (pathlib.Path(work_dir) / f"ready_{rank}").write_text("1", encoding="utf-8")
+        deadline = time.monotonic() + 60.0
+        while not all(
+            (pathlib.Path(work_dir) / f"ready_{r}").exists() for r in range(world_size)
+        ):
+            if time.monotonic() > deadline:
+                raise TimeoutError("Timed out waiting for peer worker startup")
+            time.sleep(0.02)
+
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{init_file}",
+            rank=rank,
+            world_size=world_size,
+            timeout=datetime.timedelta(seconds=timeout_s),
+        )
+        initialized = True
+
         orig_bcast = data_mod.dist.broadcast_object_list
         orig_gather = data_mod.dist.all_gather_object
         orig_new_group = data_mod.dist.new_group
         orig_destroy = data_mod.dist.destroy_process_group
 
-        def _counting_bcast(*args: Any, **kwargs: Any) -> Any:
-            rec["broadcasts"] += 1
-            return orig_bcast(*args, **kwargs)
+        for scenario in scenarios:
+            rec: Dict[str, Any] = {
+                "rank": rank,
+                "start": None,
+                "end": None,
+                "result": None,
+                "error": None,
+                "after_prep": None,
+                "broadcasts": 0,
+                "gathers": 0,
+                "new_groups": 0,
+                "destroys": 0,
+            }
 
-        def _counting_gather(*args: Any, **kwargs: Any) -> Any:
-            rec["gathers"] += 1
-            return orig_gather(*args, **kwargs)
+            def _counting_bcast(
+                *args: Any, _rec: Dict[str, Any] = rec, **kwargs: Any
+            ) -> Any:
+                _rec["broadcasts"] += 1
+                return orig_bcast(*args, **kwargs)
 
-        def _counting_new_group(*args: Any, **kwargs: Any) -> Any:
-            rec["new_groups"] += 1
-            return orig_new_group(*args, **kwargs)
+            def _counting_gather(
+                *args: Any, _rec: Dict[str, Any] = rec, **kwargs: Any
+            ) -> Any:
+                _rec["gathers"] += 1
+                return orig_gather(*args, **kwargs)
 
-        def _counting_destroy(*args: Any, **kwargs: Any) -> Any:
-            rec["destroys"] += 1
-            return orig_destroy(*args, **kwargs)
+            def _counting_new_group(
+                *args: Any, _rec: Dict[str, Any] = rec, **kwargs: Any
+            ) -> Any:
+                _rec["new_groups"] += 1
+                return orig_new_group(*args, **kwargs)
 
-        def _fake_prepare(**_kwargs: Any) -> Any:
-            rec["start"] = time.monotonic()
-            if scenario == "slow_rank0":
-                if rank == 0:
+            def _counting_destroy(
+                *args: Any, _rec: Dict[str, Any] = rec, **kwargs: Any
+            ) -> Any:
+                _rec["destroys"] += 1
+                return orig_destroy(*args, **kwargs)
+
+            def _fake_prepare(
+                _scen: str = scenario, _rec: Dict[str, Any] = rec, **_kwargs: Any
+            ) -> Any:
+                _rec["start"] = time.monotonic()
+                if _scen == "slow_rank0":
+                    if rank == 0:
+                        time.sleep(4.5)
+                elif _scen == "equal_cold":
                     time.sleep(4.5)
-            elif scenario == "equal_cold":
-                time.sleep(4.5)
-            elif scenario == "rank0_error":
-                if rank == 0:
-                    time.sleep(0.2)
-                    raise ValueError("Dataset 'x' has no split 'bogus'")
-            elif scenario == "rank1_error":
-                if rank == 0:
-                    time.sleep(0.2)
+                elif _scen == "rank0_error":
+                    if rank == 0:
+                        time.sleep(0.2)
+                        raise ValueError("Dataset 'x' has no split 'bogus'")
+                elif _scen == "rank1_error":
+                    if rank == 0:
+                        time.sleep(0.2)
+                    else:
+                        raise OSError("rank 1 cache unreadable")
+                elif _scen == "rank1_empty":
+                    time.sleep(0.1)
+                    _rec["end"] = time.monotonic()
+                    return [] if rank == 1 else list(range(14))
                 else:
-                    raise OSError("rank 1 cache unreadable")
-            elif scenario == "rank1_empty":
-                time.sleep(0.1)
-                rec["end"] = time.monotonic()
-                return [] if rank == 1 else list(range(14))
-            else:
-                if rank == 0:
-                    time.sleep(0.2)
-            rec["end"] = time.monotonic()
-            return [rank] * 14
+                    if rank == 0:
+                        time.sleep(0.2)
+                _rec["end"] = time.monotonic()
+                return [rank] * 14
 
-        with (
-            patch.object(data_mod, "_get_hf_dataset", side_effect=_fake_prepare),
-            patch.object(
-                data_mod.dist, "broadcast_object_list", side_effect=_counting_bcast
-            ),
-            patch.object(
-                data_mod.dist, "all_gather_object", side_effect=_counting_gather
-            ),
-            patch.object(data_mod.dist, "new_group", side_effect=_counting_new_group),
-            patch.object(
-                data_mod.dist,
-                "destroy_process_group",
-                side_effect=_counting_destroy,
-            ),
-        ):
-            try:
-                ds_out = data_mod._get_hf_dataset_rank0_first(
-                    name="x", mode="train", cache_dir=None, block_size=16, num_proc=0
-                )
-                rec["result"] = len(ds_out)
-                t_sum = torch.tensor([1], dtype=torch.int64)
-                dist.all_reduce(t_sum, op=dist.ReduceOp.SUM)
-                rec["after_prep"] = f"ok {int(t_sum.item())}"
-            except BaseException as exc:
-                rec["error"] = f"{type(exc).__name__}: {exc}"
-    except BaseException as exc:
-        if rec["error"] is None:
-            rec["error"] = f"{type(exc).__name__}: {exc}"
+            with (
+                patch.object(data_mod, "_get_hf_dataset", side_effect=_fake_prepare),
+                patch.object(
+                    data_mod.dist, "broadcast_object_list", side_effect=_counting_bcast
+                ),
+                patch.object(
+                    data_mod.dist, "all_gather_object", side_effect=_counting_gather
+                ),
+                patch.object(
+                    data_mod.dist, "new_group", side_effect=_counting_new_group
+                ),
+                patch.object(
+                    data_mod.dist,
+                    "destroy_process_group",
+                    side_effect=_counting_destroy,
+                ),
+            ):
+                try:
+                    ds_out = data_mod._get_hf_dataset_rank0_first(
+                        name="x",
+                        mode="train",
+                        cache_dir=None,
+                        block_size=16,
+                        num_proc=0,
+                    )
+                    rec["result"] = len(ds_out)
+                    t_sum = torch.tensor([1], dtype=torch.int64)
+                    dist.all_reduce(t_sum, op=dist.ReduceOp.SUM)
+                    rec["after_prep"] = f"ok {int(t_sum.item())}"
+                except BaseException as exc:
+                    rec["error"] = f"{type(exc).__name__}: {exc}"
+            results[scenario] = rec
+            dist.barrier()
     finally:
-        out_file.write_text(json.dumps(rec), encoding="utf-8")
+        out_file.write_text(json.dumps(results), encoding="utf-8")
         if initialized:
             dist.destroy_process_group()
 
@@ -1645,12 +1675,54 @@ class TestExamplesUXPolishGuards(unittest.TestCase):
         self,
     ) -> None:
         import json
-        import os
         import time
 
         import torch.multiprocessing as mp
 
+        groups = [
+            ("fast", ["ok", "rank0_error", "rank1_error", "rank1_empty"], 30),
+            ("slow", ["slow_rank0", "equal_cold"], 3),
+        ]
         with tempfile.TemporaryDirectory() as td:
+            all_recs: Dict[str, List[Dict[str, Any]]] = {}
+            for grp_name, scen_list, timeout_s in groups:
+                grp_dir = pathlib.Path(td) / grp_name
+                grp_dir.mkdir()
+                init_file = os.path.join(str(grp_dir), "gloo_init")
+                ctx = mp.start_processes(
+                    _rank0_prep_ddp_worker,
+                    args=(2, init_file, scen_list, timeout_s, str(grp_dir)),
+                    nprocs=2,
+                    join=False,
+                    start_method="spawn",
+                )
+                deadline = time.monotonic() + 180.0
+                try:
+                    while not ctx.join(timeout=1.0):
+                        if time.monotonic() > deadline:
+                            for p in ctx.processes:
+                                p.terminate()
+                            for p in ctx.processes:
+                                p.join(timeout=5.0)
+                                if p.is_alive():
+                                    p.kill()
+                                    p.join(timeout=5.0)
+                            self.fail(f"2-rank prep worker hung for group {grp_name!r}")
+                finally:
+                    for err_path in getattr(ctx, "error_files", ()):
+                        try:
+                            os.unlink(err_path)
+                        except FileNotFoundError:
+                            pass
+                per_rank = [
+                    json.loads(
+                        (grp_dir / f"rank_{rk}.json").read_text(encoding="utf-8")
+                    )
+                    for rk in (0, 1)
+                ]
+                for sc in scen_list:
+                    all_recs[sc] = [per_rank[0][sc], per_rank[1][sc]]
+
             for scenario in (
                 "ok",
                 "slow_rank0",
@@ -1660,70 +1732,64 @@ class TestExamplesUXPolishGuards(unittest.TestCase):
                 "rank1_empty",
             ):
                 with self.subTest(scenario=scenario):
-                    scen_dir = pathlib.Path(td) / scenario
-                    scen_dir.mkdir()
-                    init_file = os.path.join(str(scen_dir), "gloo_init")
-                    ctx = mp.start_processes(
-                        _rank0_prep_ddp_worker,
-                        args=(2, init_file, scenario, str(scen_dir)),
-                        nprocs=2,
-                        join=False,
-                        start_method="spawn",
-                    )
-                    deadline = time.monotonic() + 180.0
-                    while not ctx.join(timeout=1.0):
-                        if time.monotonic() > deadline:
-                            for p in ctx.processes:
-                                p.terminate()
-                            self.fail(
-                                f"2-rank prep worker hung for scenario {scenario!r}"
-                            )
-                    recs = [
-                        json.loads(
-                            (scen_dir / f"rank_{rk}.json").read_text(encoding="utf-8")
-                        )
-                        for rk in (0, 1)
-                    ]
+                    recs = all_recs[scenario]
                     if scenario in ("ok", "slow_rank0", "equal_cold"):
-                        self.assertIsNone(recs[0]["error"])
-                        self.assertIsNone(recs[1]["error"])
-                        self.assertEqual(recs[0]["result"], 14)
-                        self.assertEqual(recs[1]["result"], 14)
-                        self.assertEqual(recs[0]["after_prep"], "ok 2")
-                        self.assertEqual(recs[1]["after_prep"], "ok 2")
-                        self.assertGreaterEqual(recs[1]["start"], recs[0]["end"])
-                        self.assertEqual([r["gathers"] for r in recs], [1, 1])
+                        self.assertIsNone(recs[0]["error"], msg=recs)
+                        self.assertIsNone(recs[1]["error"], msg=recs)
+                        self.assertEqual(recs[0]["result"], 14, msg=recs)
+                        self.assertEqual(recs[1]["result"], 14, msg=recs)
+                        self.assertEqual(recs[0]["after_prep"], "ok 2", msg=recs)
+                        self.assertEqual(recs[1]["after_prep"], "ok 2", msg=recs)
+                        self.assertGreaterEqual(
+                            recs[1]["start"], recs[0]["end"], msg=recs
+                        )
+                        self.assertEqual([r["gathers"] for r in recs], [1, 1], msg=recs)
                     elif scenario == "rank0_error":
                         self.assertIn(
                             "ValueError: Dataset 'x' has no split 'bogus'",
                             str(recs[0]["error"]),
+                            msg=recs,
                         )
                         self.assertIn(
-                            "RuntimeError: Rank 0 failed", str(recs[1]["error"])
+                            "RuntimeError: Rank 0 failed",
+                            str(recs[1]["error"]),
+                            msg=recs,
                         )
-                        self.assertIn("no split 'bogus'", str(recs[1]["error"]))
-                        self.assertIsNone(recs[1]["start"])
-                        self.assertEqual([r["gathers"] for r in recs], [0, 0])
+                        self.assertIn(
+                            "no split 'bogus'", str(recs[1]["error"]), msg=recs
+                        )
+                        self.assertIsNone(recs[1]["start"], msg=recs)
+                        self.assertEqual([r["gathers"] for r in recs], [0, 0], msg=recs)
                     elif scenario == "rank1_error":
                         self.assertIn(
-                            "RuntimeError: Rank 1 failed", str(recs[0]["error"])
+                            "RuntimeError: Rank 1 failed",
+                            str(recs[0]["error"]),
+                            msg=recs,
                         )
-                        self.assertIn("rank 1 cache unreadable", str(recs[0]["error"]))
                         self.assertIn(
-                            "OSError: rank 1 cache unreadable", str(recs[1]["error"])
+                            "rank 1 cache unreadable", str(recs[0]["error"]), msg=recs
                         )
-                        self.assertEqual([r["gathers"] for r in recs], [1, 1])
+                        self.assertIn(
+                            "OSError: rank 1 cache unreadable",
+                            str(recs[1]["error"]),
+                            msg=recs,
+                        )
+                        self.assertEqual([r["gathers"] for r in recs], [1, 1], msg=recs)
                     else:
                         self.assertIn(
-                            "different 'train' split lengths", str(recs[0]["error"])
+                            "different 'train' split lengths",
+                            str(recs[0]["error"]),
+                            msg=recs,
                         )
                         self.assertIn(
-                            "different 'train' split lengths", str(recs[1]["error"])
+                            "different 'train' split lengths",
+                            str(recs[1]["error"]),
+                            msg=recs,
                         )
-                        self.assertEqual([r["gathers"] for r in recs], [1, 1])
-                    self.assertEqual([r["broadcasts"] for r in recs], [1, 1])
-                    self.assertEqual([r["new_groups"] for r in recs], [1, 1])
-                    self.assertEqual([r["destroys"] for r in recs], [1, 1])
+                        self.assertEqual([r["gathers"] for r in recs], [1, 1], msg=recs)
+                    self.assertEqual([r["broadcasts"] for r in recs], [1, 1], msg=recs)
+                    self.assertEqual([r["new_groups"] for r in recs], [1, 1], msg=recs)
+                    self.assertEqual([r["destroys"] for r in recs], [1, 1], msg=recs)
 
     def test_image_startup_checks_fail_on_all_ranks_together(self) -> None:
         if (
@@ -1738,107 +1804,137 @@ class TestExamplesUXPolishGuards(unittest.TestCase):
 
         import torch.multiprocessing as mp
 
+        scenarios = [
+            "missing_on_rank1",
+            "missing_on_rank0",
+            "missing_on_both",
+            "present_on_both",
+            "device_conflict",
+            "imagenet_dir_on_rank0_only",
+        ]
         with tempfile.TemporaryDirectory() as td:
-            for scenario in (
-                "missing_on_rank1",
-                "missing_on_rank0",
-                "missing_on_both",
-                "present_on_both",
-                "device_conflict",
-                "imagenet_dir_on_rank0_only",
-            ):
-                with self.subTest(scenario=scenario):
-                    scen_dir = pathlib.Path(td) / scenario
-                    scen_dir.mkdir()
-                    init_file = os.path.join(str(scen_dir), "gloo_init")
-                    ctx = mp.start_processes(
-                        _image_startup_ddp_worker,
-                        args=(2, init_file, scenario, str(scen_dir)),
-                        nprocs=2,
-                        join=False,
-                        start_method="spawn",
-                    )
-                    deadline = time.monotonic() + 180.0
-                    while not ctx.join(timeout=1.0):
-                        if time.monotonic() > deadline:
-                            for p in ctx.processes:
-                                p.terminate()
-                            for p in ctx.processes:
+            init_file = os.path.join(td, "gloo_init")
+            ctx = mp.start_processes(
+                _image_startup_ddp_worker,
+                args=(2, init_file, scenarios, td),
+                nprocs=2,
+                join=False,
+                start_method="spawn",
+            )
+            deadline = time.monotonic() + 180.0
+            try:
+                while not ctx.join(timeout=1.0):
+                    if time.monotonic() > deadline:
+                        for p in ctx.processes:
+                            p.terminate()
+                        for p in ctx.processes:
+                            p.join(timeout=5.0)
+                            if p.is_alive():
+                                p.kill()
                                 p.join(timeout=5.0)
-                                if p.is_alive():
-                                    p.kill()
-                                    p.join(timeout=5.0)
-                            self.fail(
-                                f"2-rank image startup worker hung for scenario {scenario!r}"
-                            )
-                    recs = [
-                        json.loads(
-                            (scen_dir / f"rank_{rk}.json").read_text(encoding="utf-8")
-                        )
-                        for rk in (0, 1)
-                    ]
-                    self.assertEqual([r["gathers"] for r in recs], [1, 1])
-                    self.assertEqual([r["after_sum"] for r in recs], [3, 3])
+                        self.fail("2-rank image startup worker hung")
+            finally:
+                for err_path in getattr(ctx, "error_files", ()):
+                    try:
+                        os.unlink(err_path)
+                    except FileNotFoundError:
+                        pass
+            per_rank = [
+                json.loads(
+                    (pathlib.Path(td) / f"rank_{rk}.json").read_text(encoding="utf-8")
+                )
+                for rk in (0, 1)
+            ]
+            for scenario in scenarios:
+                with self.subTest(scenario=scenario):
+                    recs = [per_rank[0][scenario], per_rank[1][scenario]]
+                    self.assertEqual([r["gathers"] for r in recs], [1, 1], msg=recs)
+                    self.assertEqual([r["after_sum"] for r in recs], [3, 3], msg=recs)
                     if scenario == "present_on_both":
                         self.assertEqual(
-                            [r["reached_dataset"] for r in recs], [True, True]
+                            [r["reached_dataset"] for r in recs], [True, True], msg=recs
                         )
-                        self.assertIsNone(recs[0]["error"])
-                        self.assertIsNone(recs[1]["error"])
+                        self.assertIsNone(recs[0]["error"], msg=recs)
+                        self.assertIsNone(recs[1]["error"], msg=recs)
                     elif scenario == "missing_on_rank1":
                         self.assertEqual(
-                            [r["reached_dataset"] for r in recs], [False, False]
+                            [r["reached_dataset"] for r in recs],
+                            [False, False],
+                            msg=recs,
                         )
                         self.assertIn(
-                            "Rank 1 failed startup checks", str(recs[0]["error"])
+                            "Rank 1 failed startup checks",
+                            str(recs[0]["error"]),
+                            msg=recs,
                         )
                         self.assertIn(
                             "FileNotFoundError: Resume checkpoint not found",
                             str(recs[1]["error"]),
+                            msg=recs,
                         )
                     elif scenario == "missing_on_rank0":
                         self.assertEqual(
-                            [r["reached_dataset"] for r in recs], [False, False]
+                            [r["reached_dataset"] for r in recs],
+                            [False, False],
+                            msg=recs,
                         )
                         self.assertIn(
                             "FileNotFoundError: Resume checkpoint not found",
                             str(recs[0]["error"]),
+                            msg=recs,
                         )
                         self.assertIn(
-                            "Rank 0 failed startup checks", str(recs[1]["error"])
+                            "Rank 0 failed startup checks",
+                            str(recs[1]["error"]),
+                            msg=recs,
                         )
                     elif scenario == "missing_on_both":
                         self.assertEqual(
-                            [r["reached_dataset"] for r in recs], [False, False]
+                            [r["reached_dataset"] for r in recs],
+                            [False, False],
+                            msg=recs,
                         )
                         self.assertIn(
                             "FileNotFoundError: Resume checkpoint not found",
                             str(recs[0]["error"]),
+                            msg=recs,
                         )
                         self.assertIn(
                             "FileNotFoundError: Resume checkpoint not found",
                             str(recs[1]["error"]),
+                            msg=recs,
                         )
                     elif scenario == "imagenet_dir_on_rank0_only":
                         self.assertEqual(
-                            [r["reached_dataset"] for r in recs], [False, False]
+                            [r["reached_dataset"] for r in recs],
+                            [False, False],
+                            msg=recs,
                         )
                         self.assertIn(
-                            "Rank 1 failed startup checks", str(recs[0]["error"])
+                            "Rank 1 failed startup checks",
+                            str(recs[0]["error"]),
+                            msg=recs,
                         )
                         self.assertIn(
                             "FileNotFoundError: ImageNet dataset directory not found",
                             str(recs[1]["error"]),
+                            msg=recs,
                         )
                     else:
                         self.assertEqual(
-                            [r["reached_dataset"] for r in recs], [False, False]
+                            [r["reached_dataset"] for r in recs],
+                            [False, False],
+                            msg=recs,
                         )
                         self.assertIn(
-                            "Rank 1 failed startup checks", str(recs[0]["error"])
+                            "Rank 1 failed startup checks",
+                            str(recs[0]["error"]),
+                            msg=recs,
                         )
                         self.assertIn(
-                            "ValueError: Conflicting --device", str(recs[1]["error"])
+                            "ValueError: Conflicting --device",
+                            str(recs[1]["error"]),
+                            msg=recs,
                         )
 
 
