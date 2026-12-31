@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new capability, API improvement, or example for flow_matching.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to `flow_matching`. Note that the core `flow_matching/` package stays small, composable, and dependency-light (relying only on `numpy`, `torch`, `torchdiffeq`, and optional `tqdm`).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement / motivation
+      description: What workflow, algorithm, or limitation motivates this request?
+      placeholder: Describe the use case and why existing primitives do not cover it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or solution
+      description: Sketch the API, behavior, or mathematical formulation you have in mind.
+      placeholder: |
+        Include method signatures, expected shapes/dtypes, or references (for example sections of arXiv:2412.06264).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: What workarounds or alternative designs have you considered?
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Related papers, issues, pull requests, or benchmarks.
+    validations:
+      required: false

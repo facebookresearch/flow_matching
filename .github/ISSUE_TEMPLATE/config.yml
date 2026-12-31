@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & User Guide
+    url: https://facebookresearch.github.io/flow_matching/
+    about: Browse the API reference, user guide, and rendered example notebooks.
+  - name: Flow Matching Guide and Code (arXiv:2412.06264)
+    url: https://arxiv.org/abs/2412.06264
+    about: Read the companion guide covering the mathematical framework and derivations.
+  - name: Security Vulnerability Disclosure
+    url: https://www.facebook.com/whitehat
+    about: Report security vulnerabilities responsibly through Meta's Bug Bounty program instead of opening a public issue.
