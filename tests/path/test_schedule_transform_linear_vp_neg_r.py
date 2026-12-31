@@ -7,8 +7,16 @@
 import math
 import unittest
 import warnings
-from decimal import Decimal, localcontext
-from typing import List, Optional, Tuple
+from decimal import (
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    localcontext,
+    Overflow,
+    ROUND_HALF_EVEN,
+)
+from typing import cast, List, Optional, Tuple
 
 import torch
 
@@ -61,6 +69,32 @@ class _SqrtTField(ModelWrapper):
         return w * x * torch.sqrt(t_b) + 0.5
 
 
+class _EpsVelocityField(ModelWrapper):
+    """Epsilon-parameterized velocity (x - eps) / t, singular at t = 0."""
+
+    def __init__(self) -> None:
+        super().__init__(torch.nn.Identity())
+        self.w = torch.nn.Parameter(torch.tensor(0.3, dtype=torch.float64))
+
+    def forward(self, x: Tensor, t: Tensor, **extras: object) -> Tensor:
+        w = self.w.to(dtype=x.dtype, device=x.device)
+        t_b = t.reshape((-1,) + (1,) * (x.ndim - 1)) if t.ndim > 0 else t
+        return (x - w * x * (1.0 - t_b)) / t_b
+
+
+class _X1VelocityField(ModelWrapper):
+    """Data-parameterized velocity (x1 - x) / (1 - t), singular at t = 1."""
+
+    def __init__(self) -> None:
+        super().__init__(torch.nn.Identity())
+        self.w = torch.nn.Parameter(torch.tensor(0.3, dtype=torch.float64))
+
+    def forward(self, x: Tensor, t: Tensor, **extras: object) -> Tensor:
+        w = self.w.to(dtype=x.dtype, device=x.device)
+        t_b = t.reshape((-1,) + (1,) * (x.ndim - 1)) if t.ndim > 0 else t
+        return (w * x * t_b - x) / (1.0 - t_b)
+
+
 class _QuadConvex(ConvexScheduler):
     def __call__(self, t: Tensor) -> SchedulerOutput:
         a = t * t
@@ -76,13 +110,50 @@ class _SubLinearVP(LinearVPScheduler):
     pass
 
 
+class _RevQuadConvex(ConvexScheduler):
+    """kappa_t = 1 - (1 - t)^2: kappa_inverse has an infinite derivative at kappa = 1."""
+
+    def __call__(self, t: Tensor) -> SchedulerOutput:
+        omt = 1.0 - t
+        a = 1.0 - omt * omt
+        return SchedulerOutput(
+            alpha_t=a, sigma_t=1.0 - a, d_alpha_t=2.0 * omt, d_sigma_t=-2.0 * omt
+        )
+
+    def kappa_inverse(self, kappa: Tensor) -> Tensor:
+        return 1.0 - torch.sqrt(1.0 - kappa)
+
+
+class _LinearVPLike(Scheduler):
+    """alpha_t = t, sigma_t = sqrt(1 - t^2) with a plain snr_inverse (a custom scheduler)."""
+
+    def __call__(self, t: Tensor) -> SchedulerOutput:
+        sig = torch.sqrt(1.0 - t * t)
+        return SchedulerOutput(
+            alpha_t=t, sigma_t=sig, d_alpha_t=torch.ones_like(t), d_sigma_t=-t / sig
+        )
+
+    def snr_inverse(self, snr: Tensor) -> Tensor:
+        return snr / torch.sqrt(1.0 + snr * snr)
+
+
+def _decimal_context(prec: int) -> Context:
+    """Fixed context so the oracle does not depend on the caller's rounding, limits or traps."""
+    return Context(
+        prec=prec,
+        rounding=ROUND_HALF_EVEN,
+        Emin=-999999,
+        Emax=999999,
+        traps=[InvalidOperation, DivisionByZero, Overflow],
+    )
+
+
 _DECIMAL_PI = Decimal("3.141592653589793238462643383279502884197169399375105820974944")
 
 
 def _decimal_atan(z: Decimal) -> Decimal:
     """50-digit arctan(z) for any real Decimal z via range reduction."""
-    with localcontext() as ctx:
-        ctx.prec = 60
+    with localcontext(_decimal_context(60)):
         neg = z < 0
         if neg:
             z = -z
@@ -91,7 +162,7 @@ def _decimal_atan(z: Decimal) -> Decimal:
             res = pi_half - _decimal_atan(Decimal(1) / z)
         else:
             # Halve argument with atan(u) = 2*atan(u / (1 + sqrt(1 + u^2)))
-            # so |u| <= tan(pi/16) < 0.2 and Taylor series converges rapidly.
+            # so |u| <= tan(pi/32) < 0.1 and 60 Taylor terms exceed 60 digits.
             scale = 1
             u = z
             for _ in range(3):
@@ -100,14 +171,12 @@ def _decimal_atan(z: Decimal) -> Decimal:
             u2 = u * u
             term = u
             total = term
-            k = 1
-            while True:
+            for k in range(1, 61):
                 term = -term * u2
                 add = term / (2 * k + 1)
-                if add == 0:
+                if total + add == total:
                     break
                 total += add
-                k += 1
             res = Decimal(scale) * total
         return -res if neg else res
 
@@ -116,8 +185,7 @@ def _oracle_linear_vp_neg_r(
     kind: str, n_val: Optional[float], r_float: float, x_float: float
 ) -> float:
     """Independent 50-digit Decimal oracle for ScheduleTransformedModel(_AffineField, orig, LinearVP)."""
-    with localcontext() as ctx:
-        ctx.prec = 55
+    with localcontext(_decimal_context(55)):
         r = Decimal(r_float)
         x = Decimal(x_float)
         a_r = r
@@ -548,6 +616,78 @@ class TestScheduleTransformLinearVPNegativeR(unittest.TestCase):
 
                 out_v = torch.func.vmap(lambda xx, rr: stm_s(xx, rr))(x_t, r_t)
                 self.assertTrue(_bitwise_equal(ref, out_v))
+
+    def _assert_nan_rows_isolated(
+        self, stm: ScheduleTransformedModel, model: ModelWrapper, offsets: Tensor
+    ) -> None:
+        """All rows but the last return NaN; the last row's gradients equal the row alone."""
+        dev, dt = offsets.device, offsets.dtype
+        x0 = torch.full((1, 2), 1.5, device=dev, dtype=dt, requires_grad=True)
+        z = torch.zeros((), device=dev, dtype=dt, requires_grad=True)
+        y = stm(x0.expand(offsets.numel(), 2), z + offsets)
+        self.assertTrue(torch.isnan(y[:-1]).all())
+        w = cast(Tensor, model.w)
+        gz, gx, gw = torch.autograd.grad(y[-1].sum(), (z, x0, w))
+        x1 = x0.detach().clone().requires_grad_(True)
+        z1 = torch.zeros((), device=dev, dtype=dt, requires_grad=True)
+        y1 = stm(x1, z1 + offsets[-1:])
+        gz1, gx1, gw1 = torch.autograd.grad(y1.sum(), (z1, x1, w))
+        self.assertTrue(torch.isfinite(gz1).all())
+        torch.testing.assert_close(y[-1:], y1, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(gz, gz1, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(gx, gx1, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(gw, gw1, rtol=0.0, atol=0.0)
+
+    def test_nan_rows_isolated_for_custom_inverses_eps_models_and_negative_kappa(
+        self,
+    ) -> None:
+        """r = -1 rows and Poly rows without a real t_r return NaN in isolation."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        origs: List[Tuple[str, Scheduler]] = [
+            ("RevQuadConvex", _RevQuadConvex()),
+            ("LinearVPLike", _LinearVPLike()),
+            ("Poly2.0", PolynomialConvexScheduler(2.0)),
+            ("CondOT", CondOTScheduler()),
+            ("Cosine", CosineScheduler()),
+            ("VP", VPScheduler(0.1, 20.0)),
+        ]
+        for dev in devices:
+            # r = +1 keeps the signed limit -inf * (x - u(x, 1)); only r = -1 rows
+            # change (u(x, 0.5) would flip the sign for x = -3.5).
+            with self.subTest(device=dev, r_one_signed_limit=True):
+                stm1 = ScheduleTransformedModel(
+                    _AffineField(), CondOTScheduler(), LinearVPScheduler()
+                )
+                out1 = stm1(
+                    torch.tensor([[-3.5]], device=dev, dtype=torch.float64),
+                    torch.tensor([1.0], device=dev, dtype=torch.float64),
+                )
+                self.assertTrue(torch.isposinf(out1).all())
+            for dt in (torch.float64, torch.float32):
+                r_neg1 = torch.tensor([-1.0, 0.5], device=dev, dtype=dt)
+                for name, orig_s in origs:
+                    for model in (
+                        _AffineField(),
+                        _EpsVelocityField(),
+                        _X1VelocityField(),
+                    ):
+                        with self.subTest(
+                            device=dev, dtype=dt, orig=name, model=type(model).__name__
+                        ):
+                            stm = ScheduleTransformedModel(
+                                model, orig_s, LinearVPScheduler()
+                            )
+                            self._assert_nan_rows_isolated(stm, model, r_neg1)
+                # kappa = r / (r + sqrt(1 - r^2)) < 0 on (-1/sqrt(2), 0): t^n has no
+                # real t_r for n != 1 (1/n = 2 and 4 gave finite values before).
+                r_kneg = torch.tensor([-0.5, -0.1, 0.5], device=dev, dtype=dt)
+                for n_val in (0.25, 0.5, 0.75, 1.5, 2.0, 3.0):
+                    with self.subTest(device=dev, dtype=dt, poly_negative_kappa=n_val):
+                        model = _AffineField()
+                        stm = ScheduleTransformedModel(
+                            model, PolynomialConvexScheduler(n_val), LinearVPScheduler()
+                        )
+                        self._assert_nan_rows_isolated(stm, model, r_kneg)
 
 
 if __name__ == "__main__":
