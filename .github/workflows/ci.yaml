@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -194,6 +194,20 @@ jobs:
               classifiers = meta.get_all("Classifier", [])
               assert "License :: OSI Approved :: MIT License" not in classifiers
               assert "Typing :: Typed" in classifiers, "Missing 'Typing :: Typed' classifier"
+              for py_ver in ("3.10", "3.11", "3.12", "3.13", "3.14"):
+                  assert (
+                      f"Programming Language :: Python :: {py_ver}" in classifiers
+                  ), f"Missing Python {py_ver} classifier"
+              project_urls = {
+                  entry.split(",", 1)[0].strip(): entry.split(",", 1)[1].strip()
+                  for entry in meta.get_all("Project-URL", [])
+                  if "," in entry
+              }
+              for label in ("Homepage", "Documentation", "Repository", "Changelog", "Issue Tracker", "Paper"):
+                  assert label in project_urls and project_urls[label].startswith("https://"), (
+                      f"Missing or non-HTTPS Project-URL {label!r}: {project_urls}"
+                  )
+              assert meta["Keywords"], "Missing Keywords metadata"
 
               # pip warns but exits successfully when a requested extra is absent.
               assert "dev" in meta.get_all("Provides-Extra", []), "Missing dev extra"
@@ -224,7 +238,7 @@ jobs:
           python -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
           "$VENV_DIR/bin/python" -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch
-          "$VENV_DIR/bin/python" -m pip install dist/*.whl
+          "$VENV_DIR/bin/python" -m pip install -c .github/ci-constraints.txt dist/*.whl
           cd "$VENV_DIR"
           "$VENV_DIR/bin/python" - <<'EOF'
           import torch

@@ -430,7 +430,7 @@ jobs:
           python -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
           "$VENV_DIR/bin/python" -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch
-          "$VENV_DIR/bin/python" -m pip install dist/*.tar.gz
+          "$VENV_DIR/bin/python" -m pip install -c .github/ci-constraints.txt dist/*.tar.gz
           cd "$VENV_DIR"
           "$VENV_DIR/bin/python" - <<'EOF'
           import importlib.metadata
