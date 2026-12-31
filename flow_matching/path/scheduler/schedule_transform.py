@@ -361,13 +361,17 @@ class ScheduleTransformedModel(ModelWrapper):
         ``alpha_t = t**2`` at ``r = 0``). Start the solver at a small ``t > 0``, or
         stop it just before such a final endpoint. When ``new_scheduler`` is
         :class:`LinearVPScheduler`, non-identity transforms return ``NaN`` at
-        its left domain boundary ``r = -1``, where the one-sided limit diverges.
-        Negative ``r`` is an extrapolation outside ``[0, 1]``:
-        :class:`CondOTScheduler` and :class:`CosineScheduler` originals then call
-        the model at ``t < 0`` or ``t > 1``, while :class:`VPScheduler` originals
-        (``r <= 0``) and :class:`PolynomialConvexScheduler` originals with
-        ``n != 1`` (``r`` in ``(-1/sqrt(2), 0)``, where ``kappa < 0``) have no
-        real ``t_r`` and return ``NaN``. Rows with a non-finite time change
+        its left domain boundary ``r = -1`` by policy: the formula is singular
+        there, and the one-sided limit depends on the model (it can diverge or
+        stay finite), so it is not estimated. Negative ``r`` is an extrapolation
+        outside ``[0, 1]``: :class:`CondOTScheduler` and :class:`CosineScheduler`
+        originals then call the model at ``t < 0`` or ``t > 1``;
+        :class:`VPScheduler` originals have no real ``t_r`` for ``r <= 0`` and
+        return ``NaN``; and :class:`PolynomialConvexScheduler` originals with
+        ``n != 1`` return ``NaN`` for ``r`` in ``(-1/sqrt(2), 0)``, where
+        ``kappa < 0`` is outside the supported inverse branch (the inverse
+        ``kappa^(1/n)`` is not extended to negative ``kappa``, even where a real
+        root exists, as for odd integer ``n``). Rows with a non-finite time change
         ``t_r`` and the ``r = -1`` rows return ``NaN`` and call the wrapped model
         at ``t = 0.5``; the ``r = -1`` rows and the :class:`VPScheduler` and
         :class:`PolynomialConvexScheduler` rows above add nothing to the
@@ -1041,10 +1045,11 @@ class ScheduleTransformedModel(ModelWrapper):
             inv_n = 1.0 / n_orig
             k_neg: Optional[Tensor] = None
             if inv_n != 1.0:
-                # kappa_t = t^n (n != 1) is never negative, so kappa < 0 (for
-                # example LinearVP r in (-1/sqrt(2), 0)) has no real t_r. Give
-                # those rows a finite placeholder (kappa = 1/2) and return NaN
-                # below, so pow's backward cannot send 0 * NaN into other rows.
+                # kappa < 0 (for example LinearVP r in (-1/sqrt(2), 0)) is outside
+                # the supported inverse branch t_r in [0, 1] (a real root exists
+                # only for odd integer n, and it is not used). Give those rows a
+                # finite placeholder (kappa = 1/2) and return NaN below, so pow's
+                # backward cannot send 0 * NaN into other rows.
                 k_neg = (a_p.detach() / (a_p.detach() + sg_p.detach())) < 0
                 half_p = torch.full_like(a_p, 0.5)
                 a_p = torch.where(k_neg, half_p, a_p)
@@ -1310,9 +1315,9 @@ class ScheduleTransformedModel(ModelWrapper):
         invalid_t = ~torch.isfinite(t_model_raw)
         if lvp_sing is not None and self._new_kind == "linear_vp":
             # The LinearVP singular constants above apply at r = 1.0 (r -> 1-).
-            # At r = -1.0 (the left end of LinearVPScheduler's domain [-1, 1]) the
-            # one-sided limit diverges with the opposite sign of these constants,
-            # so these rows return NaN instead.
+            # At r = -1.0 (the left end of LinearVPScheduler's domain [-1, 1]) they
+            # do not apply, and the one-sided limit depends on the model (it can
+            # diverge or stay finite), so these rows return NaN by policy.
             invalid_t = invalid_t | (lvp_sing & (r < 0))
         invalid_t_x = unsqueeze_to_match(invalid_t, x)
         nonfin = (
