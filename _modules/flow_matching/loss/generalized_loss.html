@@ -7,7 +7,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>flow_matching.loss.generalized_loss &#8212; Flow Matching  documentation</title>
+    <title>flow_matching.loss.generalized_loss &#8212; Flow Matching 1.0.10 documentation</title>
   
   
   
@@ -31,7 +31,7 @@
 
     <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../_static/css/custom.css?v=a47e71e3" />
-    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" />
+    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" />
     <link rel="stylesheet" type="text/css" href="../../../_static/katex-math.css?v=05624691" />
   
   <!-- So that users can add custom icons -->
@@ -40,7 +40,7 @@
   <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
 <link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
 
-    <script src="../../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../../_static/documentation_options.js?v=377e76b0"></script>
     <script src="../../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/katex.min.js?v=5cc8ed51"></script>
@@ -53,7 +53,7 @@
     <link rel="search" title="Search" href="../../../search.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="" />
+  <meta name="docsearch:version" content="1.0.10" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -121,7 +121,7 @@
   
   
   
-    <p class="title logo__title">Flow Matching  documentation</p>
+    <p class="title logo__title">Flow Matching 1.0.10 documentation</p>
   
 </a></div>
     
@@ -143,6 +143,20 @@
 
 
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../modules.html">
     API Reference
   </a>
@@ -155,20 +169,30 @@
   </a>
 </li>
 
-
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../../../notebooks.html">
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../../../notebooks.html">
     Notebooks
   </a>
 </li>
 
 
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../../../references.html">
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../../../references.html">
     References
   </a>
 </li>
 
+                </ul>
+            </li>
+            
   </ul>
 </nav></div>
       
@@ -250,6 +274,20 @@
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../user_guide.html">
     User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
   </a>
 </li>
 
@@ -372,6 +410,7 @@
 <span class="c1"># This source code is licensed under the CC-by-NC license found in the</span>
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">importlib</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">inspect</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">cast</span><span class="p">,</span> <span class="n">Optional</span>
@@ -390,21 +429,35 @@
 <span class="n">_TORCH_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 <span class="n">_TORCH_MM</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">p</span><span class="p">)</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">torch</span><span class="o">.</span><span class="n">__version__</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"+"</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"."</span><span class="p">)[:</span><span class="mi">2</span><span class="p">])</span>
 <span class="k">try</span><span class="p">:</span>
-    <span class="kn">from</span><span class="w"> </span><span class="nn">torch.fx.experimental</span><span class="w"> </span><span class="kn">import</span> <span class="n">proxy_tensor</span> <span class="k">as</span> <span class="n">_PROXY_TENSOR_MOD</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">torch.fx.experimental</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+        <span class="n">proxy_tensor</span> <span class="k">as</span> <span class="n">_PROXY_TENSOR_MOD</span><span class="p">,</span>
+        <span class="n">symbolic_shapes</span> <span class="k">as</span> <span class="n">_SYMBOLIC_SHAPES_MOD</span><span class="p">,</span>
+    <span class="p">)</span>
 
     <span class="n">_GET_PROXY_MODE</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
         <span class="n">_PROXY_TENSOR_MOD</span><span class="p">,</span>
         <span class="s2">"get_proxy_mode"</span><span class="p">,</span>
         <span class="nb">getattr</span><span class="p">(</span><span class="n">_PROXY_TENSOR_MOD</span><span class="p">,</span> <span class="s2">"get_innermost_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
     <span class="p">)</span>
+    <span class="n">_GUARD_OR_FALSE</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">_SYMBOLIC_SHAPES_MOD</span><span class="p">,</span> <span class="s2">"guard_or_false"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 <span class="k">except</span> <span class="ne">ImportError</span><span class="p">:</span>  <span class="c1"># pragma: no cover</span>
     <span class="n">_GET_PROXY_MODE</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">_GUARD_OR_FALSE</span> <span class="o">=</span> <span class="kc">None</span>
 <span class="n">_PRE_DISPATCH_KEY</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="p">,</span> <span class="s2">"DispatchKey"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"PreDispatch"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="c1"># PyTorch &gt;= 2.3: the pre-dispatch PROXY mode slot, which disable_proxy_modes_tracing()</span>
+<span class="c1"># clears while the PreDispatch TLS key stays set (PyTorch 2.1-2.2 have no slot and keep</span>
+<span class="c1"># recording inside that context).</span>
+<span class="n">_GET_PRE_DISPATCH_MODE</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+    <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"_ops"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"_get_dispatch_mode_pre_dispatch"</span><span class="p">,</span> <span class="kc">None</span>
+<span class="p">)</span>
+<span class="n">_PROXY_MODE_KEY</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+    <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="p">,</span> <span class="s2">"_TorchDispatchModeKey"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"PROXY"</span><span class="p">,</span> <span class="kc">None</span>
+<span class="p">)</span>
 <span class="k">if</span> <span class="n">_TORCH_MM</span> <span class="o">==</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">):</span>
     <span class="c1"># Work around an upstream PyTorch 2.3 bug where lazy-importing Dynamo inside</span>
     <span class="c1"># a custom autograd.Function jvp transform on a cold process raises</span>
     <span class="c1"># `clone is not supported by NestedIntSymNode` from nested_tensor.py.</span>
-    <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nested._internal.nested_tensor</span>  <span class="c1"># noqa: F401</span>
+    <span class="n">importlib</span><span class="o">.</span><span class="n">import_module</span><span class="p">(</span><span class="s2">"torch.nested._internal.nested_tensor"</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_promoted_float_dtype</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
@@ -493,8 +546,9 @@
     <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
     <span class="n">acc_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
     <span class="n">compiling</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="n">in_make_fx</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Pure-PyTorch exact generalized-KL bracket for compile, functorch, forward AD, and 2nd-order AD.</span>
+<span class="w">    </span><span class="sd">"""Pure-PyTorch exact generalized-KL bracket for compile, export, trace, make_fx, functorch, and AD.</span>
 
 <span class="sd">    Promotes ``logits`` once before ``max``/``gather``/``sum``, detaches only the</span>
 <span class="sd">    shift constant ``c = z_max.detach()`` while keeping ``e_max = exp(z[argmax] - c)``</span>
@@ -536,9 +590,8 @@
         <span class="n">_TORCH_MM</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">15</span><span class="p">)</span>
         <span class="ow">and</span> <span class="n">compiling</span>
         <span class="ow">and</span> <span class="n">logits</span><span class="o">.</span><span class="n">is_cuda</span>
-        <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">fx</span><span class="o">.</span><span class="n">experimental</span><span class="o">.</span><span class="n">symbolic_shapes</span><span class="o">.</span><span class="n">guard_or_false</span><span class="p">(</span>
-            <span class="n">logits</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="n">vocab_size</span>
-        <span class="p">)</span>
+        <span class="ow">and</span> <span class="n">_GUARD_OR_FALSE</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">and</span> <span class="n">_GUARD_OR_FALSE</span><span class="p">(</span><span class="n">logits</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="n">vocab_size</span><span class="p">)</span>
     <span class="p">):</span>
         <span class="c1"># Single-row out-of-place scatter avoids a PyTorch 2.16 Inductor reduction</span>
         <span class="c1"># scheduler assertion on xnumel == 1 with large V (e.g. (1, 50257)) without</span>
@@ -607,7 +660,15 @@
         <span class="n">fn_nan</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">_ZeroSafeNanPropagateLegacyFn</span>
             <span class="k">if</span> <span class="p">(</span><span class="n">compiling</span> <span class="ow">and</span> <span class="n">_TORCH_MM</span> <span class="o">&lt;</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">))</span>
-            <span class="k">else</span> <span class="p">(</span><span class="n">_ZeroSafeNanPropagateFn</span> <span class="k">if</span> <span class="n">compiling</span> <span class="k">else</span> <span class="n">_ZeroSafeNanPropagateJvpFn</span><span class="p">)</span>
+            <span class="k">else</span> <span class="p">(</span>
+                <span class="n">_ZeroSafeNanPropagateFn</span>
+                <span class="k">if</span> <span class="n">compiling</span>
+                <span class="k">else</span> <span class="p">(</span>
+                    <span class="n">_ZeroSafeNanPropagateTraceFn</span>
+                    <span class="k">if</span> <span class="n">in_make_fx</span>
+                    <span class="k">else</span> <span class="n">_ZeroSafeNanPropagateJvpFn</span>
+                <span class="p">)</span>
+            <span class="p">)</span>
         <span class="p">)</span>
         <span class="k">return</span> <span class="n">cast</span><span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">fn_nan</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="n">out</span><span class="p">,</span> <span class="n">logits_acc</span><span class="p">,</span> <span class="n">an_s</span><span class="p">))</span>
     <span class="n">nan_scale</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
@@ -890,6 +951,17 @@
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">an_s</span><span class="p">,</span> <span class="n">base</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span> <span class="n">base</span><span class="p">)</span>
 
 
+<span class="k">class</span><span class="w"> </span><span class="nc">_ZeroSafeNanPropagateTraceFn</span><span class="p">(</span><span class="n">_ZeroSafeNanPropagateJvpFn</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""``make_fx`` variant keeping ``logits_acc`` live in forward and isolated in backward."""</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">out</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">logits_acc</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">an_s</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">nan_scale</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">an_s</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">out</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">out</span><span class="p">)</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="n">out</span> <span class="o">+</span> <span class="n">nan_scale</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">an_s</span><span class="p">,</span> <span class="n">logits_acc</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">),</span> <span class="mf">0.0</span><span class="p">)</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_zero_safe_nan_propagate_backward</span><span class="p">(</span>
     <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">grad_out</span><span class="p">:</span> <span class="n">Tensor</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="kc">None</span><span class="p">]:</span>
@@ -1159,15 +1231,22 @@
 <span class="sd">    :math:`p_{1|t} \to 0`). With ``float64`` ``t``, the softmax runs in</span>
 <span class="sd">    ``float64`` (about 4x the logits bytes at peak for ``float32`` logits and</span>
 <span class="sd">    8x for ``bfloat16`` logits); pass ``float32`` ``t`` to keep the</span>
-<span class="sd">    native-dtype pass. Under ``torch.compile``, functorch transforms, or</span>
-<span class="sd">    forward-mode AD, evaluates the equivalent ``arange``-masked pure tensor</span>
-<span class="sd">    formulation.</span>
+<span class="sd">    native-dtype pass. Under ``torch.compile``, ``torch.export``,</span>
+<span class="sd">    ``torch.jit.trace``, ``make_fx``, functorch transforms, or forward-mode AD,</span>
+<span class="sd">    evaluates the equivalent ``arange``-masked pure tensor formulation.</span>
 
 <span class="sd">    Note:</span>
 <span class="sd">        Unselected singular-endpoint and all-``-inf`` rows are isolated from</span>
-<span class="sd">        shared parameter and time gradients in eager mode on all supported</span>
-<span class="sd">        PyTorch versions and under ``torch.compile(..., fullgraph=True)`` on</span>
-<span class="sd">        PyTorch ``&gt;= 2.2``.</span>
+<span class="sd">        shared parameter and time gradients in eager mode, joint ``make_fx`` /</span>
+<span class="sd">        ``aot_function`` capture, and under ``torch.compile(..., fullgraph=True)``</span>
+<span class="sd">        on PyTorch ``&gt;= 2.2``. Forward-only graph capture (``make_fx``,</span>
+<span class="sd">        ``torch.jit.trace``, ``torch.export``) preserves removable masked</span>
+<span class="sd">        hazards (``0 / 0``, ``0 * (-inf)``, ``inf * 0``), while unmasked</span>
+<span class="sd">        singularities follow plain ATen backward rules (an unselected</span>
+<span class="sd">        all-``-inf`` logit row then gives ``NaN`` shared gradients). ``make_fx``</span>
+<span class="sd">        and ``aot_function`` graphs are not bitwise equal to eager calls, and</span>
+<span class="sd">        run unfused with grad they need about 5x-6x (``float32``) or 10x-11x</span>
+<span class="sd">        (``bfloat16``, ``float16``) the logits bytes.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        path (MixtureDiscreteProbPath): Probability path (x-prediction training).</span>
@@ -1292,15 +1371,48 @@
             <span class="k">if</span> <span class="n">_TORCH_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
             <span class="k">else</span> <span class="s2">"torch._dynamo"</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">()</span>
         <span class="p">)</span>
-        <span class="n">use_pure</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="c1"># Checking ``compiling`` first keeps proxy/TLS/functorch probes out of</span>
+        <span class="c1"># Dynamo (and covers both strict and non-strict torch.export, which</span>
+        <span class="c1"># report compiling).  Under make_fx capture, route to the out-of-place</span>
+        <span class="c1"># pure bracket (avoiding inlined scatter_ version errors on logit-grad</span>
+        <span class="c1"># replay) and the pre-division-masked general rate path.</span>
+        <span class="n">proxy_mode</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">_GET_PROXY_MODE</span><span class="p">()</span>
+            <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="n">compiling</span> <span class="ow">and</span> <span class="n">_GET_PROXY_MODE</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">else</span> <span class="kc">None</span>
+        <span class="p">)</span>
+        <span class="n">in_make_fx</span> <span class="o">=</span> <span class="p">(</span><span class="ow">not</span> <span class="n">compiling</span><span class="p">)</span> <span class="ow">and</span> <span class="p">(</span>
+            <span class="p">(</span><span class="n">proxy_mode</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">proxy_mode</span><span class="p">,</span> <span class="s2">"enable_tracing"</span><span class="p">,</span> <span class="kc">True</span><span class="p">))</span>
+            <span class="ow">or</span> <span class="p">(</span>
+                <span class="n">_PRE_DISPATCH_KEY</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span>
+                    <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_dispatch_tls_is_dispatch_key_included</span><span class="p">(</span><span class="n">_PRE_DISPATCH_KEY</span><span class="p">)</span>
+                <span class="p">)</span>
+                <span class="ow">and</span> <span class="p">(</span>
+                    <span class="n">_GET_PRE_DISPATCH_MODE</span> <span class="ow">is</span> <span class="kc">None</span>
+                    <span class="ow">or</span> <span class="n">_PROXY_MODE_KEY</span> <span class="ow">is</span> <span class="kc">None</span>
+                    <span class="ow">or</span> <span class="n">_GET_PRE_DISPATCH_MODE</span><span class="p">(</span><span class="n">_PROXY_MODE_KEY</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="p">)</span>
+            <span class="p">)</span>
+        <span class="p">)</span>
+        <span class="n">in_capture_or_transform</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">compiling</span>
             <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+            <span class="ow">or</span> <span class="n">in_make_fx</span>
             <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
+        <span class="p">)</span>
+        <span class="n">use_pure</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">in_capture_or_transform</span>
             <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
         <span class="p">)</span>
         <span class="k">if</span> <span class="n">use_pure</span><span class="p">:</span>
             <span class="n">bracket</span> <span class="o">=</span> <span class="n">_kl_bracket_pure</span><span class="p">(</span>
-                <span class="n">logits</span><span class="p">,</span> <span class="n">x_1_long</span><span class="p">,</span> <span class="n">x_t_long</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">,</span> <span class="n">compiling</span><span class="o">=</span><span class="n">compiling</span>
+                <span class="n">logits</span><span class="p">,</span>
+                <span class="n">x_1_long</span><span class="p">,</span>
+                <span class="n">x_t_long</span><span class="p">,</span>
+                <span class="n">acc_dtype</span><span class="p">,</span>
+                <span class="n">compiling</span><span class="o">=</span><span class="n">compiling</span><span class="p">,</span>
+                <span class="n">in_make_fx</span><span class="o">=</span><span class="n">in_make_fx</span><span class="p">,</span>
             <span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">bracket</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span>
@@ -1335,24 +1447,11 @@
             <span class="p">)</span>
         <span class="p">)</span> <span class="ow">or</span> <span class="n">has_rate_fwd_ad</span>
 
-        <span class="c1"># Take the fast path only in plain eager calls: torch.compile and</span>
-        <span class="c1"># torch.export (both report compiling), jit.trace and make_fx capture use</span>
-        <span class="c1"># the general path, which masks before the division, so a graph traced</span>
-        <span class="c1"># with constant t stays finite when replayed with differentiable t at</span>
-        <span class="c1"># t = 1.  Checking ``compiling`` first keeps the probes out of Dynamo.</span>
-        <span class="k">if</span> <span class="p">(</span>
-            <span class="ow">not</span> <span class="n">rate_needs_grad</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">compiling</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_GET_PROXY_MODE</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">_GET_PROXY_MODE</span><span class="p">()</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span>
-                <span class="n">_PRE_DISPATCH_KEY</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-                <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span>
-                    <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_dispatch_tls_is_dispatch_key_included</span><span class="p">(</span><span class="n">_PRE_DISPATCH_KEY</span><span class="p">)</span>
-                <span class="p">)</span>
-            <span class="p">)</span>
-            <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
-        <span class="p">):</span>
+        <span class="c1"># Take the fast path only in plain eager calls: torch.compile,</span>
+        <span class="c1"># torch.export, jit.trace, make_fx, and functorch use the general path,</span>
+        <span class="c1"># which masks before the division so a graph traced with constant t</span>
+        <span class="c1"># stays finite when replayed with differentiable t at t = 1.</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">rate_needs_grad</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">in_capture_or_transform</span><span class="p">:</span>
             <span class="c1"># Fast path (99%+ of training/eval): compute rate = -d_kappa / (1 - kappa)</span>
             <span class="c1"># once at shape (B,) instead of broadcasting (B, L) float64 d_kappa &amp; denom,</span>
             <span class="c1"># and skip unused time-gradient kernels in backward.</span>
@@ -1375,10 +1474,7 @@
             <span class="n">rate_exp</span> <span class="o">=</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">rate_1d</span><span class="p">,</span> <span class="n">bracket_rate</span><span class="p">)</span>
             <span class="n">safe_rate</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zero_out</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">rate_exp</span><span class="p">)</span>
             <span class="n">safe_bracket</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zero_out</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">bracket_rate</span><span class="p">)</span>
-            <span class="k">if</span> <span class="p">(</span>
-                <span class="ow">not</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">()</span> <span class="ow">and</span> <span class="n">safe_bracket</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">)</span>
-                <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
-            <span class="p">):</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">()</span> <span class="ow">and</span> <span class="n">safe_bracket</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">):</span>
                 <span class="n">loss_rate</span> <span class="o">=</span> <span class="n">safe_rate</span> <span class="o">*</span> <span class="n">safe_bracket</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">loss_rate</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span>

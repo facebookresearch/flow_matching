@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>MixtureDiscreteEulerSolver &#8212; Flow Matching  documentation</title>
+    <title>MixtureDiscreteEulerSolver &#8212; Flow Matching 1.0.10 documentation</title>
   
   
   
@@ -32,7 +32,7 @@
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/css/custom.css?v=a47e71e3" />
-    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" />
+    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" />
     <link rel="stylesheet" type="text/css" href="../_static/katex-math.css?v=05624691" />
   
   <!-- So that users can add custom icons -->
@@ -41,7 +41,7 @@
   <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
 <link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
 
-    <script src="../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../_static/documentation_options.js?v=377e76b0"></script>
     <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/katex.min.js?v=5cc8ed51"></script>
@@ -56,7 +56,7 @@
     <link rel="prev" title="SDESolver" href="flow_matching.solver.SDESolver.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="" />
+  <meta name="docsearch:version" content="1.0.10" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -124,7 +124,7 @@
   
   
   
-    <p class="title logo__title">Flow Matching  documentation</p>
+    <p class="title logo__title">Flow Matching 1.0.10 documentation</p>
   
 </a></div>
     
@@ -145,6 +145,20 @@
 </li>
 
 
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
+  </a>
+</li>
+
+
 <li class="nav-item current active">
   <a class="nav-link nav-internal" href="../modules.html">
     API Reference
@@ -158,20 +172,30 @@
   </a>
 </li>
 
-
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../notebooks.html">
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../notebooks.html">
     Notebooks
   </a>
 </li>
 
 
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../references.html">
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../references.html">
     References
   </a>
 </li>
 
+                </ul>
+            </li>
+            
   </ul>
 </nav></div>
       
@@ -255,6 +279,20 @@
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../user_guide.html">
     User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
   </a>
 </li>
 
@@ -626,7 +664,7 @@ Default: <code class="docutils literal notranslate"><span class="pre">False</spa
 
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.solver.MixtureDiscreteEulerSolver.sample">
-<span class="sig-name descname"><span class="pre">sample</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_init</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">step_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">floating</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">integer</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">ndarray</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">div_free</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">floating</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">integer</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">ndarray</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Callable</span><span class="p"><span class="pre">[</span></span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">float</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">floating</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">integer</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">ndarray</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">0.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype_categorical</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">dtype</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">torch.float32</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">time_grid</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">return_intermediates</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">verbose</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">model_extras</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/solver/discrete_solver.html#MixtureDiscreteEulerSolver.sample"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.solver.MixtureDiscreteEulerSolver.sample" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">sample</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_init</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">step_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">floating</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">integer</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">ndarray</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">div_free</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">floating</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">integer</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">ndarray</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Callable</span><span class="p"><span class="pre">[</span></span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">float</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">floating</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">integer</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">ndarray</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">0.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype_categorical</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">dtype</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">torch.float32</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">time_grid</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">return_intermediates</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">verbose</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">denoise_final_step</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">model_extras</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/solver/discrete_solver.html#MixtureDiscreteEulerSolver.sample"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.solver.MixtureDiscreteEulerSolver.sample" title="Link to this definition">#</a></dt>
 <dd><p>Sample a sequence of discrete values from the given model.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">MixtureDiscreteProbPath</span>
@@ -665,6 +703,12 @@ Default: <code class="docutils literal notranslate"><span class="pre">False</spa
 <li><p><strong>time_grid</strong> (<em>Optional</em><em>[</em><em>Tensor</em><em>]</em>) – The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to <code class="docutils literal notranslate"><span class="pre">None</span></code>, which uses <code class="docutils literal notranslate"><span class="pre">torch.tensor([0.0,</span> <span class="pre">1.0])</span></code> in the default dtype that was set when <code class="docutils literal notranslate"><span class="pre">flow_matching.solver</span></code> was imported (<code class="docutils literal notranslate"><span class="pre">float32</span></code> unless <code class="docutils literal notranslate"><span class="pre">torch.set_default_dtype</span></code> was called before the import).</p></li>
 <li><p><strong>return_intermediates</strong> (<em>bool</em>) – If True then return intermediate time steps according to time_grid. Defaults to False.</p></li>
 <li><p><strong>verbose</strong> (<em>bool</em>) – Whether to print progress bars. Defaults to False.</p></li>
+<li><p><strong>denoise_final_step</strong> (<em>bool</em>) – Keyword-only. If True (default), the final
+integration step jumps directly to a sample drawn from the predicted
+posterior <code class="docutils literal notranslate"><span class="pre">p_{1|t}</span></code> (denoising to <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">=</span> <span class="pre">1</span></code>). If False, the final
+step runs the same discretized CTMC Euler transition kernel used on
+earlier steps and returns the Euler state at <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span></code> (see
+Notes). Defaults to True.</p></li>
 <li><p><strong>**model_extras</strong> – Additional input for the model.</p></li>
 </ul>
 </dd>
@@ -675,15 +719,38 @@ rate is singular. With an i.i.d. source and independent coupling,
 sample the per-coordinate entrance marginal
 <code class="docutils literal notranslate"><span class="pre">(1</span> <span class="pre">-</span> <span class="pre">k_next)</span> <span class="pre">*</span> <span class="pre">p0</span> <span class="pre">+</span> <span class="pre">k_next</span> <span class="pre">*</span> <span class="pre">p_{1|0}</span></code>. Independent coordinate
 draws need not reproduce the joint law for a correlated target.
-On the final integration step (<code class="docutils literal notranslate"><span class="pre">i</span> <span class="pre">==</span> <span class="pre">n_steps</span> <span class="pre">-</span> <span class="pre">1</span></code>), the solver
-always sets <code class="docutils literal notranslate"><span class="pre">x_t</span> <span class="pre">=</span> <span class="pre">x_1</span></code> drawn from <code class="docutils literal notranslate"><span class="pre">model(x_t,</span> <span class="pre">t)</span></code> (including
-when <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span> <span class="pre">&lt;</span> <span class="pre">1.0</span></code> such as <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1</span> <span class="pre">-</span> <span class="pre">eps]</span></code>).
+When <code class="docutils literal notranslate"><span class="pre">denoise_final_step=True</span></code> (default), the final integration
+step (<code class="docutils literal notranslate"><span class="pre">i</span> <span class="pre">==</span> <span class="pre">n_steps</span> <span class="pre">-</span> <span class="pre">1</span></code>) sets <code class="docutils literal notranslate"><span class="pre">x_t</span> <span class="pre">=</span> <span class="pre">x_1</span></code> drawn from
+<code class="docutils literal notranslate"><span class="pre">model(x_t,</span> <span class="pre">t)</span></code> (including when <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span> <span class="pre">&lt;</span> <span class="pre">1.0</span></code> such as
+<code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1</span> <span class="pre">-</span> <span class="pre">eps]</span></code>). When <code class="docutils literal notranslate"><span class="pre">denoise_final_step=False</span></code>, the final
+step runs the same discretized CTMC Euler transition kernel as
+earlier steps. With the same seed, the result then equals the
+state at <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span></code> of a longer run whose discretization
+has the same points up to <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span></code> (the same explicit
+<code class="docutils literal notranslate"><span class="pre">time_grid</span></code> prefix, or a <code class="docutils literal notranslate"><span class="pre">step_size</span></code> grid on which
+<code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span></code> is a grid point: a <code class="docutils literal notranslate"><span class="pre">step_size</span></code> that does not
+reach <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span></code> in whole steps ends with a shorter step)
+and whose <code class="docutils literal notranslate"><span class="pre">div_free</span></code> callable returns the same values and draws
+no random numbers. As the step size goes to 0, its law converges
+to the marginal of the CTMC defined by <code class="docutils literal notranslate"><span class="pre">model</span></code> (the path
+marginal <code class="docutils literal notranslate"><span class="pre">p_t</span></code> when <code class="docutils literal notranslate"><span class="pre">model</span></code> returns the exact posterior). At
+<code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span> <span class="pre">==</span> <span class="pre">1</span></code> the result is not denoised: a coordinate
+whose sampled <code class="docutils literal notranslate"><span class="pre">x_1</span></code> always differs from its token (for example
+a mask token) keeps that token with probability <code class="docutils literal notranslate"><span class="pre">exp(-H_n)</span></code> for
+<code class="docutils literal notranslate"><span class="pre">CondOTScheduler</span></code>, <code class="docutils literal notranslate"><span class="pre">div_free=0</span></code> and <code class="docutils literal notranslate"><span class="pre">n</span></code> uniform steps from
+<code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">=</span> <span class="pre">0</span></code> (<code class="docutils literal notranslate"><span class="pre">H_n</span></code> is the harmonic number; 5.3% for <code class="docutils literal notranslate"><span class="pre">n</span> <span class="pre">=</span> <span class="pre">10</span></code>).
+The final step also draws its uniforms (one <code class="docutils literal notranslate"><span class="pre">torch.rand</span></code> of the
+state’s shape when <code class="docutils literal notranslate"><span class="pre">div_free</span></code> is 0 at that step, up to four
+when it is positive), so the generator state after sampling
+differs from <code class="docutils literal notranslate"><span class="pre">denoise_final_step=True</span></code>.
 Repeated checkpoints do not cause additional model evaluations.
-A callable <code class="docutils literal notranslate"><span class="pre">div_free</span></code> is evaluated and validated once for every
-non-final step (and once at <code class="docutils literal notranslate"><span class="pre">t_0</span></code> when <code class="docutils literal notranslate"><span class="pre">n_steps</span> <span class="pre">==</span> <span class="pre">1</span></code>) before
-sampling starts (before any model calls), so
-stateful callbacks see zero prior model evaluations and random
-callbacks draw before the sampling loop.
+A callable <code class="docutils literal notranslate"><span class="pre">div_free</span></code> is evaluated and validated before sampling
+starts (before any model calls)—once for every non-final step (and
+once at <code class="docutils literal notranslate"><span class="pre">t_0</span></code> when <code class="docutils literal notranslate"><span class="pre">n_steps</span> <span class="pre">==</span> <span class="pre">1</span></code>) when
+<code class="docutils literal notranslate"><span class="pre">denoise_final_step=True</span></code>, or once for every step (<code class="docutils literal notranslate"><span class="pre">n_steps</span></code>
+times) when <code class="docutils literal notranslate"><span class="pre">denoise_final_step=False</span></code>—so stateful callbacks see
+zero prior model evaluations and random callbacks draw before the
+sampling loop.
 Custom <a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler" title="flow_matching.path.scheduler.ConvexScheduler"><code class="xref py py-class docutils literal notranslate"><span class="pre">ConvexScheduler</span></code></a> subclasses use their own
 <code class="docutils literal notranslate"><span class="pre">scheduler_output.sigma_t</span></code> directly in the jump rate
 <code class="docutils literal notranslate"><span class="pre">d_alpha_t</span> <span class="pre">/</span> <span class="pre">sigma_t</span></code>, so fixed-seed samples can differ when
@@ -704,7 +771,7 @@ uniform point would pass <code class="docutils literal notranslate"><span class=
 <li><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">div_free</span></code> is positive without <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code>
     or if <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is not smaller than the integration interval.</p></li>
 <li><p><strong>ImportError</strong> – To run in verbose mode, tqdm must be installed.</p></li>
-<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">x_init</span></code> is not a <code class="docutils literal notranslate"><span class="pre">Tensor</span></code>, <code class="docutils literal notranslate"><span class="pre">return_intermediates</span></code> or <code class="docutils literal notranslate"><span class="pre">verbose</span></code> is not a <code class="docutils literal notranslate"><span class="pre">bool</span></code>,
+<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">x_init</span></code> is not a <code class="docutils literal notranslate"><span class="pre">Tensor</span></code>, <code class="docutils literal notranslate"><span class="pre">return_intermediates</span></code>, <code class="docutils literal notranslate"><span class="pre">verbose</span></code>, or <code class="docutils literal notranslate"><span class="pre">denoise_final_step</span></code> is not a <code class="docutils literal notranslate"><span class="pre">bool</span></code>,
     <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> is neither <code class="docutils literal notranslate"><span class="pre">None</span></code> nor a real numeric <code class="docutils literal notranslate"><span class="pre">Tensor</span></code>, <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is a
     boolean, non-real value, or empty/multi-element tensor or array, or
     <code class="docutils literal notranslate"><span class="pre">dtype_categorical</span></code> is not a floating-point <code class="docutils literal notranslate"><span class="pre">torch.dtype</span></code>, or

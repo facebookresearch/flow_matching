@@ -7,7 +7,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>flow_matching.utils.cfg_wrapper &#8212; Flow Matching  documentation</title>
+    <title>flow_matching.utils.cfg_wrapper &#8212; Flow Matching 1.0.10 documentation</title>
   
   
   
@@ -31,7 +31,7 @@
 
     <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../_static/css/custom.css?v=a47e71e3" />
-    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" />
+    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" />
     <link rel="stylesheet" type="text/css" href="../../../_static/katex-math.css?v=05624691" />
   
   <!-- So that users can add custom icons -->
@@ -40,7 +40,7 @@
   <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
 <link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
 
-    <script src="../../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../../_static/documentation_options.js?v=377e76b0"></script>
     <script src="../../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/katex.min.js?v=5cc8ed51"></script>
@@ -53,7 +53,7 @@
     <link rel="search" title="Search" href="../../../search.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="" />
+  <meta name="docsearch:version" content="1.0.10" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -121,7 +121,7 @@
   
   
   
-    <p class="title logo__title">Flow Matching  documentation</p>
+    <p class="title logo__title">Flow Matching 1.0.10 documentation</p>
   
 </a></div>
     
@@ -143,6 +143,20 @@
 
 
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../modules.html">
     API Reference
   </a>
@@ -155,20 +169,30 @@
   </a>
 </li>
 
-
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../../../notebooks.html">
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../../../notebooks.html">
     Notebooks
   </a>
 </li>
 
 
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../../../references.html">
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../../../references.html">
     References
   </a>
 </li>
 
+                </ul>
+            </li>
+            
   </ul>
 </nav></div>
       
@@ -250,6 +274,20 @@
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../user_guide.html">
     User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
   </a>
 </li>
 
@@ -567,7 +605,41 @@
             <span class="c1"># 1 / p overflows float32 backward/forward AD below finfo.tiny.</span>
             <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uc</span> <span class="o">&gt;=</span> <span class="n">tiny</span><span class="p">,</span> <span class="n">log_c</span><span class="p">,</span> <span class="n">log_c</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
             <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uu</span> <span class="o">&gt;=</span> <span class="n">tiny</span><span class="p">,</span> <span class="n">log_u</span><span class="p">,</span> <span class="n">log_u</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
-        <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">log_u</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">log_c</span> <span class="o">-</span> <span class="n">log_u</span><span class="p">)</span>
+        <span class="n">fmax</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">acc_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">max</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">abs</span><span class="p">(</span><span class="n">scale</span><span class="p">)</span> <span class="o">&gt;</span> <span class="n">fmax</span> <span class="o">*</span> <span class="mf">1e-4</span> <span class="ow">and</span> <span class="p">(</span><span class="n">uc</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">uc</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">):</span>
+            <span class="c1"># Shift diff by its unmasked row extremum before scaling so</span>
+            <span class="c1"># scale * (diff - shift) &lt;= 0 never overflows to +inf inside softmax.</span>
+            <span class="n">diff</span> <span class="o">=</span> <span class="n">log_c</span> <span class="o">-</span> <span class="n">log_u</span>
+            <span class="k">if</span> <span class="n">scale</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">:</span>
+                <span class="n">shift_in</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                    <span class="n">mask_zero</span><span class="p">,</span> <span class="n">diff</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)),</span> <span class="n">diff</span>
+                <span class="p">)</span>
+                <span class="n">shift</span> <span class="o">=</span> <span class="n">shift_in</span><span class="o">.</span><span class="n">amax</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">shift_in</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask_zero</span><span class="p">,</span> <span class="n">diff</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span> <span class="n">diff</span><span class="p">)</span>
+                <span class="n">shift</span> <span class="o">=</span> <span class="n">shift_in</span><span class="o">.</span><span class="n">amin</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="n">shift</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">shift</span><span class="p">),</span> <span class="n">shift</span><span class="p">,</span> <span class="n">shift</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(())</span>
+            <span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+            <span class="n">centered</span> <span class="o">=</span> <span class="n">diff</span> <span class="o">-</span> <span class="n">shift</span>
+            <span class="c1"># A scale above finfo(acc_dtype).max (e.g. w = 1e40 in float32) would</span>
+            <span class="c1"># round to inf (inf * 0 = NaN on tied entries): apply it as a product of</span>
+            <span class="c1"># finite factors so values and derivatives keep the full scale (eight</span>
+            <span class="c1"># factors of float32 max cover every finite Python float).</span>
+            <span class="n">eff_scale</span> <span class="o">=</span> <span class="n">scale</span>
+            <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">8</span><span class="p">):</span>
+                <span class="k">if</span> <span class="nb">abs</span><span class="p">(</span><span class="n">eff_scale</span><span class="p">)</span> <span class="o">&lt;=</span> <span class="n">fmax</span><span class="p">:</span>
+                    <span class="k">break</span>
+                <span class="n">centered</span> <span class="o">=</span> <span class="n">centered</span> <span class="o">*</span> <span class="n">fmax</span>
+                <span class="n">eff_scale</span> <span class="o">=</span> <span class="n">eff_scale</span> <span class="o">/</span> <span class="n">fmax</span>
+            <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">log_u</span> <span class="o">+</span> <span class="n">eff_scale</span> <span class="o">*</span> <span class="n">centered</span>
+        <span class="k">elif</span> <span class="nb">abs</span><span class="p">(</span><span class="n">scale</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">)</span> <span class="o">&lt;</span> <span class="mf">0.0625</span><span class="p">:</span>
+            <span class="c1"># Anchor at log_c near w = 1 so float32 preserves tiny (1 - w)</span>
+            <span class="c1"># terms (e.g. w = 1 +- 2^-27) in both forward and backward/JVP;</span>
+            <span class="c1"># scales further from 1 keep the original evaluation order.</span>
+            <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">log_c</span> <span class="o">+</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">scale</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">log_u</span> <span class="o">-</span> <span class="n">log_c</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">log_u</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">log_c</span> <span class="o">-</span> <span class="n">log_u</span><span class="p">)</span>
         <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
             <span class="n">mask_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">guided_logits</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)),</span> <span class="n">guided_logits</span>
         <span class="p">)</span>
@@ -715,7 +787,15 @@
 <span class="sd">            CFG is active (inclusive of both endpoints ``t_min`` and ``t_max``).</span>
 <span class="sd">            Outside this interval, the conditional prediction is returned</span>
 <span class="sd">            verbatim for ``batched=False`` (or up to floating-point GEMM</span>
-<span class="sd">            reduction order for batch-independent models with ``batched=True``).</span>
+<span class="sd">            reduction order for batch-independent models with ``batched=True``),</span>
+<span class="sd">            and its derivatives flow only through the conditional branch; the</span>
+<span class="sd">            unconditional input graph is kept intact for models that couple</span>
+<span class="sd">            samples or features, so a non-finite unconditional Jacobian at</span>
+<span class="sd">            inactive entries still reaches reverse-mode gradients (``0 * nan``).</span>
+<span class="sd">            For ``mode="log_prob"``, a time that varies along the last (class)</span>
+<span class="sd">            axis mixes guided and conditional entries within one distribution,</span>
+<span class="sd">            so the output need not sum to 1; use one time per distribution</span>
+<span class="sd">            (for example of shape ``(B,)``, ``(B, 1)`` or ``(B, L, 1)``).</span>
 <span class="sd">            Defaults to ``(0.0, 1.0)``.</span>
 <span class="sd">        batched (bool): If ``True``, concatenate conditional and unconditional</span>
 <span class="sd">            inputs along batch dimension ``0`` into a single model forward pass</span>
@@ -1098,13 +1178,26 @@
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"Time tensor shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> cannot broadcast to output shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">u_cond</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="c1"># Mask u_uncond outside guidance_interval BEFORE blending so singular</span>
-        <span class="c1"># unconditional predictions outside the interval never leak NaN gradients!</span>
-        <span class="n">safe_uncond</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">u_uncond</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u_uncond</span><span class="p">))</span>
+        <span class="c1"># Mask inactive entries before blending so singular predictions outside</span>
+        <span class="c1"># guidance_interval cannot leak NaN gradients through the blend.</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mode</span> <span class="o">==</span> <span class="s2">"log_prob"</span><span class="p">:</span>
+            <span class="c1"># log_prob blends whole distributions, so activity is decided per row of</span>
+            <span class="c1"># the last axis: a row without active classes blends matched ones (log 0</span>
+            <span class="c1"># on both sides, also across dtypes); a row with an active class keeps</span>
+            <span class="c1"># the per-class rule (inactive unconditional entries are zeroed). Times</span>
+            <span class="c1"># that vary along the class axis need not give a normalized output.</span>
+            <span class="n">row_active</span> <span class="o">=</span> <span class="n">mask</span><span class="o">.</span><span class="n">any</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="n">safe_cond</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">row_active</span><span class="p">,</span> <span class="n">u_cond</span><span class="p">,</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">new_ones</span><span class="p">(()))</span>
+            <span class="n">safe_uncond</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">mask</span><span class="p">,</span> <span class="n">u_uncond</span><span class="p">,</span> <span class="p">(</span><span class="o">~</span><span class="n">row_active</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">u_uncond</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+            <span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">safe_cond</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">u_cond</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u_cond</span><span class="p">))</span>
+            <span class="n">safe_uncond</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">u_uncond</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u_uncond</span><span class="p">))</span>
         <span class="k">if</span> <span class="n">scale</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">:</span>
             <span class="n">guided</span> <span class="o">=</span> <span class="n">safe_uncond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="n">guided</span> <span class="o">=</span> <span class="n">_blend_cfg</span><span class="p">(</span><span class="n">u_cond</span><span class="p">,</span> <span class="n">safe_uncond</span><span class="p">,</span> <span class="n">scale</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mode</span><span class="p">)</span>
+            <span class="n">guided</span> <span class="o">=</span> <span class="n">_blend_cfg</span><span class="p">(</span><span class="n">safe_cond</span><span class="p">,</span> <span class="n">safe_uncond</span><span class="p">,</span> <span class="n">scale</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mode</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">guided</span><span class="p">,</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">))</span></div>
 </div>
 

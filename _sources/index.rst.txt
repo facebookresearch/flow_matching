@@ -16,6 +16,8 @@ Table of contents
    :maxdepth: 1
 
    user_guide
+   numerics_and_dtypes
+   migration_v2
    modules
    installation
    notebooks

@@ -7,7 +7,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>flow_matching.solver.discrete_solver &#8212; Flow Matching  documentation</title>
+    <title>flow_matching.solver.discrete_solver &#8212; Flow Matching 1.0.10 documentation</title>
   
   
   
@@ -31,7 +31,7 @@
 
     <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../_static/css/custom.css?v=a47e71e3" />
-    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" />
+    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" />
     <link rel="stylesheet" type="text/css" href="../../../_static/katex-math.css?v=05624691" />
   
   <!-- So that users can add custom icons -->
@@ -40,7 +40,7 @@
   <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
 <link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
 
-    <script src="../../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../../_static/documentation_options.js?v=377e76b0"></script>
     <script src="../../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/katex.min.js?v=5cc8ed51"></script>
@@ -53,7 +53,7 @@
     <link rel="search" title="Search" href="../../../search.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="" />
+  <meta name="docsearch:version" content="1.0.10" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -121,7 +121,7 @@
   
   
   
-    <p class="title logo__title">Flow Matching  documentation</p>
+    <p class="title logo__title">Flow Matching 1.0.10 documentation</p>
   
 </a></div>
     
@@ -143,6 +143,20 @@
 
 
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../modules.html">
     API Reference
   </a>
@@ -155,20 +169,30 @@
   </a>
 </li>
 
-
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../../../notebooks.html">
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../../../notebooks.html">
     Notebooks
   </a>
 </li>
 
 
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../../../references.html">
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../../../references.html">
     References
   </a>
 </li>
 
+                </ul>
+            </li>
+            
   </ul>
 </nav></div>
       
@@ -250,6 +274,20 @@
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../user_guide.html">
     User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
   </a>
 </li>
 
@@ -838,6 +876,8 @@
         <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="o">*</span><span class="p">,</span>
+        <span class="n">denoise_final_step</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""</span>
@@ -879,6 +919,12 @@
 <span class="sd">            time_grid (Optional[Tensor]): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which uses ``torch.tensor([0.0, 1.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).</span>
 <span class="sd">            return_intermediates (bool): If True then return intermediate time steps according to time_grid. Defaults to False.</span>
 <span class="sd">            verbose (bool): Whether to print progress bars. Defaults to False.</span>
+<span class="sd">            denoise_final_step (bool): Keyword-only. If True (default), the final</span>
+<span class="sd">                integration step jumps directly to a sample drawn from the predicted</span>
+<span class="sd">                posterior ``p_{1|t}`` (denoising to ``t = 1``). If False, the final</span>
+<span class="sd">                step runs the same discretized CTMC Euler transition kernel used on</span>
+<span class="sd">                earlier steps and returns the Euler state at ``time_grid[-1]`` (see</span>
+<span class="sd">                Notes). Defaults to True.</span>
 <span class="sd">            **model_extras: Additional input for the model.</span>
 
 <span class="sd">        Notes:</span>
@@ -887,15 +933,38 @@
 <span class="sd">            sample the per-coordinate entrance marginal</span>
 <span class="sd">            ``(1 - k_next) * p0 + k_next * p_{1|0}``. Independent coordinate</span>
 <span class="sd">            draws need not reproduce the joint law for a correlated target.</span>
-<span class="sd">            On the final integration step (``i == n_steps - 1``), the solver</span>
-<span class="sd">            always sets ``x_t = x_1`` drawn from ``model(x_t, t)`` (including</span>
-<span class="sd">            when ``time_grid[-1] &lt; 1.0`` such as ``[0, 1 - eps]``).</span>
+<span class="sd">            When ``denoise_final_step=True`` (default), the final integration</span>
+<span class="sd">            step (``i == n_steps - 1``) sets ``x_t = x_1`` drawn from</span>
+<span class="sd">            ``model(x_t, t)`` (including when ``time_grid[-1] &lt; 1.0`` such as</span>
+<span class="sd">            ``[0, 1 - eps]``). When ``denoise_final_step=False``, the final</span>
+<span class="sd">            step runs the same discretized CTMC Euler transition kernel as</span>
+<span class="sd">            earlier steps. With the same seed, the result then equals the</span>
+<span class="sd">            state at ``time_grid[-1]`` of a longer run whose discretization</span>
+<span class="sd">            has the same points up to ``time_grid[-1]`` (the same explicit</span>
+<span class="sd">            ``time_grid`` prefix, or a ``step_size`` grid on which</span>
+<span class="sd">            ``time_grid[-1]`` is a grid point: a ``step_size`` that does not</span>
+<span class="sd">            reach ``time_grid[-1]`` in whole steps ends with a shorter step)</span>
+<span class="sd">            and whose ``div_free`` callable returns the same values and draws</span>
+<span class="sd">            no random numbers. As the step size goes to 0, its law converges</span>
+<span class="sd">            to the marginal of the CTMC defined by ``model`` (the path</span>
+<span class="sd">            marginal ``p_t`` when ``model`` returns the exact posterior). At</span>
+<span class="sd">            ``time_grid[-1] == 1`` the result is not denoised: a coordinate</span>
+<span class="sd">            whose sampled ``x_1`` always differs from its token (for example</span>
+<span class="sd">            a mask token) keeps that token with probability ``exp(-H_n)`` for</span>
+<span class="sd">            ``CondOTScheduler``, ``div_free=0`` and ``n`` uniform steps from</span>
+<span class="sd">            ``t = 0`` (``H_n`` is the harmonic number; 5.3% for ``n = 10``).</span>
+<span class="sd">            The final step also draws its uniforms (one ``torch.rand`` of the</span>
+<span class="sd">            state's shape when ``div_free`` is 0 at that step, up to four</span>
+<span class="sd">            when it is positive), so the generator state after sampling</span>
+<span class="sd">            differs from ``denoise_final_step=True``.</span>
 <span class="sd">            Repeated checkpoints do not cause additional model evaluations.</span>
-<span class="sd">            A callable ``div_free`` is evaluated and validated once for every</span>
-<span class="sd">            non-final step (and once at ``t_0`` when ``n_steps == 1``) before</span>
-<span class="sd">            sampling starts (before any model calls), so</span>
-<span class="sd">            stateful callbacks see zero prior model evaluations and random</span>
-<span class="sd">            callbacks draw before the sampling loop.</span>
+<span class="sd">            A callable ``div_free`` is evaluated and validated before sampling</span>
+<span class="sd">            starts (before any model calls)—once for every non-final step (and</span>
+<span class="sd">            once at ``t_0`` when ``n_steps == 1``) when</span>
+<span class="sd">            ``denoise_final_step=True``, or once for every step (``n_steps``</span>
+<span class="sd">            times) when ``denoise_final_step=False``—so stateful callbacks see</span>
+<span class="sd">            zero prior model evaluations and random callbacks draw before the</span>
+<span class="sd">            sampling loop.</span>
 <span class="sd">            Custom :class:`~flow_matching.path.scheduler.ConvexScheduler` subclasses use their own</span>
 <span class="sd">            ``scheduler_output.sigma_t`` directly in the jump rate</span>
 <span class="sd">            ``d_alpha_t / sigma_t``, so fixed-seed samples can differ when</span>
@@ -912,7 +981,7 @@
 <span class="sd">            AssertionError: If ``div_free`` is positive without ``source_distribution_p``</span>
 <span class="sd">                or if ``step_size`` is not smaller than the integration interval.</span>
 <span class="sd">            ImportError: To run in verbose mode, tqdm must be installed.</span>
-<span class="sd">            TypeError: If ``x_init`` is not a ``Tensor``, ``return_intermediates`` or ``verbose`` is not a ``bool``,</span>
+<span class="sd">            TypeError: If ``x_init`` is not a ``Tensor``, ``return_intermediates``, ``verbose``, or ``denoise_final_step`` is not a ``bool``,</span>
 <span class="sd">                ``time_grid`` is neither ``None`` nor a real numeric ``Tensor``, ``step_size`` is a</span>
 <span class="sd">                boolean, non-real value, or empty/multi-element tensor or array, or</span>
 <span class="sd">                ``dtype_categorical`` is not a floating-point ``torch.dtype``, or</span>
@@ -929,6 +998,14 @@
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">x_init</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"x_init must be a Tensor, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">x_init</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">denoise_final_step</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="n">bad_type</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="n">denoise_final_step</span><span class="p">)</span>
+            <span class="n">type_name</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">bad_type</span><span class="o">.</span><span class="vm">__qualname__</span>
+                <span class="k">if</span> <span class="n">bad_type</span><span class="o">.</span><span class="vm">__module__</span> <span class="o">==</span> <span class="s2">"builtins"</span>
+                <span class="k">else</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">bad_type</span><span class="o">.</span><span class="vm">__module__</span><span class="si">}</span><span class="s2">.</span><span class="si">{</span><span class="n">bad_type</span><span class="o">.</span><span class="vm">__qualname__</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"denoise_final_step must be a bool, got </span><span class="si">{</span><span class="n">type_name</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">return_intermediates</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"return_intermediates must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">return_intermediates</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
@@ -1084,14 +1161,15 @@
         <span class="n">snapshots</span> <span class="o">=</span> <span class="p">{</span><span class="mi">0</span><span class="p">:</span> <span class="n">x_init</span><span class="p">}</span>
         <span class="n">t_discretization</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
 
-        <span class="c1"># Evaluate and validate callable div_free once per non-final step before</span>
+        <span class="c1"># Evaluate and validate callable div_free upfront for every CTMC step before</span>
         <span class="c1"># any model calls so invalid return values or missing source_distribution_p</span>
         <span class="c1"># fail loud after 0 model evaluations AND tensor callbacks execute with</span>
         <span class="c1"># zero per-step CUDA host syncs inside the sampling loop.</span>
+        <span class="n">n_ctmc_steps</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="k">if</span> <span class="n">denoise_final_step</span> <span class="k">else</span> <span class="n">n_steps</span>
         <span class="n">div_free_vals_cpu</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="nb">float</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">any_div_free_positive</span> <span class="o">=</span> <span class="n">div_free_const_positive</span>
         <span class="k">if</span> <span class="n">div_free_fn</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">n_df_evals</span> <span class="o">=</span> <span class="p">(</span><span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="k">if</span> <span class="n">n_steps</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="k">else</span> <span class="n">n_steps</span>
+            <span class="n">n_df_evals</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">n_ctmc_steps</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span> <span class="k">if</span> <span class="n">n_steps</span> <span class="o">&gt;=</span> <span class="mi">1</span> <span class="k">else</span> <span class="mi">0</span>
             <span class="n">div_free_vals_cpu</span> <span class="o">=</span> <span class="p">[</span>
                 <span class="n">_validate_div_free_value</span><span class="p">(</span>
                     <span class="n">div_free_fn</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">[</span><span class="n">i</span> <span class="p">:</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">clone</span><span class="p">())</span>
@@ -1186,6 +1264,7 @@
         <span class="c1"># per-step bool(k_t == 0) CUDA host syncs without speculatively calling</span>
         <span class="c1"># unknown custom schedulers with multi-element t.</span>
         <span class="n">k_all</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="n">k_end</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">d_k_all</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">fwd_num_all</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">fwd_den_all</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
@@ -1199,7 +1278,7 @@
         <span class="n">h0_coef_all</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">need_fallback_cpu</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="nb">bool</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">pre_rate_dtype</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="k">if</span> <span class="n">n_steps</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="p">(</span>
+        <span class="k">if</span> <span class="n">n_ctmc_steps</span> <span class="o">&gt;=</span> <span class="mi">1</span> <span class="ow">and</span> <span class="p">(</span>
             <span class="n">_is_builtin_condot</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span> <span class="ow">or</span> <span class="n">_is_builtin_poly</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span>
         <span class="p">):</span>
             <span class="n">t_sched</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
@@ -1235,23 +1314,31 @@
                 <span class="c1"># For exact PolynomialConvexScheduler, kappa(t) == 0 iff t == 0</span>
                 <span class="c1"># (avoiding float32 underflow of t**n to 0 for large n at small t).</span>
                 <span class="c1"># Vectorized once-per-call precomputation of div_free &gt; 0 jump</span>
-                <span class="c1"># hazards across all n_steps - 1 steps (eliminating per-step</span>
+                <span class="c1"># hazards across all n_ctmc_steps CTMC steps (eliminating per-step</span>
                 <span class="c1"># log/exp/where hazard and fallback dispatch overhead) and one</span>
                 <span class="c1"># combined host transfer for all step-control flags.</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">denoise_final_step</span><span class="p">:</span>
+                    <span class="n">k_end</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">t_discretization</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">:])</span><span class="o">.</span><span class="n">alpha_t</span>
                 <span class="k">if</span> <span class="n">_is_builtin_poly</span><span class="p">(</span><span class="n">scheduler</span><span class="p">):</span>
                     <span class="n">k_zero_t</span> <span class="o">=</span> <span class="n">t_sched</span> <span class="o">==</span> <span class="mi">0</span>
-                    <span class="n">k_pos_t</span> <span class="o">=</span> <span class="n">t_sched</span> <span class="o">&gt;</span> <span class="mi">0</span>
+                    <span class="n">k_pos_t</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="n">t_discretization</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">if</span> <span class="ow">not</span> <span class="n">denoise_final_step</span> <span class="k">else</span> <span class="n">t_sched</span> <span class="o">&gt;</span> <span class="mi">0</span>
+                    <span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">k_zero_t</span> <span class="o">=</span> <span class="n">k_all</span> <span class="o">==</span> <span class="mi">0</span>
-                    <span class="n">k_pos_t</span> <span class="o">=</span> <span class="n">k_all</span> <span class="o">&gt;</span> <span class="mi">0</span>
+                    <span class="n">k_pos_t</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">k_all</span><span class="p">,</span> <span class="n">cast</span><span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">k_end</span><span class="p">)])</span> <span class="o">&gt;</span> <span class="mi">0</span>
+                        <span class="k">if</span> <span class="ow">not</span> <span class="n">denoise_final_step</span>
+                        <span class="k">else</span> <span class="n">k_all</span> <span class="o">&gt;</span> <span class="mi">0</span>
+                    <span class="p">)</span>
                 <span class="n">p0_left_excl_pre</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">p0_left_excl</span><span class="p">)</span>
                 <span class="n">pre_rate_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">promote_types</span><span class="p">(</span>
                     <span class="n">fwd_num_all</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">p0_left_excl_pre</span><span class="o">.</span><span class="n">dtype</span>
                 <span class="p">)</span>
-                <span class="n">h_all_r</span> <span class="o">=</span> <span class="n">h_all</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">)</span>
+                <span class="n">h_all_r</span> <span class="o">=</span> <span class="n">h_all</span><span class="p">[:</span><span class="n">n_ctmc_steps</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">div_free_vals_cpu</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="n">df_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span>
-                        <span class="n">div_free_vals_cpu</span><span class="p">,</span>
+                        <span class="n">div_free_vals_cpu</span><span class="p">[:</span><span class="n">n_ctmc_steps</span><span class="p">],</span>
                         <span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
                         <span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">,</span>
                     <span class="p">)</span>
@@ -1266,23 +1353,24 @@
                 <span class="n">h1_coef_all</span> <span class="o">=</span> <span class="n">_safe_hazard_coef</span><span class="p">(</span>
                     <span class="n">h_all_r</span><span class="p">,</span>
                     <span class="n">f1_all</span><span class="p">,</span>
-                    <span class="n">fwd_num_all</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">),</span>
-                    <span class="n">fwd_den_all</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">),</span>
+                    <span class="n">fwd_num_all</span><span class="p">[:</span><span class="n">n_ctmc_steps</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">),</span>
+                    <span class="n">fwd_den_all</span><span class="p">[:</span><span class="n">n_ctmc_steps</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">),</span>
                 <span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">)</span>
                 <span class="n">h0_coef_all</span> <span class="o">=</span> <span class="n">_safe_hazard_coef</span><span class="p">(</span>
                     <span class="n">h_all_r</span><span class="p">,</span>
                     <span class="n">f0_all</span><span class="p">,</span>
-                    <span class="n">rev_num_all</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">),</span>
-                    <span class="n">rev_den_all</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">),</span>
+                    <span class="n">rev_num_all</span><span class="p">[:</span><span class="n">n_ctmc_steps</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">),</span>
+                    <span class="n">rev_den_all</span><span class="p">[:</span><span class="n">n_ctmc_steps</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">),</span>
                 <span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">pre_rate_dtype</span><span class="p">)</span>
                 <span class="n">fb_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">h1_coef_all</span><span class="p">)</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">h0_coef_all</span><span class="p">)</span>
                 <span class="n">packed_flags</span> <span class="o">=</span> <span class="p">(</span>
                     <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">k_zero_t</span><span class="p">,</span> <span class="n">k_pos_t</span><span class="p">,</span> <span class="n">fb_t</span><span class="p">])</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
                 <span class="p">)</span>
                 <span class="n">n_k</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">t_sched</span><span class="p">)</span>
+                <span class="n">n_pos</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">k_pos_t</span><span class="p">)</span>
                 <span class="n">k_is_zero_cpu</span> <span class="o">=</span> <span class="n">packed_flags</span><span class="p">[:</span><span class="n">n_k</span><span class="p">]</span>
-                <span class="n">k_is_pos_cpu</span> <span class="o">=</span> <span class="n">packed_flags</span><span class="p">[</span><span class="n">n_k</span> <span class="p">:</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">n_k</span><span class="p">]</span>
-                <span class="n">need_fallback_cpu</span> <span class="o">=</span> <span class="n">packed_flags</span><span class="p">[</span><span class="mi">2</span> <span class="o">*</span> <span class="n">n_k</span> <span class="p">:]</span>
+                <span class="n">k_is_pos_cpu</span> <span class="o">=</span> <span class="n">packed_flags</span><span class="p">[</span><span class="n">n_k</span> <span class="p">:</span> <span class="n">n_k</span> <span class="o">+</span> <span class="n">n_pos</span><span class="p">]</span>
+                <span class="n">need_fallback_cpu</span> <span class="o">=</span> <span class="n">packed_flags</span><span class="p">[</span><span class="n">n_k</span> <span class="o">+</span> <span class="n">n_pos</span> <span class="p">:]</span>
 
         <span class="k">if</span> <span class="n">verbose</span><span class="p">:</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="n">TQDM_AVAILABLE</span><span class="p">:</span>
@@ -1313,7 +1401,7 @@
                     <span class="n">x_1</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
 
                 <span class="c1"># Checks if final step</span>
-                <span class="k">if</span> <span class="n">i</span> <span class="o">==</span> <span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">denoise_final_step</span> <span class="ow">and</span> <span class="n">i</span> <span class="o">==</span> <span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>
                     <span class="n">x_t</span> <span class="o">=</span> <span class="n">x_1</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="k">if</span> <span class="p">(</span>
@@ -1444,8 +1532,12 @@
                             <span class="c1"># extreme weights never underflow/overflow dtype_categorical.</span>
                             <span class="n">k_next</span> <span class="o">=</span> <span class="p">(</span>
                                 <span class="n">k_all</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span> <span class="p">:</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">2</span><span class="p">]</span>
-                                <span class="k">if</span> <span class="n">k_all</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-                                <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t_next</span><span class="p">)</span><span class="o">.</span><span class="n">alpha_t</span>
+                                <span class="k">if</span> <span class="n">k_all</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">k_all</span><span class="p">)</span>
+                                <span class="k">else</span> <span class="p">(</span>
+                                    <span class="n">k_end</span>
+                                    <span class="k">if</span> <span class="n">k_end</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                                    <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t_next</span><span class="p">)</span><span class="o">.</span><span class="n">alpha_t</span>
+                                <span class="p">)</span>
                             <span class="p">)</span>
                             <span class="n">k_next_positive</span> <span class="o">=</span> <span class="p">(</span>
                                 <span class="n">k_is_pos_cpu</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span>

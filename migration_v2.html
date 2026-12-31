@@ -1,0 +1,888 @@
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="./" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Migration Guide (v1.x to v2.0) &#8212; Flow Matching 1.0.10 documentation</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="_static/styles/theme.css?digest=a95f357e85573c9b56d5" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=a95f357e85573c9b56d5" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="_static/css/custom.css?v=a47e71e3" />
+    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" />
+    <link rel="stylesheet" type="text/css" href="_static/katex-math.css?v=05624691" />
+  
+  <!-- So that users can add custom icons -->
+  <script defer src="_static/scripts/fontawesome.js?digest=a95f357e85573c9b56d5"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
+
+    <script src="_static/documentation_options.js?v=377e76b0"></script>
+    <script src="_static/doctools.js?v=9bcbadda"></script>
+    <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="_static/katex.min.js?v=5cc8ed51"></script>
+    <script src="_static/auto-render.min.js?v=af98beb9"></script>
+    <script src="_static/katex_autorenderer.js?v=bebc588a"></script>
+    <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'migration_v2';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="API Reference" href="modules.html" />
+    <link rel="prev" title="Numerics, Precision &amp; Compile Guarantees" href="numerics_and_dtypes.html" />
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="1.0.10" />
+  
+    
+    <script src="_static/searchtools.js"></script>
+    <script src="_static/language_data.js"></script>
+    <script src="searchindex.js"></script>
+  
+  </head>
+  <body data-default-mode="">
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+  
+  
+  
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="index.html">
+  
+  
+  
+  
+  
+  
+    <p class="title logo__title">Flow Matching 1.0.10 documentation</p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item current active">
+  <a class="nav-link nav-internal" href="#">
+    Migration Guide (v1.x to v2.0)
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="modules.html">
+    API Reference
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="installation.html">
+    Installation
+  </a>
+</li>
+
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="notebooks.html">
+    Notebooks
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="references.html">
+    References
+  </a>
+</li>
+
+                </ul>
+            </li>
+            
+  </ul>
+</nav></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item current active">
+  <a class="nav-link nav-internal" href="#">
+    Migration Guide (v1.x to v2.0)
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="modules.html">
+    API Reference
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="notebooks.html">
+    Notebooks
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="references.html">
+    References
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+    <div class="sidebar-primary-items__start sidebar-primary__section">
+        <div class="sidebar-primary-item pst-sidebar-collapse"><button id="pst-collapse-sidebar-button" aria-expanded="true" aria-controls="pst-primary-sidebar"><svg class="pst-icon svg-inline--fa" role="img" aria-hidden="true" focusable="false" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+    <path fill="currentColor" d="M3 15.5C2.36232 15.5 1.74874 15.2564 1.28478 14.8189C0.820828 14.3815 0.541576 13.7832 0.504167 13.1467L0.5 13L0.5 3C0.499965 2.36232 0.743605 1.74874 1.18107 1.28478C1.61854 0.820828 2.21676 0.541576 2.85333 0.504167L3 0.5L13 0.5C13.6377 0.499965 14.2513 0.743605 14.7152 1.18107C15.1792 1.61854 15.4584 2.21676 15.4958 2.85333L15.5 3L15.5 13C15.5 13.6377 15.2564 14.2513 14.8189 14.7152C14.3815 15.1792 13.7832 15.4584 13.1467 15.4958L13 15.5L3 15.5ZM3 13.8333L10.5 13.8333L10.5 2.16667L3 2.16667C2.79589 2.16669 2.59889 2.24163 2.44636 2.37726C2.29383 2.5129 2.19638 2.69979 2.1725 2.9025L2.16667 3L2.16667 13C2.16669 13.2041 2.24163 13.4011 2.37726 13.5536C2.5129 13.7062 2.69979 13.8036 2.9025 13.8275L3 13.8333ZM6.65583 10.325L6.5775 10.2558L4.91083 8.58917C4.76735 8.44567 4.68116 8.25476 4.66843 8.05223C4.65569 7.84971 4.71729 7.6495 4.84167 7.48917L4.91083 7.41083L6.5775 5.74417C6.72747 5.59471 6.9287 5.50794 7.14032 5.50148C7.35194 5.49502 7.55809 5.56935 7.7169 5.70937C7.8757 5.8494 7.97525 6.04463 7.99533 6.25539C8.01541 6.46616 7.95451 6.67667 7.825 6.84417L7.75583 6.9225L6.67917 8L7.75583 9.0775C7.89931 9.22099 7.98551 9.41191 7.99824 9.61443C8.01097 9.81695 7.94938 10.0172 7.825 10.1775L7.75583 10.2558C7.61234 10.3993 7.42142 10.4855 7.2189 10.4982C7.01638 10.511 6.81617 10.4494 6.65583 10.325Z"/>
+  </svg>
+  <span class="pst-collapse-sidebar-label">Collapse Sidebar</span>
+  <span class="pst-expand-sidebar-label">Expand Sidebar</span>
+</button></div>
+        <div class="sidebar-primary-item">
+
+<nav class="bd-docs-nav bd-links"
+     aria-label="Section Navigation">
+  <p class="bd-links__title" role="heading" aria-level="1">Section Navigation</p>
+  <div class="bd-toc-item navbar-nav"></div>
+</nav></div>
+    </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-home"></i>
+      </a>
+    </li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Migration Guide (v1.x to v2.0)</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <section id="migration-guide-v1-x-to-v2-0">
+<h1>Migration Guide (v1.x to v2.0)<a class="headerlink" href="#migration-guide-v1-x-to-v2-0" title="Link to this heading">#</a></h1>
+<p>This guide summarizes what is new, what changed, and how to update code written for
+<code class="docutils literal notranslate"><span class="pre">flow_matching</span></code> <code class="docutils literal notranslate"><span class="pre">1.0.x</span></code> (<code class="docutils literal notranslate"><span class="pre">1.0.10</span></code>) to the upcoming <code class="docutils literal notranslate"><span class="pre">2.0</span></code> release. For the full
+precision, dtype, endpoint, and <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code> contracts, see <a class="reference internal" href="numerics_and_dtypes.html"><span class="doc">Numerics, Precision &amp; Compile Guarantees</span></a>.</p>
+<section id="prerequisites-packaging">
+<h2>Prerequisites &amp; Packaging<a class="headerlink" href="#prerequisites-packaging" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p>Python <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">3.10</span></code> (was <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">3.9</span></code> in <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code>).</p></li>
+<li><p>PyTorch <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">2.1.2</span></code> (if using PyTorch <code class="docutils literal notranslate"><span class="pre">2.1.2</span></code>–<code class="docutils literal notranslate"><span class="pre">2.2.x</span></code>, pin <code class="docutils literal notranslate"><span class="pre">numpy&lt;2</span></code> for PyTorch NumPy interop and <code class="docutils literal notranslate"><span class="pre">scipy_solver</span></code>; PyTorch <code class="docutils literal notranslate"><span class="pre">2.3+</span></code> supports NumPy <code class="docutils literal notranslate"><span class="pre">2.x</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">torchdiffeq</span> <span class="pre">&gt;=</span> <span class="pre">0.2.4</span></code> (required for <code class="docutils literal notranslate"><span class="pre">&quot;heun3&quot;</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tqdm</span></code> is optional for installation and required only when <code class="docutils literal notranslate"><span class="pre">verbose=True</span></code>.</p></li>
+<li><p><strong>Packaging &amp; public exports:</strong> PEP 517 <code class="docutils literal notranslate"><span class="pre">pyproject.toml</span></code> build metadata (<code class="docutils literal notranslate"><span class="pre">setuptools&gt;=66.1</span></code>), a PEP 561 <code class="docutils literal notranslate"><span class="pre">py.typed</span></code> marker, and <code class="docutils literal notranslate"><span class="pre">packages</span></code> restricted to <code class="docutils literal notranslate"><span class="pre">flow_matching*</span></code>. Top-level <code class="docutils literal notranslate"><span class="pre">flow_matching</span></code> exports <code class="docutils literal notranslate"><span class="pre">__version__</span></code>; all public classes and functions live in the subpackages’ <code class="docutils literal notranslate"><span class="pre">__all__</span></code> (<code class="docutils literal notranslate"><span class="pre">flow_matching.loss</span></code>, <code class="docutils literal notranslate"><span class="pre">flow_matching.path</span></code>, <code class="docutils literal notranslate"><span class="pre">flow_matching.path.scheduler</span></code>, <code class="docutils literal notranslate"><span class="pre">flow_matching.solver</span></code>, <code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code>, <code class="docutils literal notranslate"><span class="pre">flow_matching.utils.manifolds</span></code>).</p></li>
+<li><p>Preserved <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> constructor order: existing positional argument order is preserved for compatibility (for example <code class="docutils literal notranslate"><span class="pre">GeodesicProbPath(scheduler,</span> <span class="pre">manifold)</span></code> vs. <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver(manifold,</span> <span class="pre">velocity_model)</span></code>); prefer keyword arguments when constructing both side by side.</p></li>
+</ul>
+</section>
+<section id="what-s-new">
+<h2>What’s New<a class="headerlink" href="#what-s-new" title="Link to this heading">#</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">flow_matching</span></code> adds composable training, coupling, guidance, manifold, and sampling primitives while keeping the dependency footprint unchanged:</p>
+<div class="pst-scrollable-table-container"><table class="table" id="id1">
+<caption><span class="caption-text">New Primitives Since 1.0.10</span><a class="headerlink" href="#id1" title="Link to this table">#</a></caption>
+<thead>
+<tr class="row-odd"><th class="head"><p>Capability</p></th>
+<th class="head"><p>Symbols</p></th>
+<th class="head"><p>Module</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Weighted &amp; Riemannian CFM Loss</p></td>
+<td><p><a class="reference internal" href="generated/flow_matching.loss.ConditionalFlowMatchingLoss.html#flow_matching.loss.ConditionalFlowMatchingLoss" title="flow_matching.loss.ConditionalFlowMatchingLoss"><code class="xref py py-class docutils literal notranslate"><span class="pre">ConditionalFlowMatchingLoss</span></code></a></p></td>
+<td><p><a class="reference internal" href="flow_matching.loss.html"><span class="doc">flow_matching.loss</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Minibatch OT Coupling (Guide §4.9.2)</p></td>
+<td><p><a class="reference internal" href="generated/flow_matching.path.sinkhorn_plan.html#flow_matching.path.sinkhorn_plan" title="flow_matching.path.sinkhorn_plan"><code class="xref py py-func docutils literal notranslate"><span class="pre">sinkhorn_plan()</span></code></a>, <a class="reference internal" href="generated/flow_matching.path.sample_ot_coupling.html#flow_matching.path.sample_ot_coupling" title="flow_matching.path.sample_ot_coupling"><code class="xref py py-func docutils literal notranslate"><span class="pre">sample_ot_coupling()</span></code></a></p></td>
+<td><p><a class="reference internal" href="flow_matching.path.html"><span class="doc">flow_matching.path</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Continuous-Time SDE Sampler &amp; Score Conversions</p></td>
+<td><p><a class="reference internal" href="generated/flow_matching.solver.SDESolver.html#flow_matching.solver.SDESolver" title="flow_matching.solver.SDESolver"><code class="xref py py-class docutils literal notranslate"><span class="pre">SDESolver</span></code></a>, <a class="reference internal" href="generated/flow_matching.solver.velocity_to_score.html#flow_matching.solver.velocity_to_score" title="flow_matching.solver.velocity_to_score"><code class="xref py py-func docutils literal notranslate"><span class="pre">velocity_to_score()</span></code></a>, <a class="reference internal" href="generated/flow_matching.solver.score_to_velocity.html#flow_matching.solver.score_to_velocity" title="flow_matching.solver.score_to_velocity"><code class="xref py py-func docutils literal notranslate"><span class="pre">score_to_velocity()</span></code></a></p></td>
+<td><p><a class="reference internal" href="flow_matching.solver.html"><span class="doc">flow_matching.solver</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Classifier-Free Guidance Wrapper</p></td>
+<td><p><a class="reference internal" href="generated/flow_matching.utils.CFGModelWrapper.html#flow_matching.utils.CFGModelWrapper" title="flow_matching.utils.CFGModelWrapper"><code class="xref py py-class docutils literal notranslate"><span class="pre">CFGModelWrapper</span></code></a></p></td>
+<td><p><a class="reference internal" href="flow_matching.utils.html"><span class="doc">flow_matching.utils</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Time Samplers &amp; Non-Uniform Inference Grids</p></td>
+<td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.sample_logit_normal.html#flow_matching.path.scheduler.sample_logit_normal" title="flow_matching.path.scheduler.sample_logit_normal"><code class="xref py py-func docutils literal notranslate"><span class="pre">sample_logit_normal()</span></code></a>, <a class="reference internal" href="generated/flow_matching.path.scheduler.sample_u_shaped.html#flow_matching.path.scheduler.sample_u_shaped" title="flow_matching.path.scheduler.sample_u_shaped"><code class="xref py py-func docutils literal notranslate"><span class="pre">sample_u_shaped()</span></code></a>, <a class="reference internal" href="generated/flow_matching.path.scheduler.edm_time_grid.html#flow_matching.path.scheduler.edm_time_grid" title="flow_matching.path.scheduler.edm_time_grid"><code class="xref py py-func docutils literal notranslate"><span class="pre">edm_time_grid()</span></code></a>, <a class="reference internal" href="generated/flow_matching.path.scheduler.logsnr_time_grid.html#flow_matching.path.scheduler.logsnr_time_grid" title="flow_matching.path.scheduler.logsnr_time_grid"><code class="xref py py-func docutils literal notranslate"><span class="pre">logsnr_time_grid()</span></code></a></p></td>
+<td><p><a class="reference internal" href="flow_matching.path.scheduler.html"><span class="doc">flow_matching.path.scheduler</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>New Riemannian Manifolds &amp; Geodesic Helpers</p></td>
+<td><p><a class="reference internal" href="generated/flow_matching.utils.manifolds.SO3.html#flow_matching.utils.manifolds.SO3" title="flow_matching.utils.manifolds.SO3"><code class="xref py py-class docutils literal notranslate"><span class="pre">SO3</span></code></a>, <a class="reference internal" href="generated/flow_matching.utils.manifolds.PoincareBall.html#flow_matching.utils.manifolds.PoincareBall" title="flow_matching.utils.manifolds.PoincareBall"><code class="xref py py-class docutils literal notranslate"><span class="pre">PoincareBall</span></code></a>, <a class="reference internal" href="generated/flow_matching.utils.manifolds.ProductManifold.html#flow_matching.utils.manifolds.ProductManifold" title="flow_matching.utils.manifolds.ProductManifold"><code class="xref py py-class docutils literal notranslate"><span class="pre">ProductManifold</span></code></a>, <a class="reference internal" href="generated/flow_matching.utils.manifolds.Manifold.html#flow_matching.utils.manifolds.Manifold.dist" title="flow_matching.utils.manifolds.Manifold.dist"><code class="xref py py-meth docutils literal notranslate"><span class="pre">dist()</span></code></a>, <a class="reference internal" href="generated/flow_matching.utils.manifolds.Manifold.html#flow_matching.utils.manifolds.Manifold.geodesic_and_velocity" title="flow_matching.utils.manifolds.Manifold.geodesic_and_velocity"><code class="xref py py-meth docutils literal notranslate"><span class="pre">geodesic_and_velocity()</span></code></a></p></td>
+<td><p><a class="reference internal" href="flow_matching.utils.manifolds.html"><span class="doc">flow_matching.utils.manifolds</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Forward Likelihoods &amp; Batched Exact Divergence</p></td>
+<td><p><a class="reference internal" href="generated/flow_matching.solver.ODESolver.html#flow_matching.solver.ODESolver.sample" title="flow_matching.solver.ODESolver.sample"><code class="xref py py-meth docutils literal notranslate"><span class="pre">sample()</span></code></a> (<code class="docutils literal notranslate"><span class="pre">log_p0</span></code>, <code class="docutils literal notranslate"><span class="pre">batched_divergence</span></code>, <code class="docutils literal notranslate"><span class="pre">allow_unused_x</span></code>)</p></td>
+<td><p><a class="reference internal" href="flow_matching.solver.html"><span class="doc">flow_matching.solver</span></a></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Minimal runnable tour of the new continuous training, coupling, guidance, SDE, and manifold primitives:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.loss</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConditionalFlowMatchingLoss</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">CondOTProbPath</span><span class="p">,</span> <span class="n">sample_ot_coupling</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">CondOTScheduler</span><span class="p">,</span>
+    <span class="n">logsnr_time_grid</span><span class="p">,</span>
+    <span class="n">sample_logit_normal</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">SDESolver</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">CFGModelWrapper</span><span class="p">,</span> <span class="n">ModelWrapper</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds</span><span class="w"> </span><span class="kn">import</span> <span class="n">PoincareBall</span><span class="p">,</span> <span class="n">ProductManifold</span><span class="p">,</span> <span class="n">SO3</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">CondVelocityNet</span><span class="p">(</span><span class="n">ModelWrapper</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">dim</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">dim</span> <span class="o">+</span> <span class="mi">2</span><span class="p">,</span> <span class="n">dim</span><span class="p">))</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">t_in</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="mi">1</span><span class="p">)</span> <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="n">y_in</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">x</span><span class="p">,</span> <span class="n">t_in</span><span class="p">,</span> <span class="n">y_in</span><span class="p">],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">))</span>
+
+
+<span class="c1"># 1. Minibatch OT coupling + logit-normal time sampling + Min-SNR weighted x_1 loss</span>
+<span class="n">path</span> <span class="o">=</span> <span class="n">CondOTProbPath</span><span class="p">()</span>
+<span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span> <span class="o">=</span> <span class="n">sample_ot_coupling</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">8</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">8</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span> <span class="o">+</span> <span class="mf">1.0</span><span class="p">,</span> <span class="n">reg</span><span class="o">=</span><span class="mf">0.05</span><span class="p">)</span>
+<span class="n">t</span> <span class="o">=</span> <span class="n">sample_logit_normal</span><span class="p">((</span><span class="mi">8</span><span class="p">,),</span> <span class="n">mean</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">std</span><span class="o">=</span><span class="mf">1.0</span><span class="p">)</span>
+<span class="n">sample</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
+<span class="n">cfm_loss</span> <span class="o">=</span> <span class="n">ConditionalFlowMatchingLoss</span><span class="p">(</span>
+    <span class="n">prediction_type</span><span class="o">=</span><span class="s2">"x_1"</span><span class="p">,</span> <span class="n">path</span><span class="o">=</span><span class="n">path</span><span class="p">,</span> <span class="n">loss_weight</span><span class="o">=</span><span class="s2">"min_snr"</span><span class="p">,</span> <span class="n">min_snr_gamma</span><span class="o">=</span><span class="mf">5.0</span>
+<span class="p">)</span>
+<span class="n">loss_val</span> <span class="o">=</span> <span class="n">cfm_loss</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">sample</span><span class="o">.</span><span class="n">x_1</span><span class="p">),</span> <span class="n">sample</span><span class="p">)</span>
+
+<span class="c1"># 2. Classifier-free guidance + SDE sampling on a log-SNR grid</span>
+<span class="n">base_net</span> <span class="o">=</span> <span class="n">CondVelocityNet</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">3</span><span class="p">)</span>
+<span class="n">cfg_net</span> <span class="o">=</span> <span class="n">CFGModelWrapper</span><span class="p">(</span>
+    <span class="n">base_net</span><span class="p">,</span> <span class="n">uncond_kwargs</span><span class="o">=</span><span class="p">{</span><span class="s2">"y"</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">)},</span> <span class="n">guidance_scale</span><span class="o">=</span><span class="mf">2.0</span>
+<span class="p">)</span>
+<span class="n">grid</span> <span class="o">=</span> <span class="n">logsnr_time_grid</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="n">scheduler</span><span class="o">=</span><span class="n">CondOTScheduler</span><span class="p">(),</span> <span class="n">include_endpoints</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="n">sde_solver</span> <span class="o">=</span> <span class="n">SDESolver</span><span class="p">(</span><span class="n">velocity_model</span><span class="o">=</span><span class="n">cfg_net</span><span class="p">,</span> <span class="n">scheduler</span><span class="o">=</span><span class="n">CondOTScheduler</span><span class="p">())</span>
+<span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
+    <span class="c1"># Note: OT-coupled models should pass an explicit score_model for nonzero diffusion.</span>
+    <span class="n">sde_out</span> <span class="o">=</span> <span class="n">sde_solver</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span>
+        <span class="n">x_init</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span>
+        <span class="n">step_size</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">time_grid</span><span class="o">=</span><span class="n">grid</span><span class="p">,</span>
+        <span class="n">diffusion_coeff</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">y</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span>
+    <span class="p">)</span>
+
+<span class="c1"># 3. Cartesian product of SO(3) rotations (9-D flattened 3x3) and PoincareBall(c=1.0)</span>
+<span class="n">prod</span> <span class="o">=</span> <span class="n">ProductManifold</span><span class="p">((</span><span class="n">SO3</span><span class="p">(),</span> <span class="mi">9</span><span class="p">),</span> <span class="p">(</span><span class="n">PoincareBall</span><span class="p">(</span><span class="n">c</span><span class="o">=</span><span class="mf">1.0</span><span class="p">),</span> <span class="mi">3</span><span class="p">))</span>
+<span class="n">p</span> <span class="o">=</span> <span class="n">prod</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="mf">0.2</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">12</span><span class="p">))</span>
+<span class="n">q</span> <span class="o">=</span> <span class="n">prod</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="mf">0.2</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">12</span><span class="p">))</span>
+<span class="n">dist</span> <span class="o">=</span> <span class="n">prod</span><span class="o">.</span><span class="n">dist</span><span class="p">(</span><span class="n">p</span><span class="p">,</span> <span class="n">q</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="breaking-and-behavior-changes">
+<h2>Breaking and Behavior Changes<a class="headerlink" href="#breaking-and-behavior-changes" title="Link to this heading">#</a></h2>
+<section id="unified-preserve-time-dtype-and-half-precision-solver-behavior">
+<h3>1. Unified <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype</span></code> and Half-Precision Solver Behavior<a class="headerlink" href="#unified-preserve-time-dtype-and-half-precision-solver-behavior" title="Link to this heading">#</a></h3>
+<p>All continuous solvers (<a class="reference internal" href="generated/flow_matching.solver.ODESolver.html#flow_matching.solver.ODESolver" title="flow_matching.solver.ODESolver"><code class="xref py py-class docutils literal notranslate"><span class="pre">ODESolver</span></code></a>, <a class="reference internal" href="generated/flow_matching.solver.SDESolver.html#flow_matching.solver.SDESolver" title="flow_matching.solver.SDESolver"><code class="xref py py-class docutils literal notranslate"><span class="pre">SDESolver</span></code></a>,
+and <a class="reference internal" href="generated/flow_matching.solver.RiemannianODESolver.html#flow_matching.solver.RiemannianODESolver" title="flow_matching.solver.RiemannianODESolver"><code class="xref py py-class docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code></a>) now share <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype:</span> <span class="pre">Optional[bool]</span> <span class="pre">=</span> <span class="pre">None</span></code>
+and accumulate <code class="docutils literal notranslate"><span class="pre">float16</span></code> / <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> states in <code class="docutils literal notranslate"><span class="pre">float32</span></code>. <code class="docutils literal notranslate"><span class="pre">ODESolver</span></code> and <code class="docutils literal notranslate"><span class="pre">SDESolver</span></code> cast
+returned samples back to <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code>; <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code> casts the final state back to
+<code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> only when <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code> returns <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> (returning the wider accumulated
+dtype if the model returns a wider/different floating dtype, even when <code class="docutils literal notranslate"><span class="pre">widen_model_input=False</span></code>, and
+returning the promoted snapshot dtype for <code class="docutils literal notranslate"><span class="pre">return_intermediates=True</span></code> whenever
+<code class="docutils literal notranslate"><span class="pre">t_discretization.dtype</span> <span class="pre">!=</span> <span class="pre">x_init.dtype</span></code> or the model widened).</p>
+<ul class="simple">
+<li><p>Default (<code class="docutils literal notranslate"><span class="pre">preserve_time_dtype=None</span></code>): passes <code class="docutils literal notranslate"><span class="pre">t</span></code> in the current model input dtype
+(<code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> / <code class="docutils literal notranslate"><span class="pre">x_1.dtype</span></code>, or <code class="docutils literal notranslate"><span class="pre">float32</span></code> once <code class="docutils literal notranslate"><span class="pre">widen_model_input=True</span></code> widens half <code class="docutils literal notranslate"><span class="pre">x</span></code>
+in plain <code class="docutils literal notranslate"><span class="pre">ODESolver.sample(...,</span> <span class="pre">log_p0=None)</span></code> and <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver.sample</span></code>; <code class="docutils literal notranslate"><span class="pre">t</span></code> stays <code class="docutils literal notranslate"><span class="pre">float32</span></code> when
+a <code class="docutils literal notranslate"><span class="pre">float64</span></code>-returning model widens <code class="docutils literal notranslate"><span class="pre">x</span></code> to <code class="docutils literal notranslate"><span class="pre">float64</span></code>). For half-precision <code class="docutils literal notranslate"><span class="pre">x_init</span></code>, <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code>
+passed <code class="docutils literal notranslate"><span class="pre">float32</span></code> <code class="docutils literal notranslate"><span class="pre">t</span></code> in <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> and now passes <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> <code class="docutils literal notranslate"><span class="pre">t</span></code> by default; pass
+<code class="docutils literal notranslate"><span class="pre">preserve_time_dtype=True</span></code> to keep <code class="docutils literal notranslate"><span class="pre">float32</span></code> stage times.</p></li>
+<li><p>When to pass <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype=True</span></code>: half precision can round interior stage times near
+endpoints (for example <code class="docutils literal notranslate"><span class="pre">bfloat16(0.999)</span> <span class="pre">==</span> <span class="pre">1.0</span></code>, causing <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">/</span> <span class="pre">(1</span> <span class="pre">-</span> <span class="pre">t)</span></code> singularities) and can
+truncate or overflow gradients with respect to <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> (or <code class="docutils literal notranslate"><span class="pre">step_size</span></code> in <code class="docutils literal notranslate"><span class="pre">ODESolver</span></code>;
+<code class="docutils literal notranslate"><span class="pre">SDESolver</span></code> and <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code> detach tensor <code class="docutils literal notranslate"><span class="pre">step_size</span></code> before planning). Pass
+<code class="docutils literal notranslate"><span class="pre">preserve_time_dtype=True</span></code> whenever your model needs <code class="docutils literal notranslate"><span class="pre">float32</span></code>/<code class="docutils literal notranslate"><span class="pre">float64</span></code> stage times or
+differentiable time grids.</p></li>
+<li><p>When to pass <code class="docutils literal notranslate"><span class="pre">widen_model_input=False</span></code>: if a half-precision model (such as <code class="docutils literal notranslate"><span class="pre">nn.Linear(...).half()</span></code>)
+returns <code class="docutils literal notranslate"><span class="pre">float32</span></code> (for example, to avoid overflow in a steep <code class="docutils literal notranslate"><span class="pre">ScheduleTransformedModel</span></code>) yet requires
+half-precision <code class="docutils literal notranslate"><span class="pre">x</span></code> inputs on subsequent steps, pass <code class="docutils literal notranslate"><span class="pre">widen_model_input=False</span></code> on plain
+<code class="docutils literal notranslate"><span class="pre">ODESolver.sample</span></code> or <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver.sample</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ODESolver.compute_likelihood</span></code> with half-precision <code class="docutils literal notranslate"><span class="pre">x_1</span></code>: in <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code>, half-precision <code class="docutils literal notranslate"><span class="pre">x_1</span></code>
+was converted to <code class="docutils literal notranslate"><span class="pre">float32</span></code> before calling <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code> and returned <code class="docutils literal notranslate"><span class="pre">float32</span></code> <code class="docutils literal notranslate"><span class="pre">x_0</span></code>.
+Now <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code> receives <code class="docutils literal notranslate"><span class="pre">x_1.dtype</span></code> states (and <code class="docutils literal notranslate"><span class="pre">x_1.dtype</span></code> <code class="docutils literal notranslate"><span class="pre">t</span></code> under default
+<code class="docutils literal notranslate"><span class="pre">preserve_time_dtype=None</span></code>), <code class="docutils literal notranslate"><span class="pre">log_det</span></code> accumulates in <code class="docutils literal notranslate"><span class="pre">float32</span></code>, and the returned <code class="docutils literal notranslate"><span class="pre">x_0</span></code>
+matches <code class="docutils literal notranslate"><span class="pre">x_1.dtype</span></code> while <code class="docutils literal notranslate"><span class="pre">log_likelihood</span></code> follows native promotion of <code class="docutils literal notranslate"><span class="pre">log_det</span></code> with <code class="docutils literal notranslate"><span class="pre">log_p0</span></code>
+(<code class="docutils literal notranslate"><span class="pre">float32</span></code> for half/<code class="docutils literal notranslate"><span class="pre">float32</span></code> <code class="docutils literal notranslate"><span class="pre">log_p0</span></code>, <code class="docutils literal notranslate"><span class="pre">float64</span></code> when <code class="docutils literal notranslate"><span class="pre">log_p0</span></code> returns <code class="docutils literal notranslate"><span class="pre">float64</span></code>). To
+reproduce <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> behavior with a <code class="docutils literal notranslate"><span class="pre">float32</span></code>-weight model, cast <code class="docutils literal notranslate"><span class="pre">x_1</span></code> explicitly:</p></li>
+</ul>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">ODESolver</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">FP32Velocity</span><span class="p">(</span><span class="n">ModelWrapper</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">))</span>  <span class="c1"># float32 weights</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">**</span><span class="n">extras</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">log_p0</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+    <span class="k">return</span> <span class="o">-</span><span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">square</span><span class="p">()</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span> <span class="o">+</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span><span class="p">))</span>
+
+
+<span class="n">solver</span> <span class="o">=</span> <span class="n">ODESolver</span><span class="p">(</span><span class="n">FP32Velocity</span><span class="p">())</span>
+<span class="n">x_1_half</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">)</span>
+
+<span class="c1"># Migration for float32-weight models receiving float16/bfloat16 x_1:</span>
+<span class="n">x_0_fp32</span><span class="p">,</span> <span class="n">log_lik</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">compute_likelihood</span><span class="p">(</span>
+    <span class="n">x_1</span><span class="o">=</span><span class="n">x_1_half</span><span class="o">.</span><span class="n">float</span><span class="p">(),</span> <span class="n">log_p0</span><span class="o">=</span><span class="n">log_p0</span><span class="p">,</span> <span class="n">step_size</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">method</span><span class="o">=</span><span class="s2">"euler"</span>
+<span class="p">)</span>
+<span class="k">assert</span> <span class="n">x_0_fp32</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span> <span class="ow">and</span> <span class="n">log_lik</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><strong>Consumed solver kwargs:</strong> <code class="docutils literal notranslate"><span class="pre">batched_divergence</span></code>, <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype</span></code>, and <code class="docutils literal notranslate"><span class="pre">widen_model_input</span></code>
+are now consumed by the solvers instead of forwarded in <code class="docutils literal notranslate"><span class="pre">**model_extras</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code> integer <code class="docutils literal notranslate"><span class="pre">x_init</span></code>: integer <code class="docutils literal notranslate"><span class="pre">x_init</span></code> is now promoted to at least <code class="docutils literal notranslate"><span class="pre">float32</span></code>
+for both <code class="docutils literal notranslate"><span class="pre">projx=True</span></code> and <code class="docutils literal notranslate"><span class="pre">projx=False</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ODESolver</span></code> <code class="docutils literal notranslate"><span class="pre">float64</span></code> grids &amp; <code class="docutils literal notranslate"><span class="pre">explicit_adams</span></code>: <code class="docutils literal notranslate"><span class="pre">float64</span></code> states automatically promote
+<code class="docutils literal notranslate"><span class="pre">time_grid</span></code> to <code class="docutils literal notranslate"><span class="pre">float64</span></code>. Explicit fixed-step methods (<code class="docutils literal notranslate"><span class="pre">euler</span></code>, <code class="docutils literal notranslate"><span class="pre">midpoint</span></code>, <code class="docutils literal notranslate"><span class="pre">rk4</span></code>, <code class="docutils literal notranslate"><span class="pre">heun2</span></code>,
+<code class="docutils literal notranslate"><span class="pre">heun3</span></code>, <code class="docutils literal notranslate"><span class="pre">explicit_adams</span></code>) ignore <code class="docutils literal notranslate"><span class="pre">atol</span></code>/<code class="docutils literal notranslate"><span class="pre">rtol</span></code>, while adaptive methods, <code class="docutils literal notranslate"><span class="pre">implicit_adams</span></code>,
+<code class="docutils literal notranslate"><span class="pre">fixed_adams</span></code>, and <code class="docutils literal notranslate"><span class="pre">method=None</span></code> validate them strictly. <code class="docutils literal notranslate"><span class="pre">explicit_adams</span></code> caps <code class="docutils literal notranslate"><span class="pre">max_order=5</span></code>
+for stability on uniform grids (see <a class="reference internal" href="numerics_and_dtypes.html"><span class="doc">Numerics, Precision &amp; Compile Guarantees</span></a> for the Adams uniform-step caveat).</p></li>
+</ul>
+</section>
+<section id="affineprobpath-column-t-alignment-and-mixed-rank-broadcasting">
+<h3>2. <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> Column-<code class="docutils literal notranslate"><span class="pre">t</span></code> Alignment and Mixed-Rank Broadcasting<a class="headerlink" href="#affineprobpath-column-t-alignment-and-mixed-rank-broadcasting" title="Link to this heading">#</a></h3>
+<p>In <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code>, passing a 2-D column time tensor <code class="docutils literal notranslate"><span class="pre">t</span></code> of shape <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">1)</span></code> together with 1-D operands
+of shape <code class="docutils literal notranslate"><span class="pre">(B,)</span></code> cross-broadcast to <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">B)</span></code>. <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> conversions now treat trailing
+singleton axes on <code class="docutils literal notranslate"><span class="pre">t</span></code> as per-sample times when <code class="docutils literal notranslate"><span class="pre">t.shape[0]</span></code> matches <code class="docutils literal notranslate"><span class="pre">target_shape[0]</span></code> or <code class="docutils literal notranslate"><span class="pre">1</span></code>:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">velocity_to_target(v</span> <span class="pre">(B,),</span> <span class="pre">x_t</span> <span class="pre">(B,),</span> <span class="pre">t</span> <span class="pre">(B,</span> <span class="pre">1))</span></code> now returns shape <code class="docutils literal notranslate"><span class="pre">(B,)</span></code> (was <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">B)</span></code>).</p></li>
+<li><p>Shared vectors with <code class="docutils literal notranslate"><span class="pre">D</span> <span class="pre">!=</span> <span class="pre">B</span></code> (<code class="docutils literal notranslate"><span class="pre">v</span> <span class="pre">(D,)</span></code>, <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">(B,</span> <span class="pre">1)</span></code>) still broadcast to <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">D)</span></code>. If <code class="docutils literal notranslate"><span class="pre">D</span> <span class="pre">==</span> <span class="pre">B</span></code>
+and you intend a shared vector rather than per-sample scalars, insert the leading singleton explicitly:
+<code class="docutils literal notranslate"><span class="pre">v[None]</span></code> of shape <code class="docutils literal notranslate"><span class="pre">(1,</span> <span class="pre">D)</span></code>.</p></li>
+<li><p>Ambiguous mixed-rank operand pairs with non-scalar <code class="docutils literal notranslate"><span class="pre">t</span></code> and non-singleton trailing axes on <code class="docutils literal notranslate"><span class="pre">t</span></code>
+beyond the operand rank (for rank <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">1</span></code> operands) now raise <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">AffineProbPath.scheduler</span></code> is now a property backed by <code class="docutils literal notranslate"><span class="pre">_scheduler</span></code> whose setter re-derives
+closed-form fast paths (pickles storing <code class="docutils literal notranslate"><span class="pre">scheduler</span></code> still load).</p></li>
+</ul>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">CondOTProbPath</span>
+
+<span class="n">path</span> <span class="o">=</span> <span class="n">CondOTProbPath</span><span class="p">()</span>
+<span class="n">t_col</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="mi">4</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span> <span class="mf">0.5</span><span class="p">)</span>
+
+<span class="c1"># Per-sample 1-D operands with column t -&gt; (4,)</span>
+<span class="n">out_per_sample</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">velocity_to_target</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">4</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="mi">4</span><span class="p">),</span> <span class="n">t_col</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">out_per_sample</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="p">(</span><span class="mi">4</span><span class="p">,)</span>
+
+<span class="c1"># Shared vector when D == B -&gt; pass explicit leading singleton (1, 4) -&gt; (4, 4)</span>
+<span class="n">out_shared</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">velocity_to_target</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">4</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">4</span><span class="p">),</span> <span class="n">t_col</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">out_shared</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">4</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="mixturepathgeneralizedkl-return-dtype-and-validation">
+<h3>3. <code class="docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code> Return Dtype and Validation<a class="headerlink" href="#mixturepathgeneralizedkl-return-dtype-and-validation" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><strong>Return dtype:</strong> <a class="reference internal" href="generated/flow_matching.loss.MixturePathGeneralizedKL.html#flow_matching.loss.MixturePathGeneralizedKL" title="flow_matching.loss.MixturePathGeneralizedKL"><code class="xref py py-class docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code></a> now always accumulates and
+returns at least <code class="docutils literal notranslate"><span class="pre">float32</span></code> across all reductions (<code class="docutils literal notranslate"><span class="pre">&quot;mean&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;sum&quot;</span></code>, and <code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code>), preventing
+<code class="docutils literal notranslate"><span class="pre">float16</span></code> / <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> overflow (<code class="docutils literal notranslate"><span class="pre">float64</span></code> logits or <code class="docutils literal notranslate"><span class="pre">float64</span></code> <code class="docutils literal notranslate"><span class="pre">t</span></code> return <code class="docutils literal notranslate"><span class="pre">float64</span></code>;
+gradients keep input dtypes). <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> already returned <code class="docutils literal notranslate"><span class="pre">float32</span></code> for half logits with <code class="docutils literal notranslate"><span class="pre">float32</span></code> <code class="docutils literal notranslate"><span class="pre">t</span></code>;
+code that asserted <code class="docutils literal notranslate"><span class="pre">loss.dtype</span> <span class="pre">==</span> <span class="pre">torch.float16</span></code> or <code class="docutils literal notranslate"><span class="pre">torch.bfloat16</span></code> (half <code class="docutils literal notranslate"><span class="pre">t</span></code>) should expect <code class="docutils literal notranslate"><span class="pre">torch.float32</span></code>.</p></li>
+<li><p><strong>Strict validation:</strong> 0-D <code class="docutils literal notranslate"><span class="pre">x_1</span></code>, <code class="docutils literal notranslate"><span class="pre">logits.ndim</span> <span class="pre">&lt;</span> <span class="pre">2</span></code>, empty vocabulary, mismatched shapes, or
+<code class="docutils literal notranslate"><span class="pre">t</span></code> with shape outside <code class="docutils literal notranslate"><span class="pre">(B,)</span></code>, <code class="docutils literal notranslate"><span class="pre">(1,)</span></code>, or <code class="docutils literal notranslate"><span class="pre">()</span></code> raise <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>; <code class="docutils literal notranslate"><span class="pre">bool</span></code> or <code class="docutils literal notranslate"><span class="pre">complex</span></code>
+<code class="docutils literal notranslate"><span class="pre">t</span></code> (or non-integer token dtypes / non-floating <code class="docutils literal notranslate"><span class="pre">logits</span></code>) raise <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> (real integer and
+floating <code class="docutils literal notranslate"><span class="pre">t</span></code> of shapes <code class="docutils literal notranslate"><span class="pre">()</span></code>, <code class="docutils literal notranslate"><span class="pre">(1,)</span></code>, or <code class="docutils literal notranslate"><span class="pre">(B,)</span></code> are accepted).</p></li>
+</ul>
+</section>
+<section id="discrete-path-mixturediscreteeulersolver-changes">
+<h3>4. Discrete Path &amp; <code class="docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code> Changes<a class="headerlink" href="#discrete-path-mixturediscreteeulersolver-changes" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">MixtureDiscreteProbPath.sample</span></code>: draws <code class="docutils literal notranslate"><span class="pre">u</span> <span class="pre">&lt;</span> <span class="pre">alpha_t</span></code> in <code class="docutils literal notranslate"><span class="pre">float64</span></code> off MPS (<code class="docutils literal notranslate"><span class="pre">float32</span></code> on
+MPS) selecting <code class="docutils literal notranslate"><span class="pre">x_1</span></code> (instead of <code class="docutils literal notranslate"><span class="pre">u</span> <span class="pre">&lt;</span> <span class="pre">sigma_t</span></code> selecting <code class="docutils literal notranslate"><span class="pre">x_0</span></code>), changing fixed-seed samples
+relative to <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> across all <code class="docutils literal notranslate"><span class="pre">t</span></code> dtypes, fixing the sampled target distribution where <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">-</span> <span class="pre">t</span></code>
+previously rounded to <code class="docutils literal notranslate"><span class="pre">1</span></code> (for example <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">=</span> <span class="pre">2**-9</span></code>), and changing target probabilities
+for custom schedulers where <code class="docutils literal notranslate"><span class="pre">sigma_t</span> <span class="pre">!=</span> <span class="pre">1</span> <span class="pre">-</span> <span class="pre">alpha_t</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver.sample</span></code>:</p>
+<ul>
+<li><p>At <code class="docutils literal notranslate"><span class="pre">k_t</span> <span class="pre">==</span> <span class="pre">0</span></code> with <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>, replaced the singular step with the per-coordinate entrance
+marginal <code class="docutils literal notranslate"><span class="pre">(1</span> <span class="pre">-</span> <span class="pre">k_next)</span> <span class="pre">*</span> <span class="pre">p0</span> <span class="pre">+</span> <span class="pre">k_next</span> <span class="pre">*</span> <span class="pre">p_{1|0}</span></code>.</p></li>
+<li><p>For <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">==</span> <span class="pre">0</span></code>, draws uniforms and jump probabilities in <code class="docutils literal notranslate"><span class="pre">float64</span></code> off MPS (<code class="docutils literal notranslate"><span class="pre">float32</span></code> on
+MPS), changing fixed-seed samples relative to <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code>.</p></li>
+<li><p>When <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>, normalizes <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> once per <code class="docutils literal notranslate"><span class="pre">sample()</span></code> in <code class="docutils literal notranslate"><span class="pre">float64</span></code>
+whenever <code class="docutils literal notranslate"><span class="pre">|sum</span> <span class="pre">-</span> <span class="pre">1|</span> <span class="pre">&gt;</span> <span class="pre">2**-10</span></code> (sums within <code class="docutils literal notranslate"><span class="pre">2**-10</span></code> of <code class="docutils literal notranslate"><span class="pre">1</span></code> stay unchanged for sampling
+compatibility, and the registered <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> buffer retains the weights as passed in
+<code class="docutils literal notranslate"><span class="pre">state_dict()</span></code>). Thus <code class="docutils literal notranslate"><span class="pre">div_free</span></code> rates no longer depend on the scale of unnormalized weights
+outside <code class="docutils literal notranslate"><span class="pre">2**-10</span></code> (Euler discretization error still applies).</p></li>
+<li><p>Enforces strict <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> / <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> validation on <code class="docutils literal notranslate"><span class="pre">vocabulary_size</span></code>, <code class="docutils literal notranslate"><span class="pre">x_init</span></code>,
+<code class="docutils literal notranslate"><span class="pre">time_grid</span></code> within <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1]</span></code>, standard floating-point <code class="docutils literal notranslate"><span class="pre">dtype_categorical</span></code> (<code class="docutils literal notranslate"><span class="pre">None</span></code> raises
+<code class="docutils literal notranslate"><span class="pre">TypeError</span></code>), <code class="docutils literal notranslate"><span class="pre">step_size</span></code>, <code class="docutils literal notranslate"><span class="pre">div_free</span></code>, and <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> (note: omitting
+<code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> when <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> and passing a <code class="docutils literal notranslate"><span class="pre">step_size</span></code> greater than or equal
+to the <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> span still raise <code class="docutils literal notranslate"><span class="pre">AssertionError</span></code>).</p></li>
+<li><p>Registers an <code class="docutils literal notranslate"><span class="pre">nn.Module</span></code> <code class="docutils literal notranslate"><span class="pre">path.scheduler</span></code> as <code class="docutils literal notranslate"><span class="pre">_path_scheduler</span></code> (legacy <code class="docutils literal notranslate"><span class="pre">state_dict</span></code> checkpoints
+still load cleanly via <code class="docutils literal notranslate"><span class="pre">_version</span> <span class="pre">=</span> <span class="pre">2</span></code>).</p></li>
+</ul>
+</li>
+</ul>
+</section>
+<section id="schedulers-scheduletransformedmodel-and-conditionalflowmatchingloss">
+<h3>5. Schedulers, <code class="docutils literal notranslate"><span class="pre">ScheduleTransformedModel</span></code>, and <code class="docutils literal notranslate"><span class="pre">ConditionalFlowMatchingLoss</span></code><a class="headerlink" href="#schedulers-scheduletransformedmodel-and-conditionalflowmatchingloss" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">VPScheduler</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code> validation: <code class="docutils literal notranslate"><span class="pre">VPScheduler</span></code> rejects <code class="docutils literal notranslate"><span class="pre">bool</span></code>/0-D
+tensors (<code class="docutils literal notranslate"><span class="pre">TypeError</span></code>) and negative, non-finite, or both-zero betas (<code class="docutils literal notranslate"><span class="pre">ValueError</span></code>);
+<code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code> rejects <code class="docutils literal notranslate"><span class="pre">bool</span></code>, non-<code class="docutils literal notranslate"><span class="pre">int</span></code>/<code class="docutils literal notranslate"><span class="pre">float</span></code> <code class="docutils literal notranslate"><span class="pre">n</span></code>, and non-positive or
+non-finite <code class="docutils literal notranslate"><span class="pre">n</span></code> (raising an exception subclassing both <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> and <code class="docutils literal notranslate"><span class="pre">AssertionError</span></code>).</p></li>
+<li><p><strong>Precision upgrades:</strong> <code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code> evaluates half-precision <code class="docutils literal notranslate"><span class="pre">t</span></code> (<code class="docutils literal notranslate"><span class="pre">n</span> <span class="pre">!=</span> <span class="pre">1</span></code>) in
+<code class="docutils literal notranslate"><span class="pre">float32</span></code> (powers <code class="docutils literal notranslate"><span class="pre">&lt;</span> <span class="pre">1</span></code> in <code class="docutils literal notranslate"><span class="pre">float64</span></code> off MPS), evaluates every half-precision <code class="docutils literal notranslate"><span class="pre">kappa_inverse</span></code> in
+<code class="docutils literal notranslate"><span class="pre">float64</span></code> off MPS, and fixes declining-VP derivative cancellation near <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">=</span> <span class="pre">0</span></code>. Integer <code class="docutils literal notranslate"><span class="pre">uint8</span></code>
+times (and all integer times on <code class="docutils literal notranslate"><span class="pre">VPScheduler</span></code>) cast to the default floating dtype.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ScheduleTransformedModel</span></code>: passes floating/complex <code class="docutils literal notranslate"><span class="pre">x</span></code> to the wrapped model in <code class="docutils literal notranslate"><span class="pre">x.dtype</span></code>
+(not promoted with <code class="docutils literal notranslate"><span class="pre">r.dtype</span></code>); 0-D <code class="docutils literal notranslate"><span class="pre">r</span></code> promotes output with <code class="docutils literal notranslate"><span class="pre">(x.dtype,</span> <span class="pre">u_t.dtype)</span></code>, whereas
+batched <code class="docutils literal notranslate"><span class="pre">r</span></code> (<code class="docutils literal notranslate"><span class="pre">r.ndim</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>) promotes output with <code class="docutils literal notranslate"><span class="pre">r.dtype</span></code>. Indeterminate <code class="docutils literal notranslate"><span class="pre">0</span> <span class="pre">/</span> <span class="pre">0</span></code> endpoints of
+custom schedulers remain <code class="docutils literal notranslate"><span class="pre">NaN</span></code> (start at a small <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> or use a built-in scheduler).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ConditionalFlowMatchingLoss</span></code> checkpoints (pre-release builds only; the loss is new since <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code>):
+an <code class="docutils literal notranslate"><span class="pre">nn.Module</span></code> <code class="docutils literal notranslate"><span class="pre">path.scheduler</span></code> is registered as submodule <code class="docutils literal notranslate"><span class="pre">_scheduler_module</span></code>; loading an older loss
+<code class="docutils literal notranslate"><span class="pre">state_dict</span></code> without it requires <code class="docutils literal notranslate"><span class="pre">strict=False</span></code>.</p></li>
+</ul>
+</section>
+<section id="manifolds-expand-tensor-like-and-solver-abc">
+<h3>6. Manifolds, <code class="docutils literal notranslate"><span class="pre">expand_tensor_like</span></code>, and <code class="docutils literal notranslate"><span class="pre">Solver</span></code> ABC<a class="headerlink" href="#manifolds-expand-tensor-like-and-solver-abc" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">expand_tensor_like</span></code>: returns a zero-copy broadcast view when autograd is disabled and not
+JIT-tracing (in-place writes to <code class="docutils literal notranslate"><span class="pre">input_tensor</span></code> now affect the view under <code class="docutils literal notranslate"><span class="pre">torch.no_grad()</span></code> /
+<code class="docutils literal notranslate"><span class="pre">torch.inference_mode()</span></code>); raises <code class="docutils literal notranslate"><span class="pre">AssertionError</span></code> for 0-D <code class="docutils literal notranslate"><span class="pre">expand_to</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Solver.sample</span></code> ABC: signature is now <code class="docutils literal notranslate"><span class="pre">(x_init,</span> <span class="pre">step_size,</span> <span class="pre">*args,</span> <span class="pre">**kwargs)</span></code>; with <code class="docutils literal notranslate"><span class="pre">py.typed</span></code>,
+static type checkers validate custom <code class="docutils literal notranslate"><span class="pre">Solver</span></code> subclasses against this signature.</p></li>
+<li><p><strong>Manifolds:</strong> <code class="docutils literal notranslate"><span class="pre">FlatTorus.projx</span></code> and <code class="docutils literal notranslate"><span class="pre">expmap</span></code> wrap strictly into half-open <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">2</span> <span class="pre">*</span> <span class="pre">pi)</span></code>;
+<code class="docutils literal notranslate"><span class="pre">Sphere.projx</span></code> promotes integer inputs and rejects complex inputs (<code class="docutils literal notranslate"><span class="pre">TypeError</span></code>);
+<code class="docutils literal notranslate"><span class="pre">Euclidean.logmap</span></code> returns exact <code class="docutils literal notranslate"><span class="pre">int64</span></code> /
+<code class="docutils literal notranslate"><span class="pre">float64</span></code> for integers and rejects complex tensors (<code class="docutils literal notranslate"><span class="pre">TypeError</span></code>).</p></li>
+</ul>
+</section>
+<section id="examples-breaking-defaults">
+<h3>7. Examples Breaking Defaults<a class="headerlink" href="#examples-breaking-defaults" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">examples/text/configs/config.yaml</span></code>: disables Weights &amp; Biases by default
+(<code class="docutils literal notranslate"><span class="pre">logging.enable_wandb:</span> <span class="pre">False</span></code>, <code class="docutils literal notranslate"><span class="pre">logging.entity:</span> <span class="pre">null</span></code>; was <code class="docutils literal notranslate"><span class="pre">True</span></code> / <code class="docutils literal notranslate"><span class="pre">flows</span></code>). Pass
+<code class="docutils literal notranslate"><span class="pre">logging.enable_wandb=True</span> <span class="pre">logging.entity=&lt;your-entity&gt;</span></code> to enable W&amp;B logging.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">examples/text/</span></code> optimizer: <code class="docutils literal notranslate"><span class="pre">cfg.optim.optimizer</span></code> now requires the exact string <code class="docutils literal notranslate"><span class="pre">&quot;AdamW&quot;</span></code>
+(<code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> ignored it and always used AdamW); relaunch a saved run with another value (such as <code class="docutils literal notranslate"><span class="pre">adamw</span></code>)
+with <code class="docutils literal notranslate"><span class="pre">optim.optimizer=AdamW</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">examples/text/</span></code> time scaling: <code class="docutils literal notranslate"><span class="pre">configs/config.yaml</span></code> now sets <code class="docutils literal notranslate"><span class="pre">model.time_factor:</span> <span class="pre">1000.0</span></code> for new runs
+(<code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> used unscaled <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1]</span></code> times). Resuming or evaluating a <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> run with the example scripts
+reads its saved config, which has no <code class="docutils literal notranslate"><span class="pre">time_factor</span></code> entry (so <code class="docutils literal notranslate"><span class="pre">1.0</span></code>), and the weights load strictly as
+before; do not pass <code class="docutils literal notranslate"><span class="pre">model.time_factor</span></code> on resume (<code class="docutils literal notranslate"><span class="pre">run_train.py</span></code> rejects <code class="docutils literal notranslate"><span class="pre">model.*</span></code> overrides other
+than <code class="docutils literal notranslate"><span class="pre">model.compile</span></code>). Only a model built with <code class="docutils literal notranslate"><span class="pre">time_factor</span> <span class="pre">!=</span> <span class="pre">1.0</span></code> (such as the new default <code class="docutils literal notranslate"><span class="pre">1000.0</span></code>)
+cannot strictly load a <code class="docutils literal notranslate"><span class="pre">1.0.10</span></code> checkpoint (<code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code> for the missing <code class="docutils literal notranslate"><span class="pre">_time_factor</span></code> entry);
+build such a model with <code class="docutils literal notranslate"><span class="pre">time_factor=1.0</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">examples/image/</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">examples/text/</span></code> <code class="docutils literal notranslate"><span class="pre">time_factor</span></code>: mismatched <code class="docutils literal notranslate"><span class="pre">_time_factor</span></code> buffers in
+checkpoints raise <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> (even with <code class="docutils literal notranslate"><span class="pre">strict=False</span></code>).</p></li>
+</ul>
+</section>
+</section>
+<section id="performance-and-memory-trade-offs-vs-1-0-10">
+<h2>Performance and Memory Trade-Offs vs. 1.0.10<a class="headerlink" href="#performance-and-memory-trade-offs-vs-1-0-10" title="Link to this heading">#</a></h2>
+<p>Hardening boundary numerics and eliminating silent overflows introduced measured trade-offs on some
+paths alongside major memory reductions on others. See <a class="reference internal" href="numerics_and_dtypes.html"><span class="doc">Numerics, Precision &amp; Compile Guarantees</span></a> for the full paired
+benchmark summary and tuning tips.</p>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+                <footer class="prev-next-footer d-print-none">
+                  
+<div class="prev-next-area">
+    <a class="left-prev"
+       href="numerics_and_dtypes.html"
+       title="previous page">
+      <i class="fa-solid fa-angle-left"></i>
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">previous</p>
+        <p class="prev-next-title">Numerics, Precision &amp; Compile Guarantees</p>
+      </div>
+    </a>
+    <a class="right-next"
+       href="modules.html"
+       title="next page">
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">next</p>
+        <p class="prev-next-title">API Reference</p>
+      </div>
+      <i class="fa-solid fa-angle-right"></i>
+    </a>
+</div>
+                </footer>
+              
+            </div>
+            
+            
+              
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#prerequisites-packaging">Prerequisites &amp; Packaging</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-s-new">What’s New</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#breaking-and-behavior-changes">Breaking and Behavior Changes</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#unified-preserve-time-dtype-and-half-precision-solver-behavior">1. Unified <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype</span></code> and Half-Precision Solver Behavior</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#affineprobpath-column-t-alignment-and-mixed-rank-broadcasting">2. <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> Column-<code class="docutils literal notranslate"><span class="pre">t</span></code> Alignment and Mixed-Rank Broadcasting</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mixturepathgeneralizedkl-return-dtype-and-validation">3. <code class="docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code> Return Dtype and Validation</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#discrete-path-mixturediscreteeulersolver-changes">4. Discrete Path &amp; <code class="docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code> Changes</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#schedulers-scheduletransformedmodel-and-conditionalflowmatchingloss">5. Schedulers, <code class="docutils literal notranslate"><span class="pre">ScheduleTransformedModel</span></code>, and <code class="docutils literal notranslate"><span class="pre">ConditionalFlowMatchingLoss</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#manifolds-expand-tensor-like-and-solver-abc">6. Manifolds, <code class="docutils literal notranslate"><span class="pre">expand_tensor_like</span></code>, and <code class="docutils literal notranslate"><span class="pre">Solver</span></code> ABC</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#examples-breaking-defaults">7. Examples Breaking Defaults</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#performance-and-memory-trade-offs-vs-1-0-10">Performance and Memory Trade-Offs vs. 1.0.10</a></li>
+</ul>
+  </nav></div>
+
+  <div class="sidebar-secondary-item">
+
+  <div class="tocsection sourcelink">
+    <a href="_sources/migration_v2.rst.txt">
+      <i class="fa-solid fa-file-lines"></i> Show Source
+    </a>
+  </div>
+</div>
+
+</div></div>
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5"></script>
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+
+  <p class="copyright">
+    
+      © Copyright 2024-2026 Meta Platforms, Inc..
+      <br/>
+    
+  </p>
+</div>
+      
+        <div class="footer-item">
+
+  <p class="sphinx-version">
+    Created using <a href="https://www.sphinx-doc.org/">Sphinx</a> 8.1.3.
+    <br/>
+  </p>
+</div>
+      
+    </div>
+  
+  
+  
+    <div class="footer-items__end">
+      
+        <div class="footer-item">
+<p class="theme-version">
+  <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.19.0.
+</p></div>
+      
+    </div>
+  
+</div>
+
+  </footer>
+  </body>
+</html>

@@ -7,7 +7,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>flow_matching.utils.manifolds.utils &#8212; Flow Matching  documentation</title>
+    <title>flow_matching.utils.manifolds.utils &#8212; Flow Matching 1.0.10 documentation</title>
   
   
   
@@ -31,7 +31,7 @@
 
     <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../../_static/css/custom.css?v=a47e71e3" />
-    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" />
+    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" />
     <link rel="stylesheet" type="text/css" href="../../../../_static/katex-math.css?v=05624691" />
   
   <!-- So that users can add custom icons -->
@@ -40,7 +40,7 @@
   <link rel="preload" as="script" href="../../../../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
 <link rel="preload" as="script" href="../../../../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
 
-    <script src="../../../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../../../_static/documentation_options.js?v=377e76b0"></script>
     <script src="../../../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../../_static/katex.min.js?v=5cc8ed51"></script>
@@ -53,7 +53,7 @@
     <link rel="search" title="Search" href="../../../../search.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="" />
+  <meta name="docsearch:version" content="1.0.10" />
   
     
     <script src="../../../../_static/searchtools.js"></script>
@@ -121,7 +121,7 @@
   
   
   
-    <p class="title logo__title">Flow Matching  documentation</p>
+    <p class="title logo__title">Flow Matching 1.0.10 documentation</p>
   
 </a></div>
     
@@ -143,6 +143,20 @@
 
 
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../../modules.html">
     API Reference
   </a>
@@ -155,20 +169,30 @@
   </a>
 </li>
 
-
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../../../../notebooks.html">
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../../../../notebooks.html">
     Notebooks
   </a>
 </li>
 
 
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="../../../../references.html">
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="../../../../references.html">
     References
   </a>
 </li>
 
+                </ul>
+            </li>
+            
   </ul>
 </nav></div>
       
@@ -250,6 +274,20 @@
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../../user_guide.html">
     User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../../numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../../migration_v2.html">
+    Migration Guide (v1.x to v2.0)
   </a>
 </li>
 
@@ -383,6 +421,7 @@
     <span class="n">_can_cpu_data_branch</span><span class="p">,</span>
     <span class="n">_euclidean_half_disp</span><span class="p">,</span>
     <span class="n">_euclidean_interp</span><span class="p">,</span>
+    <span class="n">_is_compiling</span><span class="p">,</span>
     <span class="n">_promoted_float_dtype</span><span class="p">,</span>
     <span class="n">_promoted_geodesic_dtype</span><span class="p">,</span>
     <span class="n">Euclidean</span><span class="p">,</span>
@@ -478,6 +517,8 @@
 
 <span class="sd">        Args:</span>
 <span class="sd">            t (Tensor): 0-D scalar or 1-D tensor of times at which to compute points of the geodesic.</span>
+<span class="sd">                A 0-D CPU ``t`` is moved to the device of non-CPU endpoints; a 1-D ``t``</span>
+<span class="sd">                must already be on the endpoint device.</span>
 
 <span class="sd">        Raises:</span>
 <span class="sd">            TypeError: If ``t`` has a complex dtype.</span>
@@ -494,11 +535,29 @@
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"t must be a 0-D scalar or 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="k">if</span> <span class="p">(</span>
+        <span class="n">euclidean_closed_form</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">is_plain_euclidean</span>
             <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">Euclidean</span><span class="p">)</span>
             <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_has_default_expmap_logmap</span><span class="p">()</span>
+        <span class="p">)</span>
+        <span class="c1"># Move a 0-D CPU scalar time to non-CPU endpoints (the einsum path needs it);</span>
+        <span class="c1"># the Euclidean closed form takes a plain 0-D CPU t as a CPU scalar and moves</span>
+        <span class="c1"># only functorch-wrapped times (vmap, jacfwd). Non-scalar device mismatches</span>
+        <span class="c1"># continue to raise RuntimeError.</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span>
+            <span class="ow">and</span> <span class="n">t</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span>
+            <span class="ow">and</span> <span class="n">start_point</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">!=</span> <span class="s2">"cpu"</span>
+            <span class="ow">and</span> <span class="p">(</span>
+                <span class="ow">not</span> <span class="n">euclidean_closed_form</span>
+                <span class="ow">or</span> <span class="p">(</span>
+                    <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
+                    <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
+                <span class="p">)</span>
+            <span class="p">)</span>
         <span class="p">):</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">start_point</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">euclidean_closed_form</span><span class="p">:</span>
             <span class="n">out_euc_dtype</span> <span class="o">=</span> <span class="p">(</span>
                 <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">both_int</span>

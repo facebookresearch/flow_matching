@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>User Guide &#8212; Flow Matching  documentation</title>
+    <title>User Guide &#8212; Flow Matching 1.0.10 documentation</title>
   
   
   
@@ -32,7 +32,7 @@
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="_static/css/custom.css?v=a47e71e3" />
-    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" />
+    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" />
     <link rel="stylesheet" type="text/css" href="_static/katex-math.css?v=05624691" />
   
   <!-- So that users can add custom icons -->
@@ -41,7 +41,7 @@
   <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
 <link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
 
-    <script src="_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="_static/documentation_options.js?v=377e76b0"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/katex.min.js?v=5cc8ed51"></script>
@@ -52,11 +52,11 @@
     <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
-    <link rel="next" title="API Reference" href="modules.html" />
+    <link rel="next" title="Numerics, Precision &amp; Compile Guarantees" href="numerics_and_dtypes.html" />
     <link rel="prev" title="Flow Matching" href="index.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="" />
+  <meta name="docsearch:version" content="1.0.10" />
   
     
     <script src="_static/searchtools.js"></script>
@@ -124,7 +124,7 @@
   
   
   
-    <p class="title logo__title">Flow Matching  documentation</p>
+    <p class="title logo__title">Flow Matching 1.0.10 documentation</p>
   
 </a></div>
     
@@ -146,6 +146,20 @@
 
 
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="migration_v2.html">
+    Migration Guide (v1.x to v2.0)
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="modules.html">
     API Reference
   </a>
@@ -158,20 +172,30 @@
   </a>
 </li>
 
-
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="notebooks.html">
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="notebooks.html">
     Notebooks
   </a>
 </li>
 
 
-<li class="nav-item ">
-  <a class="nav-link nav-internal" href="references.html">
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="references.html">
     References
   </a>
 </li>
 
+                </ul>
+            </li>
+            
   </ul>
 </nav></div>
       
@@ -255,6 +279,20 @@
 <li class="nav-item current active">
   <a class="nav-link nav-internal" href="#">
     User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="numerics_and_dtypes.html">
+    Numerics, Precision & Compile Guarantees
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="migration_v2.html">
+    Migration Guide (v1.x to v2.0)
   </a>
 </li>
 
@@ -409,6 +447,7 @@ Train on many batches of real data before you use the model to generate samples.
 <li><p><strong>ModelWrapper</strong> (<a class="reference internal" href="generated/flow_matching.utils.model_wrapper.ModelWrapper.html#flow_matching.utils.model_wrapper.ModelWrapper" title="flow_matching.utils.model_wrapper.ModelWrapper"><code class="xref py py-class docutils literal notranslate"><span class="pre">ModelWrapper</span></code></a>) adapts your PyTorch model to the <code class="docutils literal notranslate"><span class="pre">forward(x,</span> <span class="pre">t,</span> <span class="pre">**extras)</span></code> interface.</p></li>
 <li><p><strong>Solver</strong> (<a class="reference internal" href="flow_matching.solver.html"><span class="doc">flow_matching.solver</span></a>) integrates the learned field or CTMC rates at inference time (paired with a loss such as <a class="reference internal" href="generated/flow_matching.loss.ConditionalFlowMatchingLoss.html#flow_matching.loss.ConditionalFlowMatchingLoss" title="flow_matching.loss.ConditionalFlowMatchingLoss"><code class="xref py py-class docutils literal notranslate"><span class="pre">ConditionalFlowMatchingLoss</span></code></a> or <a class="reference internal" href="generated/flow_matching.loss.MixturePathGeneralizedKL.html#flow_matching.loss.MixturePathGeneralizedKL" title="flow_matching.loss.MixturePathGeneralizedKL"><code class="xref py py-class docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code></a>).</p></li>
 </ol>
+<p>Top-level <code class="docutils literal notranslate"><span class="pre">flow_matching</span></code> exports <code class="docutils literal notranslate"><span class="pre">__version__</span></code>; import public classes and functions from the subpackages above. Note that existing positional constructor orders follow <code class="docutils literal notranslate"><span class="pre">1.0.x</span></code> (<code class="docutils literal notranslate"><span class="pre">GeodesicProbPath(scheduler,</span> <span class="pre">manifold)</span></code> vs. <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver(manifold,</span> <span class="pre">velocity_model)</span></code>), so keyword arguments are recommended.</p>
 <div class="pst-scrollable-table-container"><table class="table" id="id2">
 <caption><span class="caption-text">Choosing a Path, Loss, and Solver</span><a class="headerlink" href="#id2" title="Link to this table">#</a></caption>
 <thead>
@@ -563,6 +602,18 @@ Note that <a class="reference internal" href="generated/flow_matching.solver.vel
     <span class="n">vocabulary_size</span><span class="o">=</span><span class="n">vocab_size</span><span class="p">,</span>
 <span class="p">)</span>
 <span class="n">sampled_tokens</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_init</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">,</span> <span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">6</span><span class="p">)),</span> <span class="n">step_size</span><span class="o">=</span><span class="mf">0.1</span><span class="p">)</span>
+
+<span class="c1"># To inspect a true intermediate CTMC state at t = 0.25 (rather than the final-step</span>
+<span class="c1"># denoising jump to x_1 that a truncated grid [0.0, 0.25] performs), align the</span>
+<span class="c1"># requested time with a non-terminal step (e.g. step_size=0.05 on [0.0, 0.25, 1.0],</span>
+<span class="c1"># or an explicit grid with step_size=None such as [0.0, 0.25, 0.5]):</span>
+<span class="n">traj</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span>
+    <span class="n">x_init</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">,</span> <span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">6</span><span class="p">)),</span>
+    <span class="n">step_size</span><span class="o">=</span><span class="mf">0.05</span><span class="p">,</span>
+    <span class="n">time_grid</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.25</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">]),</span>
+    <span class="n">return_intermediates</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">state_at_025</span> <span class="o">=</span> <span class="n">traj</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
 </pre></div>
 </div>
 </section>
@@ -647,7 +698,9 @@ Note that <a class="reference internal" href="generated/flow_matching.solver.vel
 </section>
 <section id="key-solver-and-loss-contracts">
 <h2>Key Solver and Loss Contracts<a class="headerlink" href="#key-solver-and-loss-contracts" title="Link to this heading">#</a></h2>
-<p>Keep these contracts in mind when writing custom models:</p>
+<p>Keep these contracts in mind when writing custom models (see <a class="reference internal" href="numerics_and_dtypes.html"><span class="doc">Numerics, Precision &amp; Compile Guarantees</span></a> for the
+complete <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype</span></code> matrix, endpoint <code class="docutils literal notranslate"><span class="pre">NaN</span></code> rules, and <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code> guidance, and
+<a class="reference internal" href="migration_v2.html"><span class="doc">Migration Guide (v1.x to v2.0)</span></a> for upgrading from <code class="docutils literal notranslate"><span class="pre">1.0.x</span></code>):</p>
 <div class="pst-scrollable-table-container"><table class="table" id="id3">
 <caption><span class="caption-text">Solver &amp; Loss Input Contracts</span><a class="headerlink" href="#id3" title="Link to this table">#</a></caption>
 <thead>
@@ -661,32 +714,32 @@ Note that <a class="reference internal" href="generated/flow_matching.solver.vel
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ODESolver</span></code></p></td>
 <td><p>0-D scalar <code class="docutils literal notranslate"><span class="pre">()</span></code></p></td>
 <td><p>Velocity tensor matching <code class="docutils literal notranslate"><span class="pre">x.shape</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">sample(...,</span> <span class="pre">log_p0=...)</span></code> computes forward likelihoods; <code class="docutils literal notranslate"><span class="pre">compute_likelihood</span></code> integrates from <code class="docutils literal notranslate"><span class="pre">1.0</span></code> to <code class="docutils literal notranslate"><span class="pre">0.0</span></code> on batched states <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">D,</span> <span class="pre">...)</span></code>. Accumulates <code class="docutils literal notranslate"><span class="pre">float16</span></code>/<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> states in <code class="docutils literal notranslate"><span class="pre">float32</span></code> (with <code class="docutils literal notranslate"><span class="pre">widen_model_input</span></code> on plain <code class="docutils literal notranslate"><span class="pre">sample(...,</span> <span class="pre">log_p0=None)</span></code> and <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype</span></code>). Pass <code class="docutils literal notranslate"><span class="pre">exact_divergence=True</span></code> and <code class="docutils literal notranslate"><span class="pre">batched_divergence=True</span></code> together to batch exact VJPs on compatible multi-dimensional dense models, or <code class="docutils literal notranslate"><span class="pre">allow_unused_x=True</span></code> when the velocity does not depend on <code class="docutils literal notranslate"><span class="pre">x</span></code>.</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">sample(...,</span> <span class="pre">log_p0=...)</span></code> computes forward likelihoods; <code class="docutils literal notranslate"><span class="pre">compute_likelihood</span></code> integrates from <code class="docutils literal notranslate"><span class="pre">1.0</span></code> to <code class="docutils literal notranslate"><span class="pre">0.0</span></code> on batched states <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">D,</span> <span class="pre">...)</span></code>. Accumulates <code class="docutils literal notranslate"><span class="pre">float16</span></code>/<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> states in <code class="docutils literal notranslate"><span class="pre">float32</span></code> and returns <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> / <code class="docutils literal notranslate"><span class="pre">x_1.dtype</span></code> (pass <code class="docutils literal notranslate"><span class="pre">x_1.float()</span></code> in <code class="docutils literal notranslate"><span class="pre">compute_likelihood</span></code> for <code class="docutils literal notranslate"><span class="pre">float32</span></code>-weight models); <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype:</span> <span class="pre">Optional[bool]</span> <span class="pre">=</span> <span class="pre">None</span></code> matches the model input dtype by default (pass <code class="docutils literal notranslate"><span class="pre">True</span></code> for high-precision stage times or <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> gradients), with <code class="docutils literal notranslate"><span class="pre">widen_model_input=True</span></code> on plain <code class="docutils literal notranslate"><span class="pre">sample(...,</span> <span class="pre">log_p0=None)</span></code>. Explicit fixed-step methods ignore <code class="docutils literal notranslate"><span class="pre">atol</span></code>/<code class="docutils literal notranslate"><span class="pre">rtol</span></code>; fixed-step Adams methods (<code class="docutils literal notranslate"><span class="pre">explicit_adams</span></code>, <code class="docutils literal notranslate"><span class="pre">implicit_adams</span></code>, <code class="docutils literal notranslate"><span class="pre">fixed_adams</span></code>) assume uniform steps and lose accuracy on nonuniform grids (such as EDM). Pass <code class="docutils literal notranslate"><span class="pre">exact_divergence=True</span></code> and <code class="docutils literal notranslate"><span class="pre">batched_divergence=True</span></code> together to batch exact VJPs on compatible dense models, or <code class="docutils literal notranslate"><span class="pre">allow_unused_x=True</span></code> for <code class="docutils literal notranslate"><span class="pre">x</span></code>-independent velocity fields.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">SDESolver</span></code></p></td>
 <td><p>0-D scalar <code class="docutils literal notranslate"><span class="pre">()</span></code></p></td>
 <td><p>Velocity tensor matching <code class="docutils literal notranslate"><span class="pre">x.shape</span></code> (plus optional score tensor)</p></td>
-<td><p>Integrates continuous-time SDEs over <code class="docutils literal notranslate"><span class="pre">[0.0,</span> <span class="pre">1.0]</span></code> by default (or any strictly increasing finite <code class="docutils literal notranslate"><span class="pre">time_grid</span></code>, with <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype:</span> <span class="pre">Optional[bool]</span> <span class="pre">=</span> <span class="pre">None</span></code>, which casts <code class="docutils literal notranslate"><span class="pre">t</span></code> to <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code>; pass <code class="docutils literal notranslate"><span class="pre">True</span></code> for <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> gradients with half-precision states), using either an explicit <code class="docutils literal notranslate"><span class="pre">score_model</span></code> or affine <code class="docutils literal notranslate"><span class="pre">velocity_to_score</span></code> via <code class="docutils literal notranslate"><span class="pre">scheduler</span></code> (which requires an independent standard Gaussian source <span class="math">\(X_0 \sim \mathcal{N}(0, I)\)</span> independent of <span class="math">\(X_1\)</span>, Guide §4.8.3; after OT coupling, pass an explicit <code class="docutils literal notranslate"><span class="pre">score_model</span></code> for nonzero diffusion; zero diffusion skips score calls in eager mode under both <code class="docutils literal notranslate"><span class="pre">enable_grad=False</span></code> and <code class="docutils literal notranslate"><span class="pre">enable_grad=True</span></code>).</p></td>
+<td><p>Integrates continuous-time SDEs over <code class="docutils literal notranslate"><span class="pre">[0.0,</span> <span class="pre">1.0]</span></code> by default (or any strictly increasing finite <code class="docutils literal notranslate"><span class="pre">time_grid</span></code>; accepts real scalar or single-element <code class="docutils literal notranslate"><span class="pre">Tensor</span></code>/<code class="docutils literal notranslate"><span class="pre">np.ndarray</span></code> <code class="docutils literal notranslate"><span class="pre">step_size</span></code>; <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype:</span> <span class="pre">Optional[bool]</span> <span class="pre">=</span> <span class="pre">None</span></code> casts <code class="docutils literal notranslate"><span class="pre">t</span></code> to <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> by default; pass <code class="docutils literal notranslate"><span class="pre">True</span></code> for <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> gradients or high-precision stage times), using either an explicit <code class="docutils literal notranslate"><span class="pre">score_model</span></code> or affine <code class="docutils literal notranslate"><span class="pre">velocity_to_score</span></code> via <code class="docutils literal notranslate"><span class="pre">scheduler</span></code> (which requires an independent standard Gaussian source <span class="math">\(X_0 \sim \mathcal{N}(0, I)\)</span> independent of <span class="math">\(X_1\)</span>, Guide §4.8.3; after OT coupling, pass an explicit <code class="docutils literal notranslate"><span class="pre">score_model</span></code> for nonzero diffusion; zero diffusion skips score calls in eager mode under both <code class="docutils literal notranslate"><span class="pre">enable_grad=False</span></code> and <code class="docutils literal notranslate"><span class="pre">enable_grad=True</span></code>).</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code></p></td>
 <td><p>0-D scalar <code class="docutils literal notranslate"><span class="pre">()</span></code></p></td>
 <td><p>Tangent velocity matching <code class="docutils literal notranslate"><span class="pre">x.shape</span></code></p></td>
-<td><p>Accumulates <code class="docutils literal notranslate"><span class="pre">float16</span></code>/<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> states in <code class="docutils literal notranslate"><span class="pre">float32</span></code> (with <code class="docutils literal notranslate"><span class="pre">widen_model_input</span></code> and <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype:</span> <span class="pre">Optional[bool]</span> <span class="pre">=</span> <span class="pre">None</span></code>); <code class="docutils literal notranslate"><span class="pre">projx=True</span></code> projects floating-point or promoted integer <code class="docutils literal notranslate"><span class="pre">x_init</span></code> before step 0 and states after each step; <code class="docutils literal notranslate"><span class="pre">proju=True</span></code> projects tangent velocities onto the tangent space.</p></td>
+<td><p>Accumulates <code class="docutils literal notranslate"><span class="pre">float16</span></code>/<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> states in <code class="docutils literal notranslate"><span class="pre">float32</span></code> (with <code class="docutils literal notranslate"><span class="pre">widen_model_input=True</span></code> and <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype:</span> <span class="pre">Optional[bool]</span> <span class="pre">=</span> <span class="pre">None</span></code> matching the model input dtype; half <code class="docutils literal notranslate"><span class="pre">x_init</span></code> casts back to <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> only when <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code> returns <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code>, and <code class="docutils literal notranslate"><span class="pre">return_intermediates=True</span></code> returns the promoted snapshot dtype whenever <code class="docutils literal notranslate"><span class="pre">t_discretization.dtype</span> <span class="pre">!=</span> <span class="pre">x_init.dtype</span></code> or the model widened). Integer <code class="docutils literal notranslate"><span class="pre">x_init</span></code> is promoted to at least <code class="docutils literal notranslate"><span class="pre">float32</span></code> for both <code class="docutils literal notranslate"><span class="pre">projx=True</span></code> and <code class="docutils literal notranslate"><span class="pre">projx=False</span></code>; <code class="docutils literal notranslate"><span class="pre">projx=True</span></code> projects states before step 0 and after each step; <code class="docutils literal notranslate"><span class="pre">proju=True</span></code> projects tangent velocities onto the tangent space.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code></p></td>
 <td><p>1-D vector <code class="docutils literal notranslate"><span class="pre">(B,)</span></code></p></td>
 <td><p><strong>Probabilities</strong> (post-softmax), shape <code class="docutils literal notranslate"><span class="pre">(*x.shape,</span> <span class="pre">V)</span></code></p></td>
-<td><p>Requires <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> within <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1]</span></code> and standard floating-point <code class="docutils literal notranslate"><span class="pre">dtype_categorical</span></code> (<code class="docutils literal notranslate"><span class="pre">float16</span></code>, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>, <code class="docutils literal notranslate"><span class="pre">float32</span></code>, or <code class="docutils literal notranslate"><span class="pre">float64</span></code>); supply <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> whenever <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> (negative <code class="docutils literal notranslate"><span class="pre">div_free</span></code> raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>).</p></td>
+<td><p>Requires <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> within <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1]</span></code> and standard floating-point <code class="docutils literal notranslate"><span class="pre">dtype_categorical</span></code> (<code class="docutils literal notranslate"><span class="pre">float16</span></code>, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>, <code class="docutils literal notranslate"><span class="pre">float32</span></code>, or <code class="docutils literal notranslate"><span class="pre">float64</span></code>). Supply <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> whenever <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> (unnormalized weights with <code class="docutils literal notranslate"><span class="pre">|sum</span> <span class="pre">-</span> <span class="pre">1|</span> <span class="pre">&gt;</span> <span class="pre">2^-10</span></code> are normalized once per <code class="docutils literal notranslate"><span class="pre">sample()</span></code> in <code class="docutils literal notranslate"><span class="pre">float64</span></code> while the buffer keeps the weights as given; negative <code class="docutils literal notranslate"><span class="pre">div_free</span></code> raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>). The final integration step always applies a terminal denoising jump to <code class="docutils literal notranslate"><span class="pre">x_1</span></code> even if <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span> <span class="pre">&lt;</span> <span class="pre">1.0</span></code>; to obtain a true intermediate state at <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">&lt;</span> <span class="pre">1.0</span></code>, ensure the checkpoint maps to a non-terminal step (use <code class="docutils literal notranslate"><span class="pre">step_size=None</span></code> on an explicit grid with a later step, or align <code class="docutils literal notranslate"><span class="pre">step_size</span></code> so <code class="docutils literal notranslate"><span class="pre">t</span></code> does not snap to the final step) with <code class="docutils literal notranslate"><span class="pre">return_intermediates=True</span></code>.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ConditionalFlowMatchingLoss</span></code></p></td>
 <td><p>1-D <code class="docutils literal notranslate"><span class="pre">(B,)</span></code> or 2-D <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">1)</span></code> via <code class="docutils literal notranslate"><span class="pre">PathSample.t</span></code></p></td>
 <td><p>Model prediction matching <code class="docutils literal notranslate"><span class="pre">PathSample</span></code> target shape (does <strong>not</strong> call <code class="docutils literal notranslate"><span class="pre">manifold.proju</span></code>)</p></td>
-<td><p>Accumulates half-precision inputs in <code class="docutils literal notranslate"><span class="pre">float32</span></code> and returns <code class="docutils literal notranslate"><span class="pre">float32</span></code>; with <code class="docutils literal notranslate"><span class="pre">manifold=None</span></code> averages over non-batch axes, while with <code class="docutils literal notranslate"><span class="pre">manifold</span></code> set (<code class="docutils literal notranslate"><span class="pre">prediction_type=&quot;velocity&quot;</span></code> only) sums the exact Riemannian squared norm along <code class="docutils literal notranslate"><span class="pre">dim=-1</span></code> (averaging remaining spatial axes). <code class="docutils literal notranslate"><span class="pre">loss_weight=&quot;min_snr&quot;</span></code> always requires an <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> <code class="docutils literal notranslate"><span class="pre">path</span></code>, as does <code class="docutils literal notranslate"><span class="pre">&quot;velocity_equivalent&quot;</span></code> with <code class="docutils literal notranslate"><span class="pre">prediction_type</span></code> <code class="docutils literal notranslate"><span class="pre">&quot;x_0&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;x_1&quot;</span></code>. Supports optional <code class="docutils literal notranslate"><span class="pre">mask</span></code>.</p></td>
+<td><p>Accumulates half-precision inputs in <code class="docutils literal notranslate"><span class="pre">float32</span></code> and returns <code class="docutils literal notranslate"><span class="pre">float32</span></code> (<code class="docutils literal notranslate"><span class="pre">float64</span></code> only when prediction or target is <code class="docutils literal notranslate"><span class="pre">float64</span></code>); with <code class="docutils literal notranslate"><span class="pre">manifold=None</span></code> averages over non-batch axes, while with <code class="docutils literal notranslate"><span class="pre">manifold</span></code> set (<code class="docutils literal notranslate"><span class="pre">prediction_type=&quot;velocity&quot;</span></code> only) sums the exact Riemannian squared norm along <code class="docutils literal notranslate"><span class="pre">dim=-1</span></code> (averaging remaining spatial axes). <code class="docutils literal notranslate"><span class="pre">loss_weight=&quot;min_snr&quot;</span></code> always requires an <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> <code class="docutils literal notranslate"><span class="pre">path</span></code>, as does <code class="docutils literal notranslate"><span class="pre">&quot;velocity_equivalent&quot;</span></code> with <code class="docutils literal notranslate"><span class="pre">prediction_type</span></code> <code class="docutils literal notranslate"><span class="pre">&quot;x_0&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;x_1&quot;</span></code> (under <code class="docutils literal notranslate"><span class="pre">float16</span></code>, sample <code class="docutils literal notranslate"><span class="pre">t</span></code> away from the singular endpoint for <code class="docutils literal notranslate"><span class="pre">&quot;velocity_equivalent&quot;</span></code>). Supports optional <code class="docutils literal notranslate"><span class="pre">mask</span></code>.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code></p></td>
-<td><p>1-D vector <code class="docutils literal notranslate"><span class="pre">(B,)</span></code></p></td>
+<td><p>1-D <code class="docutils literal notranslate"><span class="pre">(B,)</span></code>, <code class="docutils literal notranslate"><span class="pre">(1,)</span></code>, or 0-D <code class="docutils literal notranslate"><span class="pre">()</span></code></p></td>
 <td><p><strong>Raw logits</strong>, shape <code class="docutils literal notranslate"><span class="pre">(*x.shape,</span> <span class="pre">V)</span></code></p></td>
-<td><p>Under <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> autocast, cast logits to <code class="docutils literal notranslate"><span class="pre">float32</span></code> before the loss to reduce rounding near <code class="docutils literal notranslate"><span class="pre">1.0</span></code>.</p></td>
+<td><p>Accumulates and returns at least <code class="docutils literal notranslate"><span class="pre">float32</span></code> across all reductions (<code class="docutils literal notranslate"><span class="pre">&quot;mean&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;sum&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code>; <code class="docutils literal notranslate"><span class="pre">float64</span></code> when <code class="docutils literal notranslate"><span class="pre">logits</span></code> or <code class="docutils literal notranslate"><span class="pre">t</span></code> is <code class="docutils literal notranslate"><span class="pre">float64</span></code>). Under <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> autocast, casting logits to <code class="docutils literal notranslate"><span class="pre">float32</span></code> before the loss further reduces rounding near <code class="docutils literal notranslate"><span class="pre">1.0</span></code>.</p></td>
 </tr>
 </tbody>
 </table>
@@ -714,11 +767,11 @@ Note that <a class="reference internal" href="generated/flow_matching.solver.vel
       </div>
     </a>
     <a class="right-next"
-       href="modules.html"
+       href="numerics_and_dtypes.html"
        title="next page">
       <div class="prev-next-info">
         <p class="prev-next-subtitle">next</p>
-        <p class="prev-next-title">API Reference</p>
+        <p class="prev-next-title">Numerics, Precision &amp; Compile Guarantees</p>
       </div>
       <i class="fa-solid fa-angle-right"></i>
     </a>

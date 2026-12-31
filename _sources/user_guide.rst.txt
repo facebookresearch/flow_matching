@@ -28,6 +28,8 @@ Train on many batches of real data before you use the model to generate samples.
 3. **ModelWrapper** (:class:`~flow_matching.utils.model_wrapper.ModelWrapper`) adapts your PyTorch model to the ``forward(x, t, **extras)`` interface.
 4. **Solver** (:doc:`flow_matching.solver`) integrates the learned field or CTMC rates at inference time (paired with a loss such as :class:`~flow_matching.loss.ConditionalFlowMatchingLoss` or :class:`~flow_matching.loss.MixturePathGeneralizedKL`).
 
+Top-level ``flow_matching`` exports ``__version__``; import public classes and functions from the subpackages above. Note that existing positional constructor orders follow ``1.0.x`` (``GeodesicProbPath(scheduler, manifold)`` vs. ``RiemannianODESolver(manifold, velocity_model)``), so keyword arguments are recommended.
+
 .. list-table:: Choosing a Path, Loss, and Solver
    :header-rows: 1
 
@@ -182,6 +184,18 @@ For discrete sequences over a vocabulary of size :math:`V`, sample conditional m
     )
     sampled_tokens = solver.sample(x_init=torch.randint(0, vocab_size, (4, 6)), step_size=0.1)
 
+    # To inspect a true intermediate CTMC state at t = 0.25 (rather than the final-step
+    # denoising jump to x_1 that a truncated grid [0.0, 0.25] performs), align the
+    # requested time with a non-terminal step (e.g. step_size=0.05 on [0.0, 0.25, 1.0],
+    # or an explicit grid with step_size=None such as [0.0, 0.25, 0.5]):
+    traj = solver.sample(
+        x_init=torch.randint(0, vocab_size, (4, 6)),
+        step_size=0.05,
+        time_grid=torch.tensor([0.0, 0.25, 1.0]),
+        return_intermediates=True,
+    )
+    state_at_025 = traj[1]
+
 Riemannian Flow Matching
 ------------------------
 
@@ -268,7 +282,9 @@ Weighted & Riemannian CFM Loss
 Key Solver and Loss Contracts
 -----------------------------
 
-Keep these contracts in mind when writing custom models:
+Keep these contracts in mind when writing custom models (see :doc:`numerics_and_dtypes` for the
+complete ``preserve_time_dtype`` matrix, endpoint ``NaN`` rules, and ``torch.compile`` guidance, and
+:doc:`migration_v2` for upgrading from ``1.0.x``):
 
 .. list-table:: Solver & Loss Input Contracts
    :header-rows: 1
@@ -280,24 +296,24 @@ Keep these contracts in mind when writing custom models:
    * - ``ODESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape``
-     - ``sample(..., log_p0=...)`` computes forward likelihoods; ``compute_likelihood`` integrates from ``1.0`` to ``0.0`` on batched states ``(B, D, ...)``. Accumulates ``float16``/``bfloat16`` states in ``float32`` (with ``widen_model_input`` on plain ``sample(..., log_p0=None)`` and ``preserve_time_dtype``). Pass ``exact_divergence=True`` and ``batched_divergence=True`` together to batch exact VJPs on compatible multi-dimensional dense models, or ``allow_unused_x=True`` when the velocity does not depend on ``x``.
+     - ``sample(..., log_p0=...)`` computes forward likelihoods; ``compute_likelihood`` integrates from ``1.0`` to ``0.0`` on batched states ``(B, D, ...)``. Accumulates ``float16``/``bfloat16`` states in ``float32`` and returns ``x_init.dtype`` / ``x_1.dtype`` (pass ``x_1.float()`` in ``compute_likelihood`` for ``float32``-weight models); ``preserve_time_dtype: Optional[bool] = None`` matches the model input dtype by default (pass ``True`` for high-precision stage times or ``time_grid`` gradients), with ``widen_model_input=True`` on plain ``sample(..., log_p0=None)``. Explicit fixed-step methods ignore ``atol``/``rtol``; fixed-step Adams methods (``explicit_adams``, ``implicit_adams``, ``fixed_adams``) assume uniform steps and lose accuracy on nonuniform grids (such as EDM). Pass ``exact_divergence=True`` and ``batched_divergence=True`` together to batch exact VJPs on compatible dense models, or ``allow_unused_x=True`` for ``x``-independent velocity fields.
    * - ``SDESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape`` (plus optional score tensor)
-     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``, with ``preserve_time_dtype: Optional[bool] = None``, which casts ``t`` to ``x_init.dtype``; pass ``True`` for ``time_grid`` gradients with half-precision states), using either an explicit ``score_model`` or affine ``velocity_to_score`` via ``scheduler`` (which requires an independent standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of :math:`X_1`, Guide §4.8.3; after OT coupling, pass an explicit ``score_model`` for nonzero diffusion; zero diffusion skips score calls in eager mode under both ``enable_grad=False`` and ``enable_grad=True``).
+     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``; accepts real scalar or single-element ``Tensor``/``np.ndarray`` ``step_size``; ``preserve_time_dtype: Optional[bool] = None`` casts ``t`` to ``x_init.dtype`` by default; pass ``True`` for ``time_grid`` gradients or high-precision stage times), using either an explicit ``score_model`` or affine ``velocity_to_score`` via ``scheduler`` (which requires an independent standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of :math:`X_1`, Guide §4.8.3; after OT coupling, pass an explicit ``score_model`` for nonzero diffusion; zero diffusion skips score calls in eager mode under both ``enable_grad=False`` and ``enable_grad=True``).
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``
-     - Accumulates ``float16``/``bfloat16`` states in ``float32`` (with ``widen_model_input`` and ``preserve_time_dtype: Optional[bool] = None``); ``projx=True`` projects floating-point or promoted integer ``x_init`` before step 0 and states after each step; ``proju=True`` projects tangent velocities onto the tangent space.
+     - Accumulates ``float16``/``bfloat16`` states in ``float32`` (with ``widen_model_input=True`` and ``preserve_time_dtype: Optional[bool] = None`` matching the model input dtype; half ``x_init`` casts back to ``x_init.dtype`` only when ``velocity_model`` returns ``x_init.dtype``, and ``return_intermediates=True`` returns the promoted snapshot dtype whenever ``t_discretization.dtype != x_init.dtype`` or the model widened). Integer ``x_init`` is promoted to at least ``float32`` for both ``projx=True`` and ``projx=False``; ``projx=True`` projects states before step 0 and after each step; ``proju=True`` projects tangent velocities onto the tangent space.
    * - ``MixtureDiscreteEulerSolver``
      - 1-D vector ``(B,)``
      - **Probabilities** (post-softmax), shape ``(*x.shape, V)``
-     - Requires ``time_grid`` within ``[0, 1]`` and standard floating-point ``dtype_categorical`` (``float16``, ``bfloat16``, ``float32``, or ``float64``); supply ``source_distribution_p`` whenever ``div_free > 0`` (negative ``div_free`` raises ``ValueError``).
+     - Requires ``time_grid`` within ``[0, 1]`` and standard floating-point ``dtype_categorical`` (``float16``, ``bfloat16``, ``float32``, or ``float64``). Supply ``source_distribution_p`` whenever ``div_free > 0`` (unnormalized weights with ``|sum - 1| > 2^-10`` are normalized once per ``sample()`` in ``float64`` while the buffer keeps the weights as given; negative ``div_free`` raises ``ValueError``). The final integration step always applies a terminal denoising jump to ``x_1`` even if ``time_grid[-1] < 1.0``; to obtain a true intermediate state at ``t < 1.0``, ensure the checkpoint maps to a non-terminal step (use ``step_size=None`` on an explicit grid with a later step, or align ``step_size`` so ``t`` does not snap to the final step) with ``return_intermediates=True``.
    * - ``ConditionalFlowMatchingLoss``
      - 1-D ``(B,)`` or 2-D ``(B, 1)`` via ``PathSample.t``
      - Model prediction matching ``PathSample`` target shape (does **not** call ``manifold.proju``)
-     - Accumulates half-precision inputs in ``float32`` and returns ``float32``; with ``manifold=None`` averages over non-batch axes, while with ``manifold`` set (``prediction_type="velocity"`` only) sums the exact Riemannian squared norm along ``dim=-1`` (averaging remaining spatial axes). ``loss_weight="min_snr"`` always requires an ``AffineProbPath`` ``path``, as does ``"velocity_equivalent"`` with ``prediction_type`` ``"x_0"`` or ``"x_1"``. Supports optional ``mask``.
+     - Accumulates half-precision inputs in ``float32`` and returns ``float32`` (``float64`` only when prediction or target is ``float64``); with ``manifold=None`` averages over non-batch axes, while with ``manifold`` set (``prediction_type="velocity"`` only) sums the exact Riemannian squared norm along ``dim=-1`` (averaging remaining spatial axes). ``loss_weight="min_snr"`` always requires an ``AffineProbPath`` ``path``, as does ``"velocity_equivalent"`` with ``prediction_type`` ``"x_0"`` or ``"x_1"`` (under ``float16``, sample ``t`` away from the singular endpoint for ``"velocity_equivalent"``). Supports optional ``mask``.
    * - ``MixturePathGeneralizedKL``
-     - 1-D vector ``(B,)``
+     - 1-D ``(B,)``, ``(1,)``, or 0-D ``()``
      - **Raw logits**, shape ``(*x.shape, V)``
-     - Under ``bfloat16`` autocast, cast logits to ``float32`` before the loss to reduce rounding near ``1.0``.
+     - Accumulates and returns at least ``float32`` across all reductions (``"mean"``, ``"sum"``, ``"none"``; ``float64`` when ``logits`` or ``t`` is ``float64``). Under ``bfloat16`` autocast, casting logits to ``float32`` before the loss further reduces rounding near ``1.0``.
