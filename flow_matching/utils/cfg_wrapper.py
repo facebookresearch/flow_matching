@@ -218,8 +218,9 @@ def _blend_cfg(
             centered = diff - shift
             # A scale above finfo(acc_dtype).max (e.g. w = 1e40 in float32) would
             # round to inf (inf * 0 = NaN on tied entries): apply it as a product of
-            # finite factors so values and derivatives keep the full scale (eight
-            # factors of float32 max cover every finite Python float).
+            # finite factors so the values keep the full scale (eight factors of
+            # float32 max cover every finite Python float). Derivatives use the same
+            # factors, but their intermediates can still overflow to inf or NaN.
             eff_scale = scale
             for _ in range(8):
                 if abs(eff_scale) <= fmax:
