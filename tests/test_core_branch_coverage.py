@@ -351,36 +351,25 @@ class TestCoreBranchCoverage(unittest.TestCase):
                 vel_bf16.double(), _ref_vel(logits_bf16, t_bf16), rtol=2e-2, atol=2e-2
             )
 
-            # Check non-empty fp16 PolynomialConvexScheduler(n=2.0) widened_fp16 branch
-            # whenever CPU float16 softmax is available (PyTorch 2.1.2 CPU raises
-            # "softmax_lastdim_kernel_impl" not implemented for 'Half').
-            try:
-                torch.softmax(torch.zeros(1, 2, dtype=torch.float16), dim=-1)
-                has_cpu_half_softmax = True
-            except RuntimeError as exc:
-                if "softmax_lastdim_kernel_impl" not in str(
-                    exc
-                ) or "not implemented for 'Half'" not in str(exc):
-                    raise
-                has_cpu_half_softmax = False
-            if has_cpu_half_softmax:
-                poly_path = MixtureDiscreteProbPath(
-                    scheduler=PolynomialConvexScheduler(n=2.0)
-                )
-                c_poly = torch.compile(
-                    poly_path.posterior_to_velocity,
-                    backend="aot_eager",
-                    fullgraph=True,
-                )
-                t_fp16 = torch.tensor([0.25, 0.75], dtype=torch.float16)
-                vel_fp16 = c_poly(logits_fp16, x_t, t_fp16)
-                self.assertEqual(vel_fp16.dtype, torch.float16)
-                torch.testing.assert_close(
-                    vel_fp16.double(),
-                    _ref_vel(logits_fp16, t_fp16, n=2.0),
-                    rtol=1e-2,
-                    atol=1e-2,
-                )
+            # Built-in float16 MixtureDiscreteProbPath promotes logits before softmax,
+            # so this compiled float16 branch runs unconditionally (including PyTorch 2.1.2 CPU).
+            poly_path = MixtureDiscreteProbPath(
+                scheduler=PolynomialConvexScheduler(n=2.0)
+            )
+            c_poly = torch.compile(
+                poly_path.posterior_to_velocity,
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            t_fp16 = torch.tensor([0.25, 0.75], dtype=torch.float16)
+            vel_fp16 = c_poly(logits_fp16, x_t, t_fp16)
+            self.assertEqual(vel_fp16.dtype, torch.float16)
+            torch.testing.assert_close(
+                vel_fp16.double(),
+                _ref_vel(logits_fp16, t_fp16, n=2.0),
+                rtol=1e-2,
+                atol=1e-2,
+            )
 
             logits_f32 = logits_fp16.float().requires_grad_(True)
             t_f32 = torch.tensor([0.25, 0.75], dtype=torch.float32, requires_grad=True)
