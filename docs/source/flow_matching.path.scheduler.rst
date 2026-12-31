@@ -29,7 +29,7 @@ Schedulers
 ScheduleTransformedModel
 ------------------------
 
-``ScheduleTransformedModel`` wraps a velocity model and transforms it between schedulers.
+``ScheduleTransformedModel`` wraps a velocity model trained on one scheduler and transforms its velocity analytically to another scheduler (see :doc:`numerics_and_dtypes` for endpoint limits and half-precision rules).
 
 .. autosummary::
    :toctree: generated
@@ -41,7 +41,7 @@ ScheduleTransformedModel
 Time Samplers & Grids
 ---------------------
 
-Training time-sampling distributions and non-uniform inference time grids.
+Training time-sampling distributions (:func:`sample_logit_normal`, :func:`sample_u_shaped`) and non-uniform inference time grids (:func:`edm_time_grid`, :func:`logsnr_time_grid`) with ``torch.compile(fullgraph=True, dynamic=True)`` support.
 
 .. autosummary::
    :toctree: generated

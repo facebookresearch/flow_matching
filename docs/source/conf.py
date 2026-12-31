@@ -10,10 +10,53 @@
 
 # -- Project information -----------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
+import ast
+import os
+
+
+def _read_package_version() -> str:
+    init_path = os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__), "..", "..", "flow_matching", "__init__.py"
+        )
+    )
+    with open(init_path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=init_path)
+    # Same rules as setup.py's _read_version: the last assignment wins (as at
+    # import time) and a non-string value is an error.
+    version = None
+    for node in tree.body:
+        value_node = None
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == "__version__"
+                for target in node.targets
+            ):
+                value_node = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__version__"
+            and node.value is not None
+        ):
+            value_node = node.value
+        if value_node is not None:
+            parsed = ast.literal_eval(value_node)
+            if not isinstance(parsed, str) or not parsed.strip():
+                raise ValueError(
+                    f"__version__ must be a non-empty string literal, got {parsed!r}."
+                )
+            version = parsed
+    if version is None:
+        raise RuntimeError(f"Could not find __version__ assignment in {init_path}.")
+    return version
+
 
 project = "Flow Matching"
 copyright = "2024-2026 Meta Platforms, Inc."
 author = "FAIR"
+release = _read_package_version()
+version = release
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
@@ -43,8 +86,7 @@ exclude_patterns = ["_build", "**.ipynb_checkpoints"]
 html_theme = "pydata_sphinx_theme"
 html_static_path = ["_static", "_images"]
 
-# katex config
-katex_css_path = "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css"
+# katex config (let sphinxcontrib-katex load matching CSS & bundled JS versions)
 katex_js_path = "katex.min.js"
 katex_autorender_path = "auto-render.min.js"
 katex_inline = [r"\(", r"\)"]

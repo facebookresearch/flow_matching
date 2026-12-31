@@ -30,32 +30,32 @@ examples/
 
 ## Notebooks (`examples/*.ipynb`)
 
-- **GPU CI contract:** On `push` to `main` or `pull_request` when any of `flow_matching/**`, `examples/*.ipynb`, `.github/workflows/notebooks.yaml`, or `.github/ci-constraints.txt` changes (plus `workflow_dispatch`), `.github/workflows/notebooks.yaml` runs the top-level `examples/*.ipynb` files sequentially on `4-core-ubuntu-gpu-t4` (pinned via `.github/ci-constraints.txt` to `torch==2.16.0` `cu132`), verifies CUDA availability and GPU architecture support, and enforces a 600-second timeout per executed cell (60-minute job timeout).
+- **GPU CI contract:** `.github/workflows/notebooks.yaml` runs top-level `examples/*.ipynb` files sequentially on a T4 GPU (pinned via `.github/ci-constraints.txt`) with a 600s per-cell timeout when `flow_matching/**`, `examples/*.ipynb`, `.github/workflows/notebooks.yaml`, or `.github/ci-constraints.txt` changes.
 - **Rules for notebook edits:**
-  - Always use `device = "cuda:0" if torch.cuda.is_available() else "cpu"` — **never** hardcode `cuda:6` or multi-GPU indices.
-  - Keep end-to-end runtime well under 600s on a single T4 GPU.
-  - Wrap sampling/evaluation loops in `torch.no_grad()` unless demonstrating `enable_grad=True` MLE training.
+  - Use `device = "cuda:0" if torch.cuda.is_available() else "cpu"` — never hardcode non-zero CUDA ordinals.
+  - Keep end-to-end runtime well under 600s on a single T4 GPU and wrap sampling/evaluation loops in `torch.no_grad()` unless demonstrating `enable_grad=True` MLE training.
   - Follow the repo convention (`x_0` = source/noise, `x_1` = target/data) unless explicitly documented.
-  - Update `examples/README.md` (and `docs/Makefile`, `docs/source/notebooks.rst`, and `docs/source/dummy.rst` when adding featured notebooks).
+  - Update `examples/README.md` (and `docs/Makefile`, `docs/source/notebooks.rst`, `docs/source/dummy.rst` for featured notebooks).
 
 ## Image Example (`examples/image/`)
 
-- **Import style:** Scripts assume `examples/image/` is on `sys.path` (`from models...`, `from training...`). Note `models/` and `training/` are PEP 420 namespace packages (no `__init__.py`).
-- **PyTorch version note:** `examples/image/training/grad_scaler.py` uses `torch.amp.GradScaler(device_type, ...)` (absent on the `2.1.2` core floor; CI verifies the image trainer with `torch==2.5.1` + `torchvision==0.20.1` in `.github/workflows/ci-extended.yaml`).
-- **Model constraints:**
-  - `UNetModel` uses `GroupNorm32(32, channels)` (`models/nn.py:normalization`), so `model_channels * mult` must be divisible by `32`.
-  - `DiscreteUNetModel` additionally raises `ValueError` unless `(model_channels * channel_mult[0]) % in_channels == 0` (`models/discrete_unet.py:DiscreteUNetModel.__post_init__`), so for RGB (`in_channels=3`), `model_channels * channel_mult[0]` must be divisible by `lcm(32, 3) = 96`; `model_channels` defaults to `None` (resolving to `128` when `(128 * channel_mult[0]) % in_channels == 0`, else `96`) and supports `dims` in `{1, 2, 3}` (`#235`).
-  - `zero_module` (`models/nn.py:zero_module`) zeros residual/attention/output projections at init; gradients reach early layers only after weights move off zero.
-  - `MODEL_CONFIGS` (`models/model_configs.py`) defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`; `instantiate_model` accepts `architecture=` (plus legacy `architechture=` alias).
-- **Known traps to be aware of before editing:**
-  - `models/nn.py` / `UNetModel`: `timestep_embedding` and `UNetModel` accept optional `time_factor` (default `1.0` for released image checkpoints; pass `--time_factor 1000.0` for scaled continuous `[0, 1]` runs). If a checkpoint's `_time_factor` differs from the configured `time_factor`, loading raises `ValueError` (also with `strict=False`); a strict load of a checkpoint without `_time_factor` into a model with `time_factor != 1.0` raises `RuntimeError` (missing key).
+- **Import style:** Scripts assume `examples/image/` is on `sys.path`; `models/` and `training/` are PEP 420 namespace packages.
+- **PyTorch floor note:** `examples/image/training/grad_scaler.py` uses `torch.amp.GradScaler(device_type, ...)`; CI tests the image trainer with `torch==2.5.1` + `torchvision==0.20.1` in `.github/workflows/ci-extended.yaml`.
+- **Model & runtime contracts:**
+  - `UNetModel` uses `GroupNorm32(32, channels)` (`model_channels * mult` divisible by `32`), uses `torch.amp.is_autocast_available` for device autocast guards, keeps `_math_sdpa` softmax/matmul in `acc_dtype`, supports `B = 0`, and keeps `ignore_time=True` picklable.
+  - `DiscreteUNetModel` requires `(model_channels * channel_mult[0]) % in_channels == 0` (`model_channels=None` resolves to `128` when `(128 * channel_mult[0]) % in_channels == 0`, else `96`), supports `dims` in `{1, 2, 3}` and `B = 0`.
+  - `zero_module` zeros residual/attention/output projections at init; `MODEL_CONFIGS` defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`.
+  - `load_model()` returns the checkpoint `epoch` so `--eval_only` logs and snapshots use the checkpoint epoch; `checkpoint_download.py` enforces case-insensitive SHA-256 verification, single-FD TOCTOU-free verification, and SSRF/redirect/symlink protections.
+  - `timestep_embedding` and `UNetModel` default `time_factor=1.0` (pass `--time_factor 1000.0` for scaled `[0, 1]` runs); mismatched `_time_factor` buffers raise `ValueError` even with `strict=False`, and a strict load of a legacy checkpoint without `_time_factor` into a model with `time_factor != 1.0` raises `RuntimeError` (missing key).
+  - `--edm_schedule` rejects adaptive ODE solvers; fixed-step Adams solvers remain allowed with EDM at reduced accuracy due to uniform history weights.
 
 ## Text Example (`examples/text/`)
 
-- **Import style:** Scripts assume `examples/text/` is on `sys.path` (`from data...`, `from logic...`, `from model...`, `from utils...`). Note `data/__init__.py` imports `.data`, which pulls in `datasets` at package import time.
+- **Import style:** Scripts assume `examples/text/` is on `sys.path`; `data/__init__.py` imports `.data` (`datasets` at package import time).
+- **Defaults & validation:**
+  - `configs/config.yaml` defaults to `logging.enable_wandb: False` and `logging.entity: null` for out-of-the-box open-source runs; `cfg.optim.optimizer` requires exact `"AdamW"`; `run_train.py` validates OmegaConf resolvers strictly (including same-dir relaunches).
+  - `StatefulDistributedSampler` validates `dataset_len` and state dicts; DDP checkpointing gathers and restores per-rank RNG state; `cycle_loader` cleans up worker iterators on exit.
 - **Precision & ELBO notes:**
-  - `Transformer.forward` (`model/transformer.py`) uses CUDA `bfloat16` autocast on FP32 models (preserving explicit half/bfloat16/float64 dtypes and any outer CPU or CUDA autocast context). Both `logic/training.py` (hook-preserving `CrossEntropyLoss` upcast and temporary-copy `MixturePathGeneralizedKL` upcast) and `WrappedModel.forward` (`logic/evaluate.py`) upcast `float16`/`bfloat16` logits to `float32` while preserving `float64`, and `train.py` disables `GradScaler` (`enabled=False`) under CUDA `bfloat16` autocast (`#237`).
-  - `run_eval` (`scripts/eval.py`) prints both the mean generalized KL (`nats/token`) and `exp(KL)` (an exponentiated per-token generalized KL estimate; a finite, truncated estimate need not upper-bound true perplexity on every run).
-- **Known traps to be aware of before editing:**
-  - `--elbo_data` in `scripts/run_eval.py` defaults to `wikitext103` regardless of `cfg.data.valid`.
-  - `model/timestep_embedder.py`: `TimestepEmbedder` defaults to `time_factor=1.0` for direct callers and saved configs without `model.time_factor`, while `configs/config.yaml` sets `model.time_factor: 1000.0` (Issue #17). If a checkpoint's `_time_factor` differs from the configured `time_factor`, loading raises `ValueError` (also with `strict=False`); a strict load of a checkpoint without `_time_factor` into a model with `time_factor != 1.0` raises `RuntimeError` (missing key).
+  - `Transformer.forward` uses CUDA `bfloat16` autocast on FP32 models while preserving explicit half/bfloat16/float64 dtypes and outer autocast contexts; `logic/training.py` and `WrappedModel.forward` upcast `float16`/`bfloat16` logits to `float32` while preserving `float64`; `train.py` disables `GradScaler` (`enabled=False`) under CUDA `bfloat16` autocast; `generate.py` preserves `float64` logits.
+  - `run_eval` (`scripts/eval.py`) prints mean generalized KL (`nats/token`) and `exp(KL)`; `--elbo_data` in `scripts/run_eval.py` defaults to `wikitext103` regardless of `cfg.data.valid`.
+  - `TimestepEmbedder` defaults to `time_factor=1.0` (`configs/config.yaml` sets `1000.0`); mismatched `_time_factor` buffers raise `ValueError` even with `strict=False`, and a strict load of a legacy checkpoint without `_time_factor` into a model with `time_factor != 1.0` raises `RuntimeError` (missing key).
