@@ -624,8 +624,9 @@
             <span class="n">centered</span> <span class="o">=</span> <span class="n">diff</span> <span class="o">-</span> <span class="n">shift</span>
             <span class="c1"># A scale above finfo(acc_dtype).max (e.g. w = 1e40 in float32) would</span>
             <span class="c1"># round to inf (inf * 0 = NaN on tied entries): apply it as a product of</span>
-            <span class="c1"># finite factors so values and derivatives keep the full scale (eight</span>
-            <span class="c1"># factors of float32 max cover every finite Python float).</span>
+            <span class="c1"># finite factors so the values keep the full scale (eight factors of</span>
+            <span class="c1"># float32 max cover every finite Python float). Derivatives use the same</span>
+            <span class="c1"># factors, but their intermediates can still overflow to inf or NaN.</span>
             <span class="n">eff_scale</span> <span class="o">=</span> <span class="n">scale</span>
             <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">8</span><span class="p">):</span>
                 <span class="k">if</span> <span class="nb">abs</span><span class="p">(</span><span class="n">eff_scale</span><span class="p">)</span> <span class="o">&lt;=</span> <span class="n">fmax</span><span class="p">:</span>
