@@ -199,7 +199,41 @@ def _blend_cfg(
             # 1 / p overflows float32 backward/forward AD below finfo.tiny.
             log_c = torch.where(uc >= tiny, log_c, log_c.detach())
             log_u = torch.where(uu >= tiny, log_u, log_u.detach())
-        guided_logits = log_u + scale * (log_c - log_u)
+        fmax = float(torch.finfo(acc_dtype).max)
+        if abs(scale) > fmax * 1e-4 and (uc.ndim == 0 or uc.shape[-1] > 0):
+            # Shift diff by its unmasked row extremum before scaling so
+            # scale * (diff - shift) <= 0 never overflows to +inf inside softmax.
+            diff = log_c - log_u
+            if scale > 0.0:
+                shift_in = torch.where(
+                    mask_zero, diff.new_full((), float("-inf")), diff
+                )
+                shift = shift_in.amax(dim=-1, keepdim=True)
+            else:
+                shift_in = torch.where(mask_zero, diff.new_full((), float("inf")), diff)
+                shift = shift_in.amin(dim=-1, keepdim=True)
+            shift = torch.where(
+                torch.isfinite(shift), shift, shift.new_zeros(())
+            ).detach()
+            centered = diff - shift
+            # A scale above finfo(acc_dtype).max (e.g. w = 1e40 in float32) would
+            # round to inf (inf * 0 = NaN on tied entries): apply it as a product of
+            # finite factors so values and derivatives keep the full scale (eight
+            # factors of float32 max cover every finite Python float).
+            eff_scale = scale
+            for _ in range(8):
+                if abs(eff_scale) <= fmax:
+                    break
+                centered = centered * fmax
+                eff_scale = eff_scale / fmax
+            guided_logits = log_u + eff_scale * centered
+        elif abs(scale - 1.0) < 0.0625:
+            # Anchor at log_c near w = 1 so float32 preserves tiny (1 - w)
+            # terms (e.g. w = 1 +- 2^-27) in both forward and backward/JVP;
+            # scales further from 1 keep the original evaluation order.
+            guided_logits = log_c + (1.0 - scale) * (log_u - log_c)
+        else:
+            guided_logits = log_u + scale * (log_c - log_u)
         guided_logits = torch.where(
             mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
         )
@@ -345,7 +379,15 @@ class CFGModelWrapper(ModelWrapper):
             CFG is active (inclusive of both endpoints ``t_min`` and ``t_max``).
             Outside this interval, the conditional prediction is returned
             verbatim for ``batched=False`` (or up to floating-point GEMM
-            reduction order for batch-independent models with ``batched=True``).
+            reduction order for batch-independent models with ``batched=True``),
+            and its derivatives flow only through the conditional branch; the
+            unconditional input graph is kept intact for models that couple
+            samples or features, so a non-finite unconditional Jacobian at
+            inactive entries still reaches reverse-mode gradients (``0 * nan``).
+            For ``mode="log_prob"``, a time that varies along the last (class)
+            axis mixes guided and conditional entries within one distribution,
+            so the output need not sum to 1; use one time per distribution
+            (for example of shape ``(B,)``, ``(B, 1)`` or ``(B, L, 1)``).
             Defaults to ``(0.0, 1.0)``.
         batched (bool): If ``True``, concatenate conditional and unconditional
             inputs along batch dimension ``0`` into a single model forward pass
@@ -723,11 +765,24 @@ class CFGModelWrapper(ModelWrapper):
             raise ValueError(
                 f"Time tensor shape {tuple(t.shape)} cannot broadcast to output shape {tuple(u_cond.shape)}."
             )
-        # Mask u_uncond outside guidance_interval BEFORE blending so singular
-        # unconditional predictions outside the interval never leak NaN gradients!
-        safe_uncond = torch.where(mask, u_uncond, torch.zeros_like(u_uncond))
+        # Mask inactive entries before blending so singular predictions outside
+        # guidance_interval cannot leak NaN gradients through the blend.
+        if self.mode == "log_prob":
+            # log_prob blends whole distributions, so activity is decided per row of
+            # the last axis: a row without active classes blends matched ones (log 0
+            # on both sides, also across dtypes); a row with an active class keeps
+            # the per-class rule (inactive unconditional entries are zeroed). Times
+            # that vary along the class axis need not give a normalized output.
+            row_active = mask.any(dim=-1, keepdim=True)
+            safe_cond = torch.where(row_active, u_cond, u_cond.new_ones(()))
+            safe_uncond = torch.where(
+                mask, u_uncond, (~row_active).to(dtype=u_uncond.dtype)
+            )
+        else:
+            safe_cond = torch.where(mask, u_cond, torch.zeros_like(u_cond))
+            safe_uncond = torch.where(mask, u_uncond, torch.zeros_like(u_uncond))
         if scale == 0.0:
             guided = safe_uncond.to(dtype=out_dtype)
         else:
-            guided = _blend_cfg(u_cond, safe_uncond, scale, self.mode)
+            guided = _blend_cfg(safe_cond, safe_uncond, scale, self.mode)
         return torch.where(mask, guided, u_cond.to(dtype=out_dtype))
