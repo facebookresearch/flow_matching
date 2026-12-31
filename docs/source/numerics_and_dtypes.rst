@@ -108,7 +108,7 @@ Half-Precision Accumulation & Return Dtype Policy
      - Half-precision intermediates promoted to ``float32``; extreme VP (``max(|beta_min|, |beta_max|) > 1e30`` or ``< 1e-30``) widened to ``float64``/``complex128``
      - Matches PyTorch promotion of operands and ``t``
    * - :func:`~flow_matching.path.sinkhorn_plan`
-     - ``float32`` for half/``float32``, ``float64`` for ``float64``; off MPS, unnormalized ``sq_euclidean`` uses ``float64`` when ``x_0.numel() <= 1M`` or ``B*B*D <= 16M``, and normalized Euclidean with ``reg < 1e-3`` runs pairwise cost, normalization, and centering in ``float64`` (Sinkhorn iterations stay in ``float32``)
+     - ``float32`` for half/``float32``, ``float64`` for ``float64``; off MPS, unnormalized ``sq_euclidean`` uses ``float64`` when ``x_0.numel() <= 1M`` or ``B*B*D <= 16M``, and for half/``float32`` inputs, ``normalize_cost=True`` ``"sq_euclidean"`` / ``"euclidean"`` costs with ``reg < 1e-3`` run pairwise cost, normalization, and centering in ``float64`` while the Sinkhorn iterations stay in ``float32`` (``float64`` inputs iterate in ``float64``)
      - Matches promoted input floating dtype
    * - :class:`~flow_matching.utils.manifolds.Sphere` / :class:`~flow_matching.utils.manifolds.PoincareBall` / :class:`~flow_matching.utils.manifolds.SO3` / :class:`~flow_matching.utils.manifolds.FlatTorus`
      - ``Sphere`` ``projx``/``proju`` use ``float32`` (``fp16``) / ``float64`` off MPS (``bf16``/``fp32``); ``PoincareBall`` keeps moderate ``1e-12 <= c <= 1e12`` in ``float32`` (``expmap`` ``c != 1`` and extreme ``c`` in ``float64`` off MPS); ``SO3.projx`` uses 4-sweep (``fp32``/half) or 5-sweep (``fp64``) Jacobi; ``FlatTorus.logmap`` promotes half inputs before ``y - x``
@@ -169,10 +169,12 @@ Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
   - With ``normalize_cost=True``, pairwise cost spread depends on both dimension and data geometry (often
     shrinking in high dimensions); on CIFAR-10-sized images (``3 * 32 * 32``), ``reg ≈ 0.002`` is a useful
     starting point to tune rather than a fixed guarantee.
-  - For ``float32`` / half inputs with ``reg < 1e-3``, only pairwise cost, normalization, and centering
-    run in ``float64`` (off MPS), while Sinkhorn iterations remain in ``float32`` with the 40-step
-    annealing cap; logarithmic annealing expansion for very small ``reg < 0.5 / 2**10`` is ``float64``-only
-    so unrolled ``float32`` gradients do not overflow.
+  - With ``normalize_cost=True`` and ``cost="sq_euclidean"`` or ``"euclidean"``, ``float32`` / half
+    inputs with ``reg < 1e-3`` run only the pairwise cost, normalization, and centering in ``float64``
+    (off MPS); the Sinkhorn iterations stay in ``float32``. This ``reg`` threshold does not apply to the
+    other cost modes. For every cost, ``float32`` iterations cap annealing at 40 steps; only ``float64``
+    inputs extend it logarithmically for ``reg < 0.5 / 2**10``, so unrolled ``float32`` gradients do not
+    overflow.
 
 - ``MixtureDiscreteEulerSolver`` partial vs. terminal sampling: by default (``denoise_final_step=True``),
   the final integration step (``i == n_steps - 1``) applies a terminal denoising jump (``x_t = x_1``),
@@ -288,7 +290,7 @@ Documented Performance & Memory Trade-Offs (vs. 1.0.10 / Prior Baseline)
      - ``0.93×`` speed at ``65536 × 128`` and ``0.82×`` at ``262144 × 128`` on CUDA
      - Near-``t = 1`` accuracy guard
    * - ``sinkhorn_plan``
-     - ``normalize_cost=False`` grad peak memory ``~12.5 GiB -> ~320 MiB`` at ``B=1024, D=3072`` (the default ``normalize_cost=True`` keeps ``~12.5 GiB``); normalized ``reg < 1e-3`` ``1.2×–2.4×`` the peak memory of ``reg = 1e-3``; small default-cost ``17 -> 4 MiB`` at ``B=256, D=32``; ``normalize_cost=False`` ``1.03×–1.21×`` CUDA time (up to ``+320 MiB`` at ``B=4096, D=3072``)
+     - ``normalize_cost=False`` grad peak memory ``~12.5 GiB -> ~320 MiB`` at ``B=1024, D=3072`` (the default ``normalize_cost=True`` keeps ``~12.5 GiB``); normalized ``reg < 1e-3`` up to about ``2.4×`` the peak memory of ``reg = 1e-3``; small default-cost ``17 -> 4 MiB`` at ``B=256, D=32``; ``normalize_cost=False`` ``1.03×–1.21×`` CUDA time (up to ``+320 MiB`` at ``B=4096, D=3072``)
      - ``O(B * D)`` custom backward + ``float64`` unnormalized ``sq_euclidean`` precision envelope
    * - ``Sphere`` / ``SO3`` / ``PoincareBall`` / ``ProductManifold``
      - ``RiemannianODESolver`` on ``Sphere`` ``1.23×–1.30×`` the ``1.0.10`` CUDA time (small launch-bound states; single ``Sphere`` maps ``1.5×–3.8×``); ``SO3`` sampling ``1.25×–1.31×`` vs. its initial cuSOLVER-SVD baseline (``SO3`` is new in ``2.0``); ``PoincareBall`` moderate ``c`` cuts CUDA peak memory ``1.66×–2.35×`` (up to ``~3.4`` ULP error in ``float32`` normal range); ``ProductManifold`` batched ``SO3``/``PoincareBall`` is ``5.3×–8.0×`` faster on CUDA (up to ``7.0×``/``7.5×`` ``no_grad`` peak memory for 2–8 batched factors, ``<= 1.8×`` with autograd)

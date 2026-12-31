@@ -304,7 +304,8 @@ singleton axes on ``t`` as per-sample times when ``t.shape[0]`` matches ``target
   ``Sphere.projx`` promotes integer inputs and rejects complex inputs (``TypeError``);
   ``Euclidean.logmap`` returns exact ``int64`` /
   ``float64`` for integers and rejects complex tensors (``TypeError``); ``geodesic()`` accepts a 0-D CPU
-  scalar ``t`` with non-CPU endpoints across all manifolds (1-D cross-device ``t`` still raises
+  scalar ``t`` with non-CPU endpoints on every manifold (plain ``Euclidean`` under ``torch.compile`` with
+  ``vmap`` / ``jacfwd`` still needs ``t`` on the endpoint device; a 1-D cross-device ``t`` still raises
   ``RuntimeError``).
 
 7. Examples Breaking Defaults
