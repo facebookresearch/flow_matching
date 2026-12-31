@@ -108,7 +108,7 @@ Half-Precision Accumulation & Return Dtype Policy
      - Half-precision intermediates promoted to ``float32``; extreme VP (``max(|beta_min|, |beta_max|) > 1e30`` or ``< 1e-30``) widened to ``float64``/``complex128``
      - Matches PyTorch promotion of operands and ``t``
    * - :func:`~flow_matching.path.sinkhorn_plan`
-     - ``float32`` for half/``float32``, ``float64`` for ``float64``; off MPS, unnormalized ``sq_euclidean`` uses ``float64`` when ``x_0.numel() <= 1M`` or ``B*B*D <= 16M``, and normalized Euclidean with ``reg < 1e-3`` uses ``float64`` cost scaling
+     - ``float32`` for half/``float32``, ``float64`` for ``float64``; off MPS, unnormalized ``sq_euclidean`` uses ``float64`` when ``x_0.numel() <= 1M`` or ``B*B*D <= 16M``, and normalized Euclidean with ``reg < 1e-3`` runs pairwise cost, normalization, and centering in ``float64`` (Sinkhorn iterations stay in ``float32``)
      - Matches promoted input floating dtype
    * - :class:`~flow_matching.utils.manifolds.Sphere` / :class:`~flow_matching.utils.manifolds.PoincareBall` / :class:`~flow_matching.utils.manifolds.SO3` / :class:`~flow_matching.utils.manifolds.FlatTorus`
      - ``Sphere`` ``projx``/``proju`` use ``float32`` (``fp16``) / ``float64`` off MPS (``bf16``/``fp32``); ``PoincareBall`` keeps moderate ``1e-12 <= c <= 1e12`` in ``float32`` (``expmap`` ``c != 1`` and extreme ``c`` in ``float64`` off MPS); ``SO3.projx`` uses 4-sweep (``fp32``/half) or 5-sweep (``fp64``) Jacobi; ``FlatTorus.logmap`` promotes half inputs before ``y - x``
@@ -143,7 +143,13 @@ Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
     ``inf``/``NaN`` ``grad_out``), optimizer gradients are non-finite and ``GradScaler`` skips the step.
   - In ``MixtureDiscreteProbPath.posterior_to_velocity``, exact point-mass ``0 * inf -> 0`` applies when
     the point mass is concentrated at ``x_t``; a point mass at ``j != x_t`` at ``t = 1`` yields
-    ``[-inf, +inf, NaN]``. Last-axis sums equal ``0`` for **finite** rates (up to roundoff).
+    ``[-inf, +inf, NaN]``. Last-axis sums equal ``0`` for **finite** rates (up to roundoff). For
+    built-in ``CondOTScheduler`` and ``PolynomialConvexScheduler``, ``float16`` softmax is promoted to
+    ``float32`` before rate scaling even when ``t`` is ``float16``, preserving small tail values; however,
+    casting the final output back to ``float16`` can still introduce large relative CTMC row-sum errors
+    when many tiny off-diagonal rates round to ``0`` or ``2**-24`` (promote ``t`` to ``float32`` *before*
+    calling ``posterior_to_velocity``, rather than casting the returned tensor afterward, to retain small
+    rates and keep row-sum residuals near ``float32`` precision).
 
 - ``ConditionalFlowMatchingLoss``:
 
@@ -163,15 +169,28 @@ Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
   - With ``normalize_cost=True``, pairwise cost spread depends on both dimension and data geometry (often
     shrinking in high dimensions); on CIFAR-10-sized images (``3 * 32 * 32``), ``reg ≈ 0.002`` is a useful
     starting point to tune rather than a fixed guarantee.
+  - For ``float32`` / half inputs with ``reg < 1e-3``, only pairwise cost, normalization, and centering
+    run in ``float64`` (off MPS), while Sinkhorn iterations remain in ``float32`` with the 40-step
+    annealing cap; logarithmic annealing expansion for very small ``reg < 0.5 / 2**10`` is ``float64``-only
+    so unrolled ``float32`` gradients do not overflow.
 
-- ``MixtureDiscreteEulerSolver`` partial vs. terminal sampling: the final integration step
-  (``i == n_steps - 1``) always applies a terminal denoising jump (``x_t = x_1``), even when
-  ``time_grid[-1] < 1.0``. Passing a truncated grid such as ``torch.tensor([0.0, 0.25])`` returns
-  denoised target predictions rather than the path marginal at ``t = 0.25``. To sample an intermediate
-  state at ``t = 0.25``, ensure the requested checkpoint maps to an integration step **before the final
-  step** — either pass an explicit grid with ``step_size=None`` and at least one later time point
-  (e.g., ``torch.tensor([0.0, 0.25, 0.5])`` or ``[0.0, 0.25, 1.0]``), or align ``step_size`` so ``0.25``
-  does not snap to the final step — with ``return_intermediates=True``, and index that checkpoint.
+- ``MixtureDiscreteEulerSolver`` partial vs. terminal sampling: by default (``denoise_final_step=True``),
+  the final integration step (``i == n_steps - 1``) applies a terminal denoising jump (``x_t = x_1``),
+  even when ``time_grid[-1] < 1.0``. Passing a truncated grid such as ``torch.tensor([0.0, 0.25])`` with
+  the default returns denoised target predictions rather than the path marginal at ``t = 0.25``. You have
+  two options to inspect an intermediate CTMC state at ``t < 1.0``:
+
+  - Pass keyword-only ``denoise_final_step=False`` so the final step runs a regular CTMC Euler step
+    instead of denoising (note: with ``denoise_final_step=False``, even at ``time_grid[-1] == 1.0`` a
+    coordinate may remain un-jumped, and a shorter run matches a longer run's checkpoint at
+    ``time_grid[-1]`` only when both runs share the same discretization points and random draws up to
+    ``time_grid[-1]`` — for example, with ``step_size=0.3``, ``[0.0, 0.4]`` ends at ``0.4`` whereas
+    ``[0.0, 0.4, 1.0]`` snaps the ``0.4`` checkpoint to ``0.3``).
+  - Or keep ``denoise_final_step=True`` and ensure the requested checkpoint maps to an integration step
+    **before the final step** — either pass an explicit grid with ``step_size=None`` and at least one
+    later time point (e.g., ``torch.tensor([0.0, 0.25, 0.5])`` or ``[0.0, 0.25, 1.0]``), or align
+    ``step_size`` so ``0.25`` does not snap to the final step — with ``return_intermediates=True``, and
+    index that checkpoint.
 - ``Sphere.projx``: normalizes finite nonzero vectors to unit L2 norm without overflow or underflow
   for input L2 norms in ``~1e-154`` to ``1e154`` in ``float64``.
 
@@ -221,7 +240,9 @@ ODE Tolerance Validation & Fixed-Step Adams Caveat
   ``step_size=None`` on custom grids or with a static ``step_size`` on the default ``[0, 1]`` grid;
   pairing a custom ``time_grid`` with ``step_size`` runs host subdivision and breaks the graph (precompute
   the grid and pass ``step_size=None``, or allow graph breaks). Symbolic ``num_steps`` in ``time_samplers``
-  requires PyTorch ``>= 2.6``.
+  and symbolic ``num_iters`` in ``sinkhorn_plan`` / ``sample_ot_coupling`` (when annealing with
+  ``reg < 0.5``) require PyTorch ``>= 2.6`` (on PyTorch ``2.1``–``2.5``, keep ``num_iters`` static inside
+  a wrapper such as ``torch.compile(lambda x, y: sinkhorn_plan(x, y, num_iters=12), ...)``).
 
 - **Instance override & constructor rules on older PyTorch:**
 

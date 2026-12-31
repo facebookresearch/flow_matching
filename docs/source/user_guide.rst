@@ -184,8 +184,9 @@ For discrete sequences over a vocabulary of size :math:`V`, sample conditional m
     )
     sampled_tokens = solver.sample(x_init=torch.randint(0, vocab_size, (4, 6)), step_size=0.1)
 
-    # To inspect a true intermediate CTMC state at t = 0.25 (rather than the final-step
-    # denoising jump to x_1 that a truncated grid [0.0, 0.25] performs), align the
+    # To inspect a true intermediate CTMC state at t = 0.25 (rather than the default
+    # denoise_final_step=True denoising jump to x_1 that a truncated grid [0.0, 0.25]
+    # performs), either pass denoise_final_step=False on [0.0, 0.25] or align the
     # requested time with a non-terminal step (e.g. step_size=0.05 on [0.0, 0.25, 1.0],
     # or an explicit grid with step_size=None such as [0.0, 0.25, 0.5]):
     traj = solver.sample(
@@ -308,7 +309,7 @@ complete ``preserve_time_dtype`` matrix, endpoint ``NaN`` rules, and ``torch.com
    * - ``MixtureDiscreteEulerSolver``
      - 1-D vector ``(B,)``
      - **Probabilities** (post-softmax), shape ``(*x.shape, V)``
-     - Requires ``time_grid`` within ``[0, 1]`` and standard floating-point ``dtype_categorical`` (``float16``, ``bfloat16``, ``float32``, or ``float64``). Supply ``source_distribution_p`` whenever ``div_free > 0`` (unnormalized weights with ``|sum - 1| > 2^-10`` are normalized once per ``sample()`` in ``float64`` while the buffer keeps the weights as given; negative ``div_free`` raises ``ValueError``). The final integration step always applies a terminal denoising jump to ``x_1`` even if ``time_grid[-1] < 1.0``; to obtain a true intermediate state at ``t < 1.0``, ensure the checkpoint maps to a non-terminal step (use ``step_size=None`` on an explicit grid with a later step, or align ``step_size`` so ``t`` does not snap to the final step) with ``return_intermediates=True``.
+     - Requires ``time_grid`` within ``[0, 1]`` (defaults to ``None`` -> ``[0.0, 1.0]``) and standard floating-point ``dtype_categorical`` (``float16``, ``bfloat16``, ``float32``, or ``float64``). Supply ``source_distribution_p`` whenever ``div_free > 0`` (unnormalized weights with ``|sum - 1| > 2^-10`` are normalized once per ``sample()`` in ``float64`` while the buffer keeps the weights as given; negative ``div_free`` raises ``ValueError``). By default (``denoise_final_step=True``), the final integration step applies a terminal denoising jump to ``x_1`` even if ``time_grid[-1] < 1.0``; pass keyword-only ``denoise_final_step=False`` for a regular CTMC final step, or map the requested checkpoint to a non-terminal step with ``return_intermediates=True``.
    * - ``ConditionalFlowMatchingLoss``
      - 1-D ``(B,)`` or 2-D ``(B, 1)`` via ``PathSample.t``
      - Model prediction matching ``PathSample`` target shape (does **not** call ``manifold.proju``)

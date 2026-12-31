@@ -180,6 +180,11 @@ returning the promoted snapshot dtype for ``return_intermediates=True`` whenever
 
 - **Consumed solver kwargs:** ``batched_divergence``, ``preserve_time_dtype``, and ``widen_model_input``
   are now consumed by the solvers instead of forwarded in ``**model_extras``.
+- Default ``time_grid=None`` across all solvers: ``ODESolver.sample``, ``ODESolver.compute_likelihood``,
+  ``MixtureDiscreteEulerSolver.sample``, and ``RiemannianODESolver.sample`` now default to
+  ``time_grid: Optional[Tensor] = None`` (matching ``SDESolver.sample``), removing shared mutable default
+  ``Tensor`` objects while preserving the default dtype active when ``flow_matching.solver`` was imported
+  (``float32`` unless ``torch.set_default_dtype`` was called beforehand).
 - ``RiemannianODESolver`` integer ``x_init``: integer ``x_init`` is now promoted to at least ``float32``
   for both ``projx=True`` and ``projx=False``.
 - ``ODESolver`` ``float64`` grids & ``explicit_adams``: ``float64`` states automatically promote
@@ -241,8 +246,16 @@ singleton axes on ``t`` as per-sample times when ``t.shape[0]`` matches ``target
   relative to ``1.0.10`` across all ``t`` dtypes, fixing the sampled target distribution where ``1 - t``
   previously rounded to ``1`` (for example ``bfloat16`` ``t = 2**-9``), and changing target probabilities
   for custom schedulers where ``sigma_t != 1 - alpha_t``.
+- ``MixtureDiscreteProbPath.posterior_to_velocity``: built-in ``CondOTScheduler`` and
+  ``PolynomialConvexScheduler`` now promote ``float16`` softmax to ``float32`` before rate scaling even
+  when ``t`` is ``float16`` (preserving small tail rates; pass ``t.float()`` before calling if you need
+  ``float32`` output with near-zero CTMC row-sum residual).
 - ``MixtureDiscreteEulerSolver.sample``:
 
+  - Keyword-only ``denoise_final_step: bool = True`` controls the final integration step: by default
+    (``denoise_final_step=True``) the final step applies a terminal denoising jump (``x_t = x_1``) even
+    when ``time_grid[-1] < 1.0``; pass ``denoise_final_step=False`` to run a regular CTMC Euler step on
+    the final step instead (see :doc:`numerics_and_dtypes` for prefix-discretization alignment).
   - At ``k_t == 0`` with ``div_free > 0``, replaced the singular step with the per-coordinate entrance
     marginal ``(1 - k_next) * p0 + k_next * p_{1|0}``.
   - For ``div_free == 0``, draws uniforms and jump probabilities in ``float64`` off MPS (``float32`` on
@@ -290,7 +303,9 @@ singleton axes on ``t`` as per-sample times when ``t.shape[0]`` matches ``target
 - **Manifolds:** ``FlatTorus.projx`` and ``expmap`` wrap strictly into half-open ``[0, 2 * pi)``;
   ``Sphere.projx`` promotes integer inputs and rejects complex inputs (``TypeError``);
   ``Euclidean.logmap`` returns exact ``int64`` /
-  ``float64`` for integers and rejects complex tensors (``TypeError``).
+  ``float64`` for integers and rejects complex tensors (``TypeError``); ``geodesic()`` accepts a 0-D CPU
+  scalar ``t`` with non-CPU endpoints across all manifolds (1-D cross-device ``t`` still raises
+  ``RuntimeError``).
 
 7. Examples Breaking Defaults
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

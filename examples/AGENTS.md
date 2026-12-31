@@ -12,7 +12,7 @@ examples/
 │   ├── submitit_train.py       # SLURM multi-node launcher
 │   ├── train_arg_parser.py     # CLI arguments
 │   ├── load_model_checkpoint.ipynb
-│   ├── requirements.txt        # submitit, torchmetrics[image], torchvision
+│   ├── requirements.txt        # Pillow, submitit, torch>=2.5.0, torchdiffeq>=0.2.4, torchmetrics[image], torchvision
 │   ├── models/                 # unet.py, discrete_unet.py, ema.py, model_configs.py, nn.py
 │   └── training/               # train_loop.py, eval_loop.py, load_and_save.py, checkpoint_download.py, grad_scaler.py,
 │                               # edm_time_discretization.py, distributed_mode.py, data_transform.py

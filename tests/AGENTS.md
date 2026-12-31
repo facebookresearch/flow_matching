@@ -13,12 +13,12 @@ tests/
 ├── test_core_branch_coverage.py    # Whole-package branch coverage regression suite
 ├── test_no_runtime_asserts.py      # python -O runtime validation checks
 ├── test_postmerge_v2_polish.py     # Cross-module solver/path/geodesic regression suite
-├── test_typing_and_package.py      # PEP 561 py.typed & ABC typing checks
+├── test_typing_and_package.py      # PEP 561 py.typed, ABC typing & downstream mypy --strict across all 45 public exports
 ├── test_*.py                       # Targeted regression suites (affine batch, discrete checkpoints, generalized KL, manifolds & schedulers hardening, Riemannian time origin, sphere expmap, tensor likelihood trace, VP conditioning)
 ├── examples/                       # Example smoke, checkpoint/text security, DDP/real-deps, notebook math, image/text reliability & UNet hardening, Rotary & time-factor tests
 ├── loss/                           # test_cfm_loss.py, test_generalized_loss.py, test_generalized_kl_expm1_validation.py
 ├── path/                           # Path, scheduler, schedule_transform, time_samplers, ot_coupling, geodesic fast path, mixture broadcast/dtypes, CPU scalar time & half subnormals
-├── repo/                           # Repo hygiene, packaging/sdist, setup/docs security, workflow security
+├── repo/                           # Community templates, repo hygiene, packaging/sdist, setup/docs security, workflow security
 ├── solver/                         # ODE (incl. batched_divergence, explicit_adams, adaptive nonfinite, validation), SDE (incl. precompute & compile), discrete (incl. fast paths, lifecycle & normalization), Riemannian (incl. vmap & validation), get_nearest_times
 └── utils/                          # Manifolds (SO3, PoincareBall, FlatTorus, Sphere, Euclidean, ProductManifold, dist & hardening), CFGModelWrapper, utils, categorical
 ```
