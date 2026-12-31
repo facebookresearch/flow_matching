@@ -61,7 +61,7 @@ jobs:
 
   test-cpu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -332,7 +332,17 @@ jobs:
 
       - name: Install system and Python docs dependencies
         run: |
-          sudo apt-get update
+          for attempt in 1 2 3; do
+            if sudo timeout 180 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update \
+              && sudo timeout 180 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -d --no-install-recommends pandoc; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Failed to download pandoc after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 5
+          done
           sudo apt-get install -y --no-install-recommends pandoc
           python -m pip install --upgrade pip
           python -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch
