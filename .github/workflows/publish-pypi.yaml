@@ -1,0 +1,275 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    if: github.event.release.draft == false && github.event.release.prerelease == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release commit is an ancestor of origin/main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify release tag matches package __version__ and CHANGELOG.md
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          python - <<'EOF'
+          import ast
+          import os
+          import pathlib
+          import re
+
+          ref = os.environ.get("RELEASE_REF", "")
+          prefix = "refs/tags/v"
+          if not ref.startswith(prefix):
+              raise SystemExit(
+                  f"Expected release ref starting with {prefix!r}, got {ref!r}."
+              )
+          tag_version = ref[len(prefix) :]
+
+          init_path = pathlib.Path("flow_matching/__init__.py")
+          tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+          pkg_version = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  if any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets):
+                      pkg_version = ast.literal_eval(node.value)
+              elif (
+                  isinstance(node, ast.AnnAssign)
+                  and isinstance(node.target, ast.Name)
+                  and node.target.id == "__version__"
+                  and node.value is not None
+              ):
+                  pkg_version = ast.literal_eval(node.value)
+
+          if not isinstance(pkg_version, str) or not pkg_version.strip():
+              raise SystemExit("Could not parse __version__ from flow_matching/__init__.py.")
+          if tag_version != pkg_version:
+              raise SystemExit(
+                  f"Release tag version {tag_version!r} does not match "
+                  f"flow_matching.__version__ ({pkg_version!r})."
+              )
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading_re = re.compile(rf"^## \[{re.escape(pkg_version)}\](?:\s|$)", re.M)
+          if heading_re.search(changelog) is None:
+              raise SystemExit(
+                  f"CHANGELOG.md is missing a release heading for [{pkg_version}]."
+              )
+          print(f"Verified release tag v{tag_version} matches __version__ and CHANGELOG.md.")
+          EOF
+
+      - name: Build sdist and wheel and run strict metadata checks
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          PIP_CONSTRAINT: .github/release-constraints.txt
+        run: |
+          python -m pip install -c .github/release-constraints.txt pip build twine
+          python -m build
+          twine check --strict dist/*
+          python - <<'EOF'
+          import glob
+          import os
+          import tarfile
+          import zipfile
+          from email.parser import BytesParser
+          from email.policy import default
+
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+          from packaging.version import Version
+
+          tag_version = os.environ["RELEASE_REF"].removeprefix("refs/tags/v")
+          parsed_version = Version(tag_version)
+          assert str(parsed_version) == tag_version, f"Non-canonical PEP 440 version: {tag_version!r}"
+          assert not parsed_version.is_prerelease and not parsed_version.is_devrelease, (
+              f"Refusing to publish prerelease/dev version to production PyPI: {tag_version!r}"
+          )
+
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_names = [m.name.split("/", 1)[1] for m in tf.getmembers() if "/" in m.name]
+              bad_sdist = [
+                  n
+                  for n in sdist_names
+                  if n in ("tests", "examples", "docs")
+                  or n.startswith(("tests/", "examples/", "docs/"))
+              ]
+              assert not bad_sdist, f"Unexpected non-library files in sdist: {bad_sdist}"
+              for req in (
+                  "LICENSE",
+                  "README.md",
+                  "CHANGELOG.md",
+                  "MANIFEST.in",
+                  "pyproject.toml",
+                  "setup.py",
+                  "flow_matching/py.typed",
+                  "flow_matching/loss/cfm_loss.py",
+              ):
+                  assert req in sdist_names, f"Missing {req} in sdist"
+
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              bad_whl = [n for n in names if n.startswith(("tests/", "examples/", "docs/"))]
+              assert not bad_whl, f"Unexpected non-library files in wheel: {bad_whl}"
+              assert "flow_matching/py.typed" in names
+              assert any(
+                  n.endswith((".dist-info/LICENSE", "licenses/LICENSE")) for n in names
+              )
+              meta_names = [n for n in names if n.endswith(".dist-info/METADATA")]
+              assert len(meta_names) == 1
+              meta = BytesParser(policy=default).parsebytes(zf.read(meta_names[0]), headersonly=True)
+              assert meta["Version"] == tag_version, (meta["Version"], tag_version)
+              assert meta["Requires-Python"] == ">=3.10.0", meta["Requires-Python"]
+              classifiers = meta.get_all("Classifier", [])
+              assert "License :: OSI Approved :: MIT License" not in classifiers
+              assert "Typing :: Typed" in classifiers
+              requirements = list(map(Requirement, meta.get_all("Requires-Dist", [])))
+              core_reqs = {
+                  canonicalize_name(r.name): str(r.specifier)
+                  for r in requirements
+                  if not r.marker or r.marker.evaluate({"extra": ""})
+              }
+              assert core_reqs.get("torch") == ">=2.1.2", core_reqs
+          print(f"Verified release artifacts for flow_matching {tag_version}.")
+          EOF
+
+      - name: Smoke-test built wheel and sdist outside checkout
+        run: |
+          SMOKE_ROOT=$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypi-release-smoke.XXXXXX")
+          trap 'rm -rf "$SMOKE_ROOT"' EXIT
+
+          python -m venv "$SMOKE_ROOT/whl-venv"
+          "$SMOKE_ROOT/whl-venv/bin/python" -m pip install --upgrade pip
+          "$SMOKE_ROOT/whl-venv/bin/python" -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch
+          "$SMOKE_ROOT/whl-venv/bin/python" -m pip install -c .github/ci-constraints.txt dist/*.whl
+
+          python -m venv "$SMOKE_ROOT/sdist-venv"
+          "$SMOKE_ROOT/sdist-venv/bin/python" -m pip install --upgrade pip
+          "$SMOKE_ROOT/sdist-venv/bin/python" -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch
+          "$SMOKE_ROOT/sdist-venv/bin/python" -m pip install -c .github/ci-constraints.txt dist/*.tar.gz
+
+          (
+          cd "$SMOKE_ROOT"
+          for VENV_NAME in whl-venv sdist-venv; do
+            "$SMOKE_ROOT/$VENV_NAME/bin/python" -I - <<'EOF'
+          import importlib.metadata
+          import importlib.util
+          import pathlib
+          import torch
+          import flow_matching
+          from flow_matching.loss import ConditionalFlowMatchingLoss, MixturePathGeneralizedKL
+          from flow_matching.path import (
+              CondOTProbPath,
+              MixtureDiscreteProbPath,
+              sample_ot_coupling,
+              sinkhorn_plan,
+          )
+          from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+          from flow_matching.solver import ODESolver, SDESolver
+          from flow_matching.utils import CFGModelWrapper, ModelWrapper
+          from flow_matching.utils.manifolds import FlatTorus, PoincareBall, ProductManifold, SO3, Sphere
+
+          pkg_path = pathlib.Path(flow_matching.__file__).resolve()
+          assert "site-packages" in pkg_path.parts, pkg_path
+          assert (pkg_path.parent / "py.typed").is_file()
+          assert flow_matching.__version__ == importlib.metadata.version("flow_matching")
+          for opt in ("tqdm", "torchvision", "datasets", "wandb"):
+              assert importlib.util.find_spec(opt) is None, f"Unexpected optional pkg: {opt}"
+
+          path = CondOTProbPath()
+          sample = path.sample(x_0=torch.zeros(2, 3), x_1=torch.ones(2, 3), t=torch.tensor([0.25, 0.75]))
+          assert torch.isfinite(ConditionalFlowMatchingLoss(path=path)(torch.zeros(2, 3), sample))
+
+          class _ZeroModel(ModelWrapper):
+              def forward(self, x, t, **extras):
+                  return torch.zeros_like(x)
+
+          out = ODESolver(_ZeroModel(torch.nn.Identity())).sample(
+              x_init=torch.ones(2, 3), step_size=0.5, method="euler"
+          )
+          assert torch.allclose(out, torch.ones(2, 3))
+          sde_out = SDESolver(_ZeroModel(torch.nn.Identity()), CondOTScheduler()).sample(
+              x_init=torch.zeros(2, 3), step_size=0.5, method="euler_maruyama", diffusion_coeff=0.1
+          )
+          assert sde_out.shape == (2, 3) and bool(torch.isfinite(sde_out).all())
+          dpath = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=2.0))
+          kl = MixturePathGeneralizedKL(dpath)(
+              logits=torch.zeros(2, 3, 4),
+              x_1=torch.zeros(2, 3, dtype=torch.long),
+              x_t=torch.ones(2, 3, dtype=torch.long),
+              t=torch.tensor([0.2, 0.8]),
+          )
+          assert torch.isfinite(kl)
+          cfg_out = CFGModelWrapper(
+              _ZeroModel(torch.nn.Identity()), uncond_kwargs={"y": None}, guidance_scale=1.5
+          )(torch.zeros(2, 3), torch.tensor([0.5, 0.5]), y=torch.zeros(2, dtype=torch.long))
+          assert cfg_out.shape == (2, 3)
+          assert sinkhorn_plan(torch.zeros(4, 2), torch.ones(4, 2)).shape == (4, 4)
+          assert sample_ot_coupling(torch.zeros(4, 2), torch.ones(4, 2))[0].shape == (4, 2)
+          assert ProductManifold((Sphere(), 3), (FlatTorus(), 1)).projx(
+              torch.tensor([[1.0, 0.0, 0.0, 0.5]])
+          ).shape == (1, 4)
+          assert torch.allclose(SO3().projx(SO3.from_matrix(torch.eye(3).unsqueeze(0))), SO3.from_matrix(torch.eye(3).unsqueeze(0)))
+          assert torch.allclose(PoincareBall().projx(torch.zeros(2, 3)), torch.zeros(2, 3))
+          print("Release smoke test passed from:", pkg_path)
+          EOF
+          done
+          )
+
+      - name: Upload verified distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-pypi:
+    needs: [build-and-verify]
+    if: github.event_name == 'release' && github.event.action == 'published' && github.event.release.draft == false && github.event.release.prerelease == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/flow-matching
+    permissions:
+      id-token: write
+    steps:
+      - name: Download verified distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Publish distributions to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          verify-metadata: true
+          skip-existing: false
+          print-hash: true
+          attestations: true

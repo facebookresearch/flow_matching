@@ -459,6 +459,8 @@ def _find_untrusted_expressions(text: str) -> List[str]:
 _DISALLOWED_TRIGGERS = frozenset({"pull_request_target", "workflow_run"})
 _MAIN_PUSH_EVENT_RE = re.compile(r"^github\.event_name\s*==\s*'push'$")
 _MAIN_PUSH_REF_RE = re.compile(r"^github\.ref\s*==\s*'refs/heads/main'$")
+_RELEASE_EVENT_RE = re.compile(r"^github\.event_name\s*==\s*'release'$")
+_RELEASE_PUBLISHED_ACTION_RE = re.compile(r"^github\.event\.action\s*==\s*'published'$")
 
 
 def _split_top_level_and(expr: str) -> Optional[List[str]]:
@@ -567,6 +569,44 @@ def _has_main_push_guard(job_if: str) -> bool:
     return has_event and has_ref
 
 
+def _has_release_published_guard(job_if: str) -> bool:
+    """Require strict conjunction of github.event_name == 'release' && github.event.action == 'published'."""
+    expr = job_if.strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    if not expr or "${{" in expr or "}}" in expr:
+        return False
+    parts = _split_top_level_and(_strip_outer_parens(expr))
+    if not parts:
+        return False
+    has_event = False
+    has_action = False
+    for part in parts:
+        clause = _strip_outer_parens(part)
+        if not clause:
+            return False
+        if _RELEASE_EVENT_RE.fullmatch(clause):
+            has_event = True
+        elif _RELEASE_PUBLISHED_ACTION_RE.fullmatch(clause):
+            has_action = True
+    return has_event and has_action
+
+
+def _is_static_env_name_value(val: str) -> bool:
+    """Require a non-empty static literal environment name (no `${{ ... }}` expressions)."""
+    stripped = val.strip()
+    return bool(stripped) and "${{" not in stripped and "}}" not in stripped
+
+
+def _has_protected_environment_yaml(env_val: Any) -> bool:
+    if isinstance(env_val, str):
+        return _is_static_env_name_value(env_val)
+    if isinstance(env_val, dict):
+        env_name = env_val.get("name")
+        return isinstance(env_name, str) and _is_static_env_name_value(env_name)
+    return False
+
+
 def _validate_workflow_yaml(text: str, name: str) -> List[str]:
     """Validate workflow security invariants using PyYAML's yaml.safe_load."""
     yaml_mod = importlib.import_module("yaml")
@@ -623,7 +663,16 @@ def _validate_workflow_yaml(text: str, name: str) -> List[str]:
             )
             if has_write:
                 job_if = str(job.get("if", ""))
-                if not _has_main_push_guard(job_if):
+                is_oidc_only = isinstance(job_perms, dict) and job_perms == {
+                    "id-token": "write"
+                }
+                if is_oidc_only and _has_release_published_guard(job_if):
+                    if not _has_protected_environment_yaml(job.get("environment")):
+                        errors.append(
+                            f"{name}: job {job_name!r} grants id-token: write on release "
+                            "without declaring a protected environment"
+                        )
+                elif not _has_main_push_guard(job_if):
                     errors.append(
                         f"{name}: job {job_name!r} grants write permissions without "
                         "a main-branch push guard"
@@ -909,10 +958,104 @@ def _parse_step_fields(
     return uses_val, persist_val, run_texts
 
 
+def _is_oidc_only_perm_fallback(perm_parts: List[str]) -> bool:
+    """Return True iff fallback-parsed permissions grant strictly {'id-token': 'write'}."""
+    cleaned = [p.strip() for p in perm_parts if p.strip()]
+    if not cleaned:
+        return False
+    joined = " ".join(cleaned)
+    if joined.startswith("*") or "write-all" in joined or "<<" in joined:
+        return False
+    if joined.startswith("{"):
+        parsed = _parse_flow_mapping(joined)
+        return len(parsed) == 1 and {
+            _unquote_yaml_scalar(k): _unquote_yaml_scalar(v) for k, v in parsed.items()
+        } == {"id-token": "write"}
+    kv: dict[str, str] = {}
+    for entry in cleaned:
+        if ":" not in entry:
+            return False
+        k, _, v = entry.partition(":")
+        key = _unquote_yaml_scalar(k.strip())
+        val = _unquote_yaml_scalar(v.strip())
+        if not key or not val or val.startswith("*"):
+            return False
+        kv[key] = val
+    return kv == {"id-token": "write"}
+
+
+_YAML_NON_STRING_SCALAR_RE = re.compile(
+    r"^(?:null|~|true|false|yes|no|on|off|"
+    r"\d{4}-\d{2}-\d{2}(?:[tT ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[zZ]|[+-]\d{2}:\d{2})?)?|"
+    r"[+-]?(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d[\d_]*)?|"
+    r"0x[0-9a-fA-F_]+|0o[0-7_]+|[+-]?\.(?:inf|nan))$",
+    re.IGNORECASE,
+)
+_YAML_ALIAS_TOKEN_RE = re.compile(r"(?:^|[\s:,\[\{])\*[A-Za-z0-9_.-]+")
+
+
+def _is_valid_static_env_name_fallback(raw: str) -> bool:
+    """Reject empty, non-string, aliased, anchored, tagged, block-scalar, collection, or dynamic env names."""
+    val = raw.strip()
+    if not val:
+        return False
+    if val[0] in ("*", "&", "!", "|", ">", "[", "{", "?"):
+        return False
+    if "${{" in val or "}}" in val:
+        return False
+    is_quoted = len(val) >= 2 and val[0] in ("'", '"') and val[-1] == val[0]
+    if not is_quoted and _YAML_NON_STRING_SCALAR_RE.fullmatch(val):
+        return False
+    unquoted = _unquote_yaml_scalar(val)
+    return _is_static_env_name_value(unquoted)
+
+
+def _has_protected_env_fallback(env_rhs: str, sub_lines: List[Tuple[int, str]]) -> bool:
+    """Return True iff fallback-parsed job `environment:` names a valid static environment."""
+    rhs = env_rhs.strip()
+    if rhs.startswith(("*", "&", "!", "|", ">", "[")):
+        return False
+    if rhs.startswith("{"):
+        flow_env = " ".join([rhs] + [s.strip() for _, s in sub_lines]).strip()
+        parsed = _parse_flow_mapping(flow_env)
+        if "<<" in parsed or "name" not in parsed:
+            return False
+        return _is_valid_static_env_name_fallback(parsed["name"])
+    if rhs:
+        folded = " ".join([rhs] + [s.strip() for _, s in sub_lines]).strip()
+        return _is_valid_static_env_name_fallback(folded)
+    if not sub_lines:
+        return False
+    child_indent = sub_lines[0][0]
+    name_values: List[str] = []
+    idx = 0
+    while idx < len(sub_lines):
+        sub_ind, sub_text = sub_lines[idx]
+        if sub_ind != child_indent:
+            idx += 1
+            continue
+        m = re.match(r"^(?:['\"])?name(?:['\"])?:\s*(.*)$", sub_text.strip())
+        if m:
+            first_part = m.group(1).strip()
+            parts = [first_part] if first_part else []
+            idx += 1
+            while idx < len(sub_lines) and sub_lines[idx][0] > child_indent:
+                parts.append(sub_lines[idx][1].strip())
+                idx += 1
+            name_values.append(" ".join(parts))
+            continue
+        idx += 1
+    return bool(name_values) and all(
+        _is_valid_static_env_name_fallback(v) for v in name_values
+    )
+
+
 def _extract_job_metadata_fallback(
     lines: List[str],
-) -> List[Tuple[str, str, bool, Optional[str], List[Tuple[int, int, List[str]]]]]:
-    """Extract (job_name, job_if, job_has_write, job_uses, extra_flow_steps) without PyYAML."""
+) -> List[
+    Tuple[str, str, bool, bool, bool, Optional[str], List[Tuple[int, int, List[str]]]]
+]:
+    """Extract (job_name, job_if, job_has_write, job_oidc_only_write, job_has_env, job_uses, extra_flow_steps) without PyYAML."""
     jobs_start = next(
         (
             idx
@@ -957,44 +1100,73 @@ def _extract_job_metadata_fallback(
         raw_jobs.append((cur_job, cur_start_ln, cur_rhs, cur_lines))
 
     results: List[
-        Tuple[str, str, bool, Optional[str], List[Tuple[int, int, List[str]]]]
+        Tuple[
+            str, str, bool, bool, bool, Optional[str], List[Tuple[int, int, List[str]]]
+        ]
     ] = []
     for jname, jstart, jrhs, jlines in raw_jobs:
         job_if = ""
         job_has_write = False
+        job_oidc_only_write = False
+        job_has_env = False
         job_uses: Optional[str] = None
         extra_steps: List[Tuple[int, int, List[str]]] = []
 
         # A job body that is a YAML alias (`pwn: *base`) cannot be read without PyYAML:
         # fail closed and require the main-branch push guard.
         if jrhs.startswith("*"):
-            results.append((jname, job_if, True, job_uses, extra_steps))
+            results.append((jname, job_if, True, False, False, job_uses, extra_steps))
             continue
 
+        # Strip optional leading YAML anchors/tags (`pwn: &x !!map { ... }`) before flow-mapping check.
+        flow_rhs = re.sub(r"^(?:[&!]\S+\s+)+", "", jrhs)
         # Flow-mapping job: `pwn: { runs-on: ..., permissions: write-all, steps: [...] }`
-        if jrhs.startswith("{"):
-            flow_job = " ".join([jrhs] + [ln.strip() for ln in jlines]).strip()
+        if flow_rhs.startswith("{"):
+            flow_job = " ".join([flow_rhs] + [ln.strip() for ln in jlines]).strip()
             parsed_flow = _parse_flow_mapping(flow_job)
             if "if" in parsed_flow:
                 job_if = _unquote_yaml_scalar(parsed_flow["if"])
             if "uses" in parsed_flow:
                 job_uses = _unquote_yaml_scalar(parsed_flow["uses"])
-            if "<<" in parsed_flow:
+            if "environment" in parsed_flow:
+                job_has_env = _has_protected_env_fallback(
+                    parsed_flow["environment"], []
+                )
+            has_merge = "<<" in parsed_flow
+            if has_merge:
                 job_has_write = True
             if "permissions" in parsed_flow:
                 p_val = parsed_flow["permissions"]
                 if (
                     p_val.lstrip().startswith("*")
+                    or "<<" in p_val
+                    or _YAML_ALIAS_TOKEN_RE.search(p_val)
                     or "write-all" in p_val
                     or re.search(
                         r"\bwrite\b", p_val.replace("'", " ").replace('"', " ")
                     )
                 ):
                     job_has_write = True
+                    job_oidc_only_write = (
+                        not has_merge
+                        and "<<" not in p_val
+                        and not _YAML_ALIAS_TOKEN_RE.search(p_val)
+                        and _is_oidc_only_perm_fallback([p_val])
+                    )
             if "steps" in parsed_flow and parsed_flow["steps"].startswith("["):
                 for item_str in _split_flow_sequence_items(parsed_flow["steps"]):
                     extra_steps.append((jstart, 4, [f"    - {item_str}"]))
-            results.append((jname, job_if, job_has_write, job_uses, extra_steps))
+            results.append(
+                (
+                    jname,
+                    job_if,
+                    job_has_write,
+                    job_oidc_only_write,
+                    job_has_env,
+                    job_uses,
+                    extra_steps,
+                )
+            )
             continue
 
         # Block-mapping job: determine prop_indent from the FIRST mapping key line
@@ -1006,9 +1178,20 @@ def _extract_job_metadata_fallback(
                 prop_indent = len(x) - len(xs)
                 break
         if prop_indent is None:
-            results.append((jname, job_if, job_has_write, job_uses, extra_steps))
+            results.append(
+                (
+                    jname,
+                    job_if,
+                    job_has_write,
+                    job_oidc_only_write,
+                    job_has_env,
+                    job_uses,
+                    extra_steps,
+                )
+            )
             continue
 
+        has_merge_key = False
         j_idx = 0
         while j_idx < len(jlines):
             jln = jlines[j_idx]
@@ -1016,16 +1199,43 @@ def _extract_job_metadata_fallback(
             jstp = jln.lstrip()
             if jind == prop_indent:
                 if re.match(r"^(?:['\"])?if(?:['\"])?:", jstp):
-                    job_if = _unquote_yaml_scalar(jstp.split(":", 1)[1].strip())
+                    if_rhs = jstp.split(":", 1)[1].strip()
+                    if_parts = [if_rhs] if if_rhs else []
+                    j_idx += 1
+                    while j_idx < len(jlines):
+                        sub = jlines[j_idx]
+                        sub_ind = len(sub) - len(sub.lstrip())
+                        if sub_ind <= prop_indent:
+                            j_idx -= 1
+                            break
+                        if_parts.append(sub.strip())
+                        j_idx += 1
+                    job_if = _unquote_yaml_scalar(" ".join(if_parts))
                 elif re.match(r"^(?:['\"])?uses(?:['\"])?:", jstp):
                     job_uses = _unquote_yaml_scalar(jstp.split(":", 1)[1].strip())
                 elif re.match(r"^<<\s*:", jstp):
                     # A merge key can bring in `permissions` that the fallback cannot see.
+                    has_merge_key = True
                     job_has_write = True
+                    job_oidc_only_write = False
+                elif re.match(r"^(?:['\"])?environment(?:['\"])?:", jstp):
+                    e_rhs = jstp.split(":", 1)[1].strip()
+                    env_subs: List[Tuple[int, str]] = []
+                    j_idx += 1
+                    while j_idx < len(jlines):
+                        sub = jlines[j_idx]
+                        sub_ind = len(sub) - len(sub.lstrip())
+                        if sub_ind <= prop_indent:
+                            j_idx -= 1
+                            break
+                        env_subs.append((sub_ind, sub.strip()))
+                        j_idx += 1
+                    job_has_env = _has_protected_env_fallback(e_rhs, env_subs)
                 elif re.match(r"^(?:['\"])?permissions(?:['\"])?:", jstp):
                     p_rhs = jstp.split(":", 1)[1].strip()
                     if p_rhs.startswith("*"):
                         job_has_write = True
+                        job_oidc_only_write = False
                     perm_parts = [p_rhs] if p_rhs else []
                     j_idx += 1
                     while j_idx < len(jlines):
@@ -1037,12 +1247,31 @@ def _extract_job_metadata_fallback(
                         perm_parts.append(sub.strip())
                         j_idx += 1
                     perm_blob = " ".join(perm_parts)
-                    if "write-all" in perm_blob or re.search(
-                        r"(?:^|[:\s{,'\"])write(?=$|[\s},'\"])", perm_blob
+                    if (
+                        "<<" in perm_blob
+                        or _YAML_ALIAS_TOKEN_RE.search(perm_blob)
+                        or "write-all" in perm_blob
+                        or re.search(r"(?:^|[:\s{,'\"])write(?=$|[\s},'\"])", perm_blob)
                     ):
                         job_has_write = True
+                        job_oidc_only_write = (
+                            not has_merge_key
+                            and "<<" not in perm_blob
+                            and not _YAML_ALIAS_TOKEN_RE.search(perm_blob)
+                            and _is_oidc_only_perm_fallback(perm_parts)
+                        )
             j_idx += 1
-        results.append((jname, job_if, job_has_write, job_uses, extra_steps))
+        results.append(
+            (
+                jname,
+                job_if,
+                job_has_write,
+                job_oidc_only_write,
+                job_has_env,
+                job_uses,
+                extra_steps,
+            )
+        )
     return results
 
 
@@ -1092,6 +1321,8 @@ def _validate_workflow_text_fallback(text: str, name: str) -> List[str]:
         jname,
         job_if,
         job_has_write,
+        job_oidc_only_write,
+        job_has_env,
         job_uses,
         flow_steps,
     ) in _extract_job_metadata_fallback(lines):
@@ -1102,11 +1333,18 @@ def _validate_workflow_text_fallback(text: str, name: str) -> List[str]:
                 errors.append(
                     f"{name}: job {jname!r} calls unpinned reusable workflow {job_uses!r}"
                 )
-        if job_has_write and not _has_main_push_guard(job_if):
-            errors.append(
-                f"{name}: job {jname!r} grants write permissions without "
-                "a main-branch push guard"
-            )
+        if job_has_write:
+            if job_oidc_only_write and _has_release_published_guard(job_if):
+                if not job_has_env:
+                    errors.append(
+                        f"{name}: job {jname!r} grants id-token: write on release "
+                        "without declaring a protected environment"
+                    )
+            elif not _has_main_push_guard(job_if):
+                errors.append(
+                    f"{name}: job {jname!r} grants write permissions without "
+                    "a main-branch push guard"
+                )
 
     checkout_count = 0
     for start_line, item_indent, item_lines in (
@@ -1188,7 +1426,9 @@ def _collect_action_shas_fallback(
     for wf_name, text in workflows:
         wf_lines = text.splitlines()
         extra_flow_steps: List[Tuple[int, int, List[str]]] = []
-        for _, _, _, job_uses, flow_steps in _extract_job_metadata_fallback(wf_lines):
+        for _, _, _, _, _, job_uses, flow_steps in _extract_job_metadata_fallback(
+            wf_lines
+        ):
             extra_flow_steps.extend(flow_steps)
             if job_uses and "@" in job_uses:
                 action_name, sha = job_uses.rsplit("@", 1)
@@ -1525,9 +1765,100 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"      - uses: actions/checkout@{sha}\n"
                 f"        with: {{ fetch-depth: 0, persist-credentials: false }}\n"
             ),
+            "release_published_oidc_id_token_write_mapping_env": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  build:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment:\n      name: pypi\n      url: https://pypi.org/p/flow-matching\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: pypa/gh-action-pypi-publish@{sha}\n"
+            ),
+            "release_published_oidc_id_token_write_scalar_env": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  build:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: pypi\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: pypa/gh-action-pypi-publish@{sha}\n"
+            ),
+            "release_published_oidc_flow_mapping_job": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  build:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  publish: {{ runs-on: ubuntu-24.04, "
+                f"if: \"github.event_name == 'release' && github.event.action == 'published'\", "
+                f"environment: pypi, permissions: {{ id-token: write }}, "
+                f"steps: [{{ uses: pypa/gh-action-pypi-publish@{sha} }}] }}\n"
+            ),
         }
 
+        release_oidc_job = (
+            f"name: Ex\non:\n  release:\n    types: [published]\n"
+            f"permissions:\n  contents: read\n"
+            f"jobs:\n"
+            f"  publish:\n    runs-on: ubuntu-24.04\n"
+            f"    if: {{guard}}\n"
+            f"    environment: pypi\n"
+            f"    permissions:\n      id-token: write\n"
+            f"    steps:\n"
+            f"      - uses: actions/checkout@{sha}\n"
+            f"        with:\n          persist-credentials: false\n"
+        )
         invalid_cases = {
+            "oidc_release_event_only_guard_rejected": release_oidc_job.format(
+                guard="github.event_name == 'release'"
+            ),
+            "oidc_release_action_only_guard_rejected": release_oidc_job.format(
+                guard="github.event.action == 'published'"
+            ),
+            "oidc_release_guard_mixed_template_rejected": release_oidc_job.format(
+                guard="${{ github.event_name == 'release' }} && "
+                "github.event.action == 'published'"
+            ),
+            "oidc_release_guard_other_action_rejected": release_oidc_job.format(
+                guard="github.event_name == 'release' && github.event.action == 'created'"
+            ),
+            "oidc_non_release_event_guard_rejected": release_oidc_job.format(
+                guard="github.event_name == 'push' && github.event.action == 'published'"
+            ),
+            "flow_oidc_job_dynamic_environment_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish: {{ runs-on: ubuntu-24.04, "
+                f"if: \"github.event_name == 'release' && github.event.action == 'published'\", "
+                f"environment: '${{{{ github.ref_name }}}}', permissions: {{ id-token: write }}, "
+                f"steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
+            "flow_job_permissions_alias_value_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"env:\n  W: &wr write\n"
+                f"jobs:\n"
+                f"  pwn: {{ runs-on: ubuntu-24.04, permissions: {{ contents: *wr }}, "
+                f"steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
+            "flow_job_permissions_merge_key_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"env:\n  M: &wmap {{ contents: write }}\n"
+                f"jobs:\n"
+                f"  pwn: {{ runs-on: ubuntu-24.04, permissions: {{ <<: *wmap }}, "
+                f"steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
             "persist_credentials_under_env": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
                 f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
@@ -2284,6 +2615,300 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"    <<: *base\n"
                 f"    if: always()\n"
             ),
+            "flow_job_merge_key_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  a: &base\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+                f"    permissions:\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  b: {{ <<: *base, if: always() }}\n"
+            ),
+            "flow_job_permissions_alias_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  a:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+                f"    permissions: &w {{ contents: write }}\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  b: {{ runs-on: ubuntu-24.04, permissions: *w, steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
+            "oidc_id_token_write_missing_environment": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_id_token_write_missing_release_guard": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    environment: pypi\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_id_token_write_bypassed_by_or_guard": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published' || true\n"
+                f"    environment: pypi\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_id_token_write_with_contents_write_on_release": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: pypi\n"
+                f"    permissions:\n      id-token: write\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "contents_write_on_release_published_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: pypi\n"
+                f"    permissions:\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_id_token_write_with_contents_read_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: pypi\n"
+                f"    permissions:\n      id-token: write\n      contents: read\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_dynamic_expression_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: ${{{{ '' }}}}\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_mapping_dynamic_expression_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment:\n      name: ${{{{ github.event.release.target_commitish }}}}\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_empty_mapping_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: {{}}\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_url_without_name_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment:\n      url: https://pypi.org/p/flow-matching\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_flow_name_alias_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"env:\n  E: &e ''\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: {{ name: *e }}\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_anchor_empty_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: &e {{}}\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_null_literal_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: null\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_spoofed_name_in_url_block_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment:\n      url: |\n        https://pypi.org/p/flow-matching\n        name: pypi\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_multiline_if_or_true_rejected": (
+                f"name: Ex\non:\n  pull_request:\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"      || true\n"
+                f"    environment: pypi\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "perm_block_merge_key_oidc_rejected": (
+                f"name: Ex\non:\n  pull_request:\n"
+                f"permissions:\n  contents: read\n"
+                f"env:\n  W: &w {{ id-token: write }}\n"
+                f"jobs:\n"
+                f"  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    permissions:\n      <<: *w\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "perm_flow_merge_key_oidc_rejected": (
+                f"name: Ex\non:\n  pull_request:\n"
+                f"permissions:\n  contents: read\n"
+                f"env:\n  W: &w {{ id-token: write }}\n"
+                f"jobs:\n"
+                f"  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    permissions: {{ <<: *w }}\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "perm_block_alias_value_rejected": (
+                f"name: Ex\non:\n  pull_request:\n"
+                f"permissions:\n  contents: read\n"
+                f"env:\n  W: &wr write\n"
+                f"jobs:\n"
+                f"  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    permissions:\n      id-token: *wr\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "anchored_flow_job_write_rejected": (
+                f"name: Ex\non:\n  pull_request:\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  pwn: &x {{ runs-on: ubuntu-24.04, permissions: {{ id-token: write }}, steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
+            "tagged_flow_job_write_rejected": (
+                f"name: Ex\non:\n  pull_request:\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  pwn: &x !!map {{ runs-on: ubuntu-24.04, permissions: {{ id-token: write }}, steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
+            "oidc_env_duplicate_name_empty_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment:\n      name: pypi\n      name: ''\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_duplicate_name_null_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment:\n      name: pypi\n      name:\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_multiline_expr_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment: pypi\n      ${{{{ github.event.release.target_commitish }}}}\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "oidc_env_block_name_multiline_expr_rejected": (
+                f"name: Ex\non:\n  release:\n    types: [published]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  publish:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'release' && github.event.action == 'published'\n"
+                f"    environment:\n      name: pypi\n        ${{{{ github.event.release.target_commitish }}}}\n"
+                f"    permissions:\n      id-token: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
         }
 
         cases_needing_unpinned_error = frozenset(
@@ -2291,6 +2916,34 @@ class TestWorkflowSecurity(unittest.TestCase):
                 "quoted_steps_unpinned_action",
                 "flow_steps_unpinned_action",
                 "flow_steps_apostrophe_unpinned",
+            }
+        )
+        # These cases must fail on the permission rule itself, not because no
+        # step was found or for an unrelated reason.
+        cases_needing_write_guard_error = frozenset(
+            {
+                "anchored_flow_job_write_rejected",
+                "tagged_flow_job_write_rejected",
+                "flow_job_merge_key_write",
+                "flow_job_permissions_alias_write",
+                "flow_job_permissions_alias_value_write",
+                "flow_job_permissions_merge_key_write",
+                "perm_block_merge_key_oidc_rejected",
+                "perm_flow_merge_key_oidc_rejected",
+                "perm_block_alias_value_rejected",
+                "oidc_release_event_only_guard_rejected",
+                "oidc_release_action_only_guard_rejected",
+                "oidc_release_guard_mixed_template_rejected",
+                "oidc_release_guard_other_action_rejected",
+                "oidc_non_release_event_guard_rejected",
+                "oidc_multiline_if_or_true_rejected",
+            }
+        )
+        cases_needing_environment_error = frozenset(
+            {name for name in invalid_cases if name.startswith("oidc_env_")}
+            | {
+                "oidc_id_token_write_missing_environment",
+                "flow_oidc_job_dynamic_environment_rejected",
             }
         )
 
@@ -2313,6 +2966,115 @@ class TestWorkflowSecurity(unittest.TestCase):
                             any("uses unpinned action" in e for e in errs),
                             f"{vname} rejected {case_name} for another reason: {errs}",
                         )
+                    if case_name in cases_needing_write_guard_error:
+                        self.assertTrue(
+                            any("without a main-branch push guard" in e for e in errs),
+                            f"{vname} rejected {case_name} for another reason: {errs}",
+                        )
+                    if case_name in cases_needing_environment_error:
+                        self.assertTrue(
+                            any(
+                                "without declaring a protected environment" in e
+                                for e in errs
+                            ),
+                            f"{vname} rejected {case_name} for another reason: {errs}",
+                        )
+
+        # Direct fallback check: a job whose body is a YAML alias (`b: *base`) fails closed.
+        alias_meta = _extract_job_metadata_fallback(
+            [
+                "jobs:",
+                "  a: &base",
+                "    runs-on: ubuntu-24.04",
+                "  b: *base",
+            ]
+        )
+        alias_by_name = {row[0]: row for row in alias_meta}
+        self.assertTrue(alias_by_name["b"][2])
+        self.assertFalse(alias_by_name["b"][3])
+
+    @unittest.skipUnless(
+        (_WORKFLOWS_DIR / "publish-pypi.yaml").is_file(),
+        "publish-pypi.yaml is not present in this distribution",
+    )
+    def test_publish_workflow_keeps_oidc_out_of_the_build_job(self) -> None:
+        text = (_WORKFLOWS_DIR / "publish-pypi.yaml").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        job_lines: dict[str, List[str]] = {}
+        current: Optional[str] = None
+        for line in lines[lines.index("jobs:") + 1 :]:
+            match = re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)
+            if match:
+                current = match.group(1)
+                job_lines[current] = []
+            elif current is not None:
+                job_lines[current].append(line)
+        self.assertEqual(set(job_lines), {"build-and-verify", "publish-pypi"})
+        build = job_lines["build-and-verify"]
+        publish = job_lines["publish-pypi"]
+
+        # The job that checks out, builds and installs code gets no OIDC token
+        # and no deployment environment, checks main ancestry, pins build tools,
+        # and rejects draft/prerelease releases.
+        build_keys = [ln.split(":", 1)[0].strip() for ln in build if ln[4:5].isalpha()]
+        self.assertNotIn("permissions", build_keys)
+        self.assertNotIn("environment", build_keys)
+        self.assertFalse(any("id-token" in ln for ln in build))
+        for expected_build in (
+            "    if: github.event.release.draft == false && github.event.release.prerelease == false",
+            "          fetch-depth: 0",
+            '        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main',
+            "          PIP_CONSTRAINT: .github/release-constraints.txt",
+            "          path: dist/",
+            "          retention-days: 7",
+        ):
+            self.assertIn(expected_build, build)
+
+        # Verify release-constraints.txt exists and pins exact toolchain versions.
+        rel_constraints = _REPO_ROOT / ".github" / "release-constraints.txt"
+        self.assertTrue(rel_constraints.is_file())
+        pin_lines = [
+            ln.strip()
+            for ln in rel_constraints.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        pinned_pkgs = {
+            ln.split("==", 1)[0].strip().lower(): ln.split("==", 1)[1].strip()
+            for ln in pin_lines
+            if "==" in ln
+        }
+        self.assertEqual(len(pinned_pkgs), len(pin_lines))
+        for pkg in ("pip", "build", "twine", "setuptools"):
+            self.assertIn(pkg, pinned_pkgs)
+            self.assertRegex(pinned_pkgs[pkg], r"^\d+(?:\.\d+)+$")
+
+        # The publish job only downloads the verified dists and uploads them.
+        for expected in (
+            "    needs: [build-and-verify]",
+            "    if: github.event_name == 'release' && github.event.action == 'published' "
+            "&& github.event.release.draft == false && github.event.release.prerelease == false",
+            "    environment:",
+            "      name: pypi",
+            "    permissions:",
+            "      id-token: write",
+            "          attestations: true",
+        ):
+            self.assertIn(expected, publish)
+        publish_steps = [
+            _parse_step_fields(item_lines, item_indent)
+            for _, item_indent, item_lines in _split_step_blocks(publish)
+        ]
+        self.assertEqual(
+            [uses.rsplit("@", 1)[0] if uses else None for uses, _, _ in publish_steps],
+            ["actions/download-artifact", "pypa/gh-action-pypi-publish"],
+        )
+        self.assertEqual([run for _, _, runs in publish_steps for run in runs], [])
+
+        # Tag names are release-controlled: they reach scripts only through env.
+        for _, item_indent, item_lines in _split_step_blocks(lines):
+            for run_text in _parse_step_fields(item_lines, item_indent)[2]:
+                self.assertNotIn("${{", run_text)
+        self.assertIn("  cancel-in-progress: false", lines)
 
 
 if __name__ == "__main__":
