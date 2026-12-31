@@ -1051,6 +1051,348 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                         atol=1e-6,
                     )
 
+    def test_make_fx_differentiable_logits_interior_endpoint_and_nonfinite(
+        self,
+    ) -> None:
+        """make_fx (real/fake/symbolic x pre_dispatch x grad) replays logit and t grads cleanly."""
+        from typing import Literal
+
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def _replay_grad(
+            out: torch.Tensor, inputs: tuple[torch.Tensor, ...]
+        ) -> tuple[torch.Tensor, ...]:
+            # An in-place op inlined into the graph makes backward through a replay
+            # raise; report that as a failed check, not as a test error.
+            try:
+                return torch.autograd.grad(out, inputs)
+            except RuntimeError as exc:
+                self.fail(f"backward through the replayed graph raised: {exc}")
+
+        modes: tuple[Literal["real", "fake", "symbolic"], ...] = (
+            "real",
+            "fake",
+            "symbolic",
+        )
+        z_int = torch.zeros((2, 3, 2), dtype=torch.float64)
+        idx_int = torch.zeros((2, 3), dtype=torch.long)
+        t_int = torch.tensor([0.25, 0.5], dtype=torch.float64)
+        kl_co = MixturePathGeneralizedKL(
+            MixtureDiscreteProbPath(CondOTScheduler()), reduction="sum"
+        )
+        # Closed-form oracle for uniform 2-class aligned logits:
+        # bracket = -0.5, loss = 3 * 0.5 / (1 - t_0) + 3 * 0.5 / (1 - t_1) = 2 + 3 = 5;
+        # d(loss)/dz = [-0.25, +0.25] / (1 - t) per token.
+        exp_loss = torch.tensor(5.0, dtype=torch.float64)
+        exp_gz = torch.tensor([-0.25, 0.25], dtype=torch.float64) / (1.0 - t_int).view(
+            2, 1, 1
+        )
+        exp_gz = exp_gz.expand(2, 3, 2)
+        for mode in modes:
+            for pre_disp in (False, True):
+                for cap_grad in (False, True):
+                    with self.subTest(
+                        case="interior",
+                        mode=mode,
+                        pre_dispatch=pre_disp,
+                        capture_grad=cap_grad,
+                    ):
+                        z_cap = z_int.clone().requires_grad_(cap_grad)
+                        gm = make_fx(kl_co, tracing_mode=mode, pre_dispatch=pre_disp)(
+                            z_cap, idx_int, idx_int.clone(), t_int
+                        )
+                        # Pure bracket must record zero in-place scatter_ ops.
+                        self.assertFalse(
+                            any(
+                                "scatter_" in str(node.target)
+                                for node in gm.graph.nodes
+                            )
+                        )
+                        u = z_int.clone().requires_grad_(True)
+                        out = gm(u, idx_int, idx_int.clone(), t_int)
+                        torch.testing.assert_close(out, exp_loss, rtol=1e-12, atol=0.0)
+                        (gu,) = _replay_grad(out, (u,))
+                        torch.testing.assert_close(gu, exp_gz, rtol=1e-12, atol=0.0)
+
+        # Endpoint replay (aligned point mass at t=1 or t=0 + interior row) with BOTH
+        # differentiable logits AND differentiable time across CondOT, Poly(2), Poly(0.5).
+        x0_ep = torch.zeros((2, 1), dtype=torch.long)
+        lg_ep = torch.tensor(
+            [[[0.0, float("-inf")]], [[0.0, 0.0]]], dtype=torch.float64
+        )
+        t_cap_ep = torch.tensor([0.25, 0.5], dtype=torch.float64)
+        s05 = math.sqrt(0.5)
+        exp_gt1_p05 = 0.25 * (1.0 - 0.5 / s05) / ((s05 - 0.5) ** 2)
+        for sched, t_rep_vals, exp_gt0, exp_gt1 in (
+            (CondOTScheduler(), [1.0, 0.5], 0.0, 2.0),
+            (PolynomialConvexScheduler(n=2.0), [1.0, 0.5], 0.0, 20.0 / 9.0),
+            (PolynomialConvexScheduler(n=0.5), [0.0, 0.5], 0.0, exp_gt1_p05),
+        ):
+            kl_ep = MixturePathGeneralizedKL(
+                MixtureDiscreteProbPath(sched), reduction="sum"
+            )
+            t_rep = torch.tensor(t_rep_vals, dtype=torch.float64)
+            u_ref = lg_ep.clone().requires_grad_(True)
+            t_ref = t_rep.clone().requires_grad_(True)
+            gu_ref, gt_ref = torch.autograd.grad(
+                kl_ep(u_ref, x0_ep, x0_ep.clone(), t_ref), (u_ref, t_ref)
+            )
+            for mode in modes:
+                for pre_disp in (False, True):
+                    with self.subTest(
+                        case="endpoint",
+                        sched=type(sched).__name__,
+                        mode=mode,
+                        pre_dispatch=pre_disp,
+                    ):
+                        gm = make_fx(kl_ep, tracing_mode=mode, pre_dispatch=pre_disp)(
+                            lg_ep, x0_ep, x0_ep.clone(), t_cap_ep
+                        )
+                        u_in = lg_ep.clone().requires_grad_(True)
+                        t_in = t_rep.clone().requires_grad_(True)
+                        out_ep = gm(u_in, x0_ep, x0_ep.clone(), t_in)
+                        gu_ep, gt_ep = _replay_grad(out_ep, (u_in, t_in))
+                        torch.testing.assert_close(
+                            gu_ep, gu_ref, rtol=1e-12, atol=1e-12
+                        )
+                        torch.testing.assert_close(
+                            gt_ep, gt_ref, rtol=1e-12, atol=1e-12
+                        )
+                        self.assertEqual(gt_ep[0].item(), exp_gt0)
+                        torch.testing.assert_close(
+                            gt_ep[1],
+                            torch.tensor(exp_gt1, dtype=torch.float64),
+                            rtol=1e-12,
+                            atol=0.0,
+                        )
+
+        # Non-finite (-inf, +inf, NaN) logit row keeps NaN gradient on bad row even when
+        # make_fx captures with logits.requires_grad=True (_ZeroSafeNanPropagateTraceFn).
+        for mode in modes:
+            for cap_grad in (False, True):
+                for pre_disp in (False, True):
+                    for bad_val in (float("-inf"), float("inf"), float("nan")):
+                        with self.subTest(
+                            case="nonfinite_logits",
+                            mode=mode,
+                            capture_grad=cap_grad,
+                            pre_dispatch=pre_disp,
+                            bad_val=bad_val,
+                        ):
+                            z_cap = z_int.clone().requires_grad_(cap_grad)
+                            gm = make_fx(
+                                kl_co, tracing_mode=mode, pre_dispatch=pre_disp
+                            )(z_cap, idx_int, idx_int.clone(), t_int)
+                            u_nf = torch.zeros((2, 3, 2), dtype=torch.float64)
+                            u_nf[0] = bad_val
+                            u_nf.requires_grad_(True)
+                            (gu_nf,) = _replay_grad(
+                                gm(u_nf, idx_int, idx_int.clone(), t_int), (u_nf,)
+                            )
+                            self.assertTrue(torch.isnan(gu_nf[0]).all())
+                            torch.testing.assert_close(
+                                gu_nf[1], exp_gz[1], rtol=1e-12, atol=0.0
+                            )
+
+        # Endpoint capture with requires_grad=True, Poly(2) zero_rate_inf, half/fp32, custom ConvexScheduler.
+        for dt_m in (torch.float16, torch.bfloat16, torch.float32):
+            z_dt = torch.zeros((2, 2, 3), dtype=dt_m)
+            i_dt = torch.zeros((2, 2), dtype=torch.long)
+            t_dt = torch.tensor([0.25, 0.5], dtype=dt_m)
+            gm_dt = make_fx(kl_co, tracing_mode="real", pre_dispatch=False)(
+                z_dt.clone().requires_grad_(True), i_dt, i_dt.clone(), t_dt
+            )
+            u_dt = z_dt.clone().requires_grad_(True)
+            (gu_dt,) = _replay_grad(gm_dt(u_dt, i_dt, i_dt.clone(), t_dt), (u_dt,))
+            u_dt_r = z_dt.clone().requires_grad_(True)
+            (gu_dt_r,) = torch.autograd.grad(
+                kl_co(u_dt_r, i_dt, i_dt.clone(), t_dt), (u_dt_r,)
+            )
+            torch.testing.assert_close(gu_dt, gu_dt_r, rtol=1e-3, atol=1e-3)
+
+        kl_p2 = MixturePathGeneralizedKL(
+            MixtureDiscreteProbPath(PolynomialConvexScheduler(n=2.0)), reduction="sum"
+        )
+        z_zri = torch.tensor(
+            [[[0.0, float("-inf")]], [[0.0, 0.0]]], dtype=torch.float64
+        )
+        x1_zri = torch.tensor([[1], [0]], dtype=torch.long)
+        xt_zri = torch.tensor([[0], [0]], dtype=torch.long)
+        gm_zri = make_fx(kl_p2, tracing_mode="real", pre_dispatch=False)(
+            z_zri.clone().requires_grad_(True),
+            x1_zri,
+            xt_zri,
+            t_cap_ep.clone().requires_grad_(True),
+        )
+        u_zri = z_zri.clone().requires_grad_(True)
+        t_zri = torch.tensor([0.0, 0.5], dtype=torch.float64, requires_grad=True)
+        gu_zri, gt_zri = _replay_grad(
+            gm_zri(u_zri, x1_zri, xt_zri, t_zri), (u_zri, t_zri)
+        )
+        self.assertTrue(torch.isfinite(gu_zri).all() and torch.isfinite(gt_zri).all())
+        self.assertEqual(gt_zri[0].item(), 0.0)
+
+        from flow_matching.path.scheduler import ConvexScheduler, SchedulerOutput
+
+        class _CosineSqConvex(ConvexScheduler):
+            def __call__(self, tm: torch.Tensor) -> SchedulerOutput:
+                a = torch.sin(0.5 * math.pi * tm) ** 2
+                s = torch.cos(0.5 * math.pi * tm) ** 2
+                da = 0.5 * math.pi * torch.sin(math.pi * tm)
+                return SchedulerOutput(
+                    alpha_t=a, sigma_t=s, d_alpha_t=da, d_sigma_t=-da
+                )
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                return (2.0 / math.pi) * torch.asin(torch.sqrt(kappa))
+
+        kl_cust = MixturePathGeneralizedKL(
+            MixtureDiscreteProbPath(_CosineSqConvex()), reduction="sum"
+        )
+        gm_cust = make_fx(kl_cust, tracing_mode="real", pre_dispatch=False)(
+            z_int, idx_int, idx_int.clone(), t_int
+        )
+        u_c = z_int.clone().requires_grad_(True)
+        t_c = t_int.clone().requires_grad_(True)
+        gu_c, gt_c = _replay_grad(
+            gm_cust(u_c, idx_int, idx_int.clone(), t_c), (u_c, t_c)
+        )
+        u_cr = z_int.clone().requires_grad_(True)
+        t_cr = t_int.clone().requires_grad_(True)
+        gu_cr, gt_cr = torch.autograd.grad(
+            kl_cust(u_cr, idx_int, idx_int.clone(), t_cr), (u_cr, t_cr)
+        )
+        torch.testing.assert_close(gu_c, gu_cr, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(gt_c, gt_cr, rtol=1e-12, atol=1e-12)
+
+        # Joint make_fx and aot_function isolate unselected singular-t and non-finite logit
+        # rows from shared weights w (_ZeroSafeRateMulJvpFn + _ZeroSafeNanPropagateTraceFn).
+        import importlib
+
+        aot_mod = importlib.import_module("functorch.compile")
+        aot_function = aot_mod.aot_function
+        nop = aot_mod.nop
+        from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
+
+        kl_none = MixturePathGeneralizedKL(
+            MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
+        )
+        x1_iso = torch.tensor([[0], [0]], dtype=torch.long)
+        xt_iso = torch.tensor([[1], [0]], dtype=torch.long)
+        z_iso = torch.tensor(
+            [[[0.2, -0.3, 0.1]], [[0.2, -0.3, 0.1]]], dtype=torch.float64
+        )
+        w_iso = torch.zeros(3, dtype=torch.float64)
+        for case_iso, z_val, t_val in (
+            ("unselected_t1_unaligned", z_iso, [1.0, 0.5]),
+            (
+                "unselected_all_neginf",
+                torch.tensor(
+                    [[[float("-inf")] * 3], [[0.2, -0.3, 0.1]]], dtype=torch.float64
+                ),
+                [0.25, 0.5],
+            ),
+        ):
+            t_v = torch.tensor(t_val, dtype=torch.float64)
+            # Joint make_fx
+            for pre_disp in (False, True):
+                with self.subTest(case=f"joint_{case_iso}", pre_dispatch=pre_disp):
+
+                    def _joint_fn(
+                        zz: torch.Tensor, ww: torch.Tensor, tt: torch.Tensor
+                    ) -> tuple[torch.Tensor, ...]:
+                        return torch.autograd.grad(
+                            kl_none(zz + ww, x1_iso, xt_iso, tt)[1].sum(), (zz, ww, tt)
+                        )
+
+                    gm_j = make_fx(_joint_fn, pre_dispatch=pre_disp)(
+                        z_val.clone().requires_grad_(True),
+                        w_iso.clone().requires_grad_(True),
+                        t_v.clone().requires_grad_(True),
+                    )
+                    gz_j, gw_j, gt_j = gm_j(z_val, w_iso, t_v)
+                    self.assertTrue(
+                        torch.isfinite(gw_j).all()
+                        and torch.equal(gz_j[0], torch.zeros_like(gz_j[0]))
+                        and gt_j[0].item() == 0.0
+                    )
+            # aot_function
+            with self.subTest(case=f"aot_{case_iso}"):
+                aot_fn = aot_function(
+                    lambda zz, ww, x1_a, xt_a, tt: kl_none(zz + ww, x1_a, xt_a, tt)[
+                        1
+                    ].sum(),
+                    fw_compiler=nop,
+                    bw_compiler=nop,
+                )
+                zz_a = z_val.clone().requires_grad_(True)
+                ww_a = w_iso.clone().requires_grad_(True)
+                tt_a = t_v.clone().requires_grad_(True)
+                gz_a, gw_a, gt_a = torch.autograd.grad(
+                    aot_fn(zz_a, ww_a, x1_iso, xt_iso, tt_a), (zz_a, ww_a, tt_a)
+                )
+                self.assertTrue(
+                    torch.isfinite(gw_a).all()
+                    and torch.equal(gz_a[0], torch.zeros_like(gz_a[0]))
+                    and gt_a[0].item() == 0.0
+                )
+
+        # disable_proxy_modes_tracing() inside make_fx keeps the eager one-pass path
+        # (0 full-vocab torch.exp calls) and singular-row isolation on 2.1.2+.
+        gw_dis: list[torch.Tensor] = []
+        exp_dis: list[int] = []
+
+        class _VocabExpCount(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.full_exp = 0
+
+            def __torch_dispatch__(
+                self,
+                func: object,
+                types: object,
+                args: tuple = (),
+                kwargs: object = None,
+            ) -> object:
+                kw = kwargs if isinstance(kwargs, dict) else {}
+                out = func(*args, **kw)  # type: ignore[operator]
+                if (
+                    func is torch.ops.aten.exp.default
+                    and isinstance(out, torch.Tensor)
+                    and out.shape == z_iso.shape
+                ):
+                    self.full_exp += 1
+                return out
+
+        def _with_disabled(x_in: torch.Tensor) -> torch.Tensor:
+            with disable_proxy_modes_tracing():
+                ww_d = torch.zeros(3, dtype=torch.float64, requires_grad=True)
+                t_d = torch.tensor([1.0, 0.5], dtype=torch.float64)
+                obs = _VocabExpCount()
+                with obs:
+                    loss_d = kl_none(z_iso + ww_d, x1_iso, xt_iso, t_d)
+                exp_dis.append(obs.full_exp)
+                (gw_d,) = torch.autograd.grad(loss_d[1].sum(), (ww_d,))
+                gw_dis.append(gw_d)
+            return x_in + 1.0
+
+        torch_mm = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
+        for pre_disp in (False, True):
+            with self.subTest(
+                case="disable_proxy_modes_tracing", pre_dispatch=pre_disp
+            ):
+                exp_dis.clear()
+                gw_dis.clear()
+                _ = make_fx(_with_disabled, tracing_mode="real", pre_dispatch=pre_disp)(
+                    torch.zeros(2, dtype=torch.float64)
+                )
+                # PyTorch 2.1-2.2 still record ops inside the context under
+                # pre_dispatch=True, so the capture-safe pure path is expected there.
+                still_recorded = pre_disp and torch_mm < (2, 3)
+                self.assertEqual(exp_dis, [1 if still_recorded else 0])
+                self.assertEqual(len(gw_dis), 1)
+                self.assertTrue(torch.isfinite(gw_dis[0]).all())
+
 
 if __name__ == "__main__":
     unittest.main()
