@@ -3331,6 +3331,684 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     g_sib_fg.item(), -1.02122781e37, rtol=1e-4, atol=0.0
                 )
 
+    def test_sample_unit_slope_and_poly_sub1_fast_paths(self) -> None:
+        """Verify CondOT/Poly(1) dx_t=x1-x0 and Poly(n<1) sample fast paths keep op budgets and exact parity."""
+        from typing import Literal
+
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _BigOps(TorchDispatchMode):
+            def __init__(self, numel: int) -> None:
+                super().__init__()
+                self.numel = numel
+                self.count = 0
+
+            def __torch_dispatch__(
+                self,
+                func: object,
+                types: object,
+                args: tuple = (),
+                kwargs: object = None,
+            ) -> object:
+                kw = kwargs if isinstance(kwargs, dict) else {}
+                out = func(*args, **kw)  # type: ignore[operator]
+                # Count only ops that produce new full-size data (skip views such as
+                # expand, which allocate nothing).
+                rets = getattr(getattr(func, "_schema", None), "returns", ())
+                is_view = any(
+                    r.alias_info is not None and not r.alias_info.is_write for r in rets
+                )
+                if (
+                    not is_view
+                    and isinstance(out, torch.Tensor)
+                    and out.numel() == self.numel
+                ):
+                    self.count += 1
+                return out
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        int_view = {
+            torch.float16: torch.int16,
+            torch.bfloat16: torch.int16,
+            torch.float32: torch.int32,
+            torch.float64: torch.int64,
+        }
+        modes: tuple[Literal["real", "fake", "symbolic"], ...] = (
+            "real",
+            "fake",
+            "symbolic",
+        )
+
+        for dev in devices:
+            x0_b = torch.linspace(-2.0, 2.0, 16 * 32, device=dev).reshape(16, 32)
+            x1_b = torch.linspace(1.5, -1.5, 16 * 32, device=dev).reshape(16, 32)
+            t_b = torch.linspace(0.1, 0.9, 16, device=dev)
+
+            # 1. Deterministic full-size op-count budgets, views not counted (CondOT and
+            #    Poly(1) with non-diff t: 4 ops vs 6 on main; Poly(0.5) without t = 0 rows:
+            #    <= 8 CPU (main 23) / <= 23 CUDA (main 30; singular rows use main's where)).
+            for sched_u in (CondOTScheduler(), PolynomialConvexScheduler(1.0)):
+                path_u = AffineProbPath(sched_u)
+                for grad_m in (False, True):
+                    if grad_m:
+                        x0_g = x0_b.clone().requires_grad_(True)
+                        x1_g = x1_b.clone().requires_grad_(True)
+                        t_g = t_b.clone().requires_grad_(
+                            isinstance(sched_u, CondOTScheduler)
+                        )
+                        rec = _BigOps(x0_b.numel())
+                        with rec:
+                            path_u.sample(x0_g, x1_g, t_g)
+                        # 4 full-size compute ops (vs 6 on main)
+                        self.assertLessEqual(
+                            rec.count, 4, msg=f"{sched_u} grad=True dev={dev}"
+                        )
+                    else:
+                        rec = _BigOps(x0_b.numel())
+                        with torch.no_grad(), rec:
+                            path_u.sample(x0_b, x1_b, t_b)
+                        # 4 full-size compute ops (vs 6 on main)
+                        self.assertLessEqual(
+                            rec.count, 4, msg=f"{sched_u} grad=False dev={dev}"
+                        )
+
+            for n_sub in (0.5, 0.25):
+                path_s = AffineProbPath(PolynomialConvexScheduler(n_sub))
+                rec_s = _BigOps(x0_b.numel())
+                with torch.no_grad(), rec_s:
+                    path_s.sample(x0_b, x1_b, t_b)
+                cap = 8 if dev == "cpu" else 23
+                self.assertLessEqual(
+                    rec_s.count, cap, msg=f"Poly({n_sub}) dev={dev} count={rec_s.count}"
+                )
+
+            # 2. Bitwise no_grad == grad parity across all 4 dtypes and IEEE edge values
+            #    (+-0, +-inf, NaN, overflow diff, t=0, t=1, t<0, t=-inf).
+            for dt, iv in int_view.items():
+                fi = torch.finfo(dt)
+                vals = [
+                    0.0,
+                    -0.0,
+                    1e-4,
+                    -1e-4,
+                    1.0,
+                    -1.0,
+                    0.75 * float(fi.max),
+                    -0.75 * float(fi.max),
+                    float("inf"),
+                    float("-inf"),
+                    float("nan"),
+                ]
+                e0 = torch.tensor([a for a in vals for _ in vals], dtype=dt, device=dev)
+                e1 = torch.tensor([b for _ in vals for b in vals], dtype=dt, device=dev)
+                t_e = torch.tensor(
+                    [0.0, -0.0, 0.5, 1.0, -0.5, float("-inf"), float("nan")],
+                    dtype=dt,
+                    device=dev,
+                )
+                x0_e = e0.unsqueeze(0).expand(len(t_e), -1).contiguous()
+                x1_e = e1.unsqueeze(0).expand(len(t_e), -1).contiguous()
+                for sc_p in (
+                    CondOTScheduler(),
+                    PolynomialConvexScheduler(1.0),
+                    PolynomialConvexScheduler(0.5),
+                    PolynomialConvexScheduler(0.25),
+                    PolynomialConvexScheduler(0.1),
+                    CosineScheduler(),
+                    VPScheduler(),
+                    LinearVPScheduler(),
+                ):
+                    pp = AffineProbPath(sc_p)
+                    with torch.no_grad():
+                        s_ng = pp.sample(x0_e, x1_e, t_e)
+                    s_g = pp.sample(
+                        x0_e.clone().requires_grad_(True),
+                        x1_e.clone().requires_grad_(True),
+                        t_e.clone().requires_grad_(True),
+                    )
+                    for fname in ("x_t", "dx_t"):
+                        a = getattr(s_ng, fname)
+                        b = getattr(s_g, fname).detach()
+                        na, nb = torch.isnan(a), torch.isnan(b)
+                        self.assertTrue(
+                            torch.equal(na, nb), msg=f"{dev} {dt} {sc_p} {fname}"
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                torch.where(na, a.new_zeros(()), a).view(iv),
+                                torch.where(nb, b.new_zeros(()), b).view(iv),
+                            ),
+                            msg=f"bitwise diff {dev} {dt} {sc_p} {fname}",
+                        )
+
+            # 3. Mutant killers: CondOT mixed-dtype/uint8/bool; Poly(0.5) t=-inf, ov_diff, t=0;
+            #    Poly(0.1) subnormal recovery; Cosine mixed-dtype no_grad; Poly(0.5) half grad;
+            #    zero CUDA host syncs; make_fx + compile.
+            p_cos = AffineProbPath(CosineScheduler())
+            with torch.no_grad():
+                s_cos_mix = p_cos.sample(
+                    torch.tensor([[1.0, 2.0]], device=dev, dtype=torch.float32),
+                    torch.tensor([[3.0, 5.0]], device=dev, dtype=torch.float64),
+                    torch.tensor([0.5], device=dev, dtype=torch.float32),
+                )
+            self.assertEqual(s_cos_mix.x_t.dtype, torch.float64)
+            self.assertEqual(s_cos_mix.dx_t.dtype, torch.float64)
+            # Cosine no_grad broadcast shape (B, 1) vs (B, D)
+            with torch.no_grad():
+                s_cos_bc = p_cos.sample(
+                    torch.ones((2, 1), device=dev),
+                    torch.full((2, 4), 2.0, device=dev),
+                    torch.tensor([0.25, 0.75], device=dev),
+                )
+            self.assertEqual(s_cos_bc.x_t.shape, (2, 4))
+            self.assertEqual(s_cos_bc.dx_t.shape, (2, 4))
+            p_05_h = AffineProbPath(PolynomialConvexScheduler(0.5))
+            x1_h16 = torch.tensor(
+                [[2.0, 3.0]], device=dev, dtype=torch.float16, requires_grad=True
+            )
+            s_h16 = p_05_h.sample(
+                torch.zeros_like(x1_h16),
+                x1_h16,
+                torch.tensor([0.5], device=dev, dtype=torch.float16),
+            )
+            self.assertEqual(s_h16.dx_t.dtype, torch.float16)
+            (gh16,) = torch.autograd.grad(s_h16.dx_t.sum(), (x1_h16,))
+            self.assertTrue(torch.isfinite(gh16).all())
+
+            # Poly(1.0) with differentiable t keeps zero t-grad and zero forward-AD tangent.
+            import torch.autograd.forward_ad as fw_ad
+
+            p_p1 = AffineProbPath(PolynomialConvexScheduler(1.0))
+            t_p1 = torch.tensor(
+                [0.25, 0.5, 0.75], device=dev, dtype=torch.float64, requires_grad=True
+            )
+            dx_p1 = p_p1.sample(
+                torch.zeros((3, 4), device=dev, dtype=torch.float64),
+                torch.ones((3, 4), device=dev, dtype=torch.float64),
+                t_p1,
+            ).dx_t
+            self.assertTrue(dx_p1.requires_grad)
+            (gt_p1,) = torch.autograd.grad(dx_p1.sum(), (t_p1,))
+            self.assertTrue(torch.equal(gt_p1, torch.zeros_like(t_p1)))
+            with fw_ad.dual_level():
+                t_dual = fw_ad.make_dual(
+                    torch.tensor([0.5], device=dev, dtype=torch.float64),
+                    torch.ones(1, device=dev, dtype=torch.float64),
+                )
+                dx_dual = p_p1.sample(
+                    torch.zeros((1, 2), device=dev, dtype=torch.float64),
+                    torch.ones((1, 2), device=dev, dtype=torch.float64),
+                    t_dual,
+                ).dx_t
+                tang_p1 = fw_ad.unpack_dual(dx_dual).tangent
+            self.assertIsNotNone(tang_p1)
+            self.assertTrue(torch.equal(tang_p1, torch.zeros_like(tang_p1)))
+
+            # CondOT mixed/uint8/complex parity (kills dtype guard removal)
+            p_co = AffineProbPath(CondOTScheduler())
+            s_f64t = p_co.sample(
+                torch.tensor([[1.0, 2.0]], device=dev, dtype=torch.float32),
+                torch.tensor([[3.0, 5.0]], device=dev, dtype=torch.float32),
+                torch.tensor([0.5], device=dev, dtype=torch.float64),
+            )
+            self.assertEqual(s_f64t.dx_t.dtype, torch.float64)
+            torch.testing.assert_close(
+                s_f64t.dx_t,
+                torch.tensor([[2.0, 3.0]], device=dev, dtype=torch.float64),
+                rtol=0.0,
+                atol=0.0,
+            )
+            s_u8t = p_co.sample(
+                torch.tensor([[1, 2]], device=dev, dtype=torch.uint8),
+                torch.tensor([[3, 5]], device=dev, dtype=torch.uint8),
+                torch.tensor([1], device=dev, dtype=torch.uint8),
+            )
+            self.assertEqual(s_u8t.dx_t.dtype, torch.uint8)
+            self.assertEqual(s_u8t.dx_t.tolist(), [[2, 3]])
+            s_u8_f32 = p_co.sample(
+                torch.tensor([[1.0]], device=dev, dtype=torch.float32),
+                torch.tensor([[3.0]], device=dev, dtype=torch.float32),
+                torch.tensor([1], device=dev, dtype=torch.uint8),
+            )
+            self.assertEqual(s_u8_f32.dx_t.item(), 258.0)
+            # Complex CondOT keeps (-1+0j)*x0 + (1+0j)*x1 bitwise semantics (incl. inf/signed zero)
+            x0_cx = torch.tensor(
+                [[complex(-0.0, 0.0), complex(float("inf"), 0.0)]],
+                device=dev,
+                dtype=torch.complex64,
+            )
+            x1_cx = torch.tensor(
+                [[complex(0.0, -0.0), complex(0.0, float("inf"))]],
+                device=dev,
+                dtype=torch.complex64,
+            )
+            t_cx = torch.tensor([0.5], device=dev, dtype=torch.float32)
+            s_cx = p_co.sample(x0_cx, x1_cx, t_cx)
+            exp_cx = (-torch.ones_like(t_cx)).unsqueeze(-1) * x0_cx + torch.ones_like(
+                t_cx
+            ).unsqueeze(-1) * x1_cx
+            self.assertTrue(
+                torch.equal(torch.isnan(s_cx.dx_t.real), torch.isnan(exp_cx.real))
+                and torch.equal(torch.isnan(s_cx.dx_t.imag), torch.isnan(exp_cx.imag))
+            )
+            self.assertEqual(
+                s_cx.dx_t.imag[0, 0].view(torch.int32).item(),
+                exp_cx.imag[0, 0].view(torch.int32).item(),
+            )
+
+            p_05 = AffineProbPath(PolynomialConvexScheduler(0.5))
+            # t = -inf must yield NaN for Poly(0.25) too (kills dropping is_neg_or_nan mask,
+            # because Poly(0.25)(-inf).d_alpha_t is 0.0 whereas Poly(0.5)(-inf) is already NaN).
+            for n_ni in (0.5, 0.25):
+                s_ninf = AffineProbPath(PolynomialConvexScheduler(n_ni)).sample(
+                    torch.tensor([[1.0, 0.0]], device=dev),
+                    torch.tensor([[2.0, 0.0]], device=dev),
+                    torch.tensor([float("-inf")], device=dev),
+                )
+                self.assertTrue(torch.isnan(s_ninf.dx_t).all(), msg=f"n={n_ni}")
+            # Broadcast shapes in Poly(0.5) direct path (x0 larger than x1, both CPU ov_diff & CUDA)
+            with torch.no_grad():
+                s_bc_05 = p_05.sample(
+                    torch.full((2, 4), -2e38, device=dev),
+                    torch.full((2, 1), 2e38, device=dev),
+                    torch.tensor([0.5, 0.5], device=dev),
+                )
+            self.assertEqual(s_bc_05.dx_t.shape, (2, 4))
+            self.assertTrue(torch.isfinite(s_bc_05.dx_t).all())
+            # Large int64 operands at t=0 keep exact integer equality (not float32 rounding)
+            with torch.no_grad():
+                s_i64 = p_05.sample(
+                    torch.tensor([[2**60, 2**60]], device=dev, dtype=torch.int64),
+                    torch.tensor([[2**60, 2**60 + 1]], device=dev, dtype=torch.int64),
+                    torch.tensor([0.0], device=dev, dtype=torch.float32),
+                )
+            self.assertEqual(s_i64.dx_t[0, 0].item(), 0.0)
+            self.assertTrue(torch.isposinf(s_i64.dx_t[0, 1]))
+            # ov_diff recovery at t=0.5 (da = 0.5 / sqrt(0.5) < 1.0)
+            s_ov = p_05.sample(
+                torch.tensor([[-2e38]], device=dev),
+                torch.tensor([[2e38]], device=dev),
+                torch.tensor([0.5], device=dev),
+            )
+            self.assertTrue(torch.isfinite(s_ov.dx_t).all())
+            torch.testing.assert_close(
+                s_ov.dx_t,
+                torch.tensor([[4e38 * 0.5 / math.sqrt(0.5)]], device=dev),
+                rtol=1e-5,
+                atol=0.0,
+            )
+            # t = 0 exact +0.0 on +-0.0 equal, +-inf on unequal, NaN on inf==inf
+            s_t0 = p_05.sample(
+                torch.tensor([[0.0, 1.0, 2.0, float("inf")]], device=dev),
+                torch.tensor([[-0.0, 2.0, 1.0, float("inf")]], device=dev),
+                torch.tensor([0.0], device=dev),
+            )
+            self.assertEqual(s_t0.dx_t[0, 0].view(torch.int32).item(), 0)
+            self.assertTrue(torch.isposinf(s_t0.dx_t[0, 1]))
+            self.assertTrue(torch.isneginf(s_t0.dx_t[0, 2]))
+            self.assertTrue(torch.isnan(s_t0.dx_t[0, 3]))
+            # Unscaled-pow overflow boundary: fp32 n=0.12 at t=2^-149 and fp64 n=0.0465 at t=2^-1074
+            # (t^(n-1) overflows before n rescales it; kills loose _poly_sub1_can_overflow_da cutoffs).
+            for n_ov, dt_ov, t_ov_v, x1_ov_v, exp_ov in (
+                (
+                    0.12,
+                    torch.float32,
+                    2.0**-149,
+                    2.0**-100,
+                    0.12 * (2.0 ** (149.0 * 0.88 - 100.0)),
+                ),
+                (0.0465, torch.float64, 2.0**-1074, 1.0, 8.708217799364438e306),
+            ):
+                p_ov_n = AffineProbPath(PolynomialConvexScheduler(n_ov))
+                for gm_ov in (False, True):
+                    x0_ov = torch.zeros((1, 3), device=dev, dtype=dt_ov)
+                    x1_ov = torch.tensor(
+                        [[x1_ov_v, 0.0, -x1_ov_v]], device=dev, dtype=dt_ov
+                    )
+                    t_ov = torch.tensor(
+                        [t_ov_v], device=dev, dtype=dt_ov, requires_grad=gm_ov
+                    )
+                    if gm_ov:
+                        s_ov_n = p_ov_n.sample(x0_ov, x1_ov, t_ov)
+                    else:
+                        with torch.no_grad():
+                            s_ov_n = p_ov_n.sample(x0_ov, x1_ov, t_ov)
+                    self.assertTrue(torch.isfinite(s_ov_n.dx_t).all())
+                    self.assertEqual(s_ov_n.dx_t[0, 1].item(), 0.0)
+                    torch.testing.assert_close(
+                        s_ov_n.dx_t[0, 0].double(),
+                        torch.tensor(exp_ov, device=dev, dtype=torch.float64),
+                        rtol=1e-4,
+                        atol=0.0,
+                    )
+
+            # Functional Tensor subclass rejecting in-place add_/sub_/masked_fill_ stays safe.
+            class _NoInplaceTensor(torch.Tensor):
+                @classmethod
+                def __torch_function__(
+                    cls,
+                    func: object,
+                    types: object,
+                    args: tuple = (),
+                    kwargs: object = None,
+                ) -> object:
+                    name = getattr(func, "__name__", "")
+                    if name.endswith("_") and not name.endswith("__"):
+                        raise RuntimeError(f"in-place op {name} forbidden")
+                    kw = kwargs if isinstance(kwargs, dict) else {}
+                    res = super().__torch_function__(func, types, args, kw)  # type: ignore[misc]
+                    return res
+
+            x0_sub = torch.ones((2, 3), device=dev).as_subclass(_NoInplaceTensor)
+            x1_sub = torch.full((2, 3), 2.0, device=dev).as_subclass(_NoInplaceTensor)
+            t_sub_t = torch.tensor([0.25, 0.75], device=dev).as_subclass(
+                _NoInplaceTensor
+            )
+            for sc_sub in (
+                CondOTScheduler(),
+                CosineScheduler(),
+                PolynomialConvexScheduler(0.5),
+                VPScheduler(),
+            ):
+                with torch.no_grad():
+                    s_sub_t = AffineProbPath(sc_sub).sample(x0_sub, x1_sub, t_sub_t)
+                self.assertEqual(s_sub_t.dx_t.shape, (2, 3))
+
+            # Custom scheduler returning bad shapes (e.g. (1,) or (B, 1)) must raise AssertionError
+            # for ALL four fields in both no_grad and grad modes.
+            for bad_field in ("alpha_t", "sigma_t", "d_alpha_t", "d_sigma_t"):
+                for bad_shape in ("len1", "rank2"):
+
+                    class _BadShapeSched(Scheduler):
+                        def __call__(self, tm: torch.Tensor) -> SchedulerOutput:
+                            vals_d = {
+                                "alpha_t": tm,
+                                "sigma_t": 1.0 - tm,
+                                "d_alpha_t": torch.ones_like(tm),
+                                "d_sigma_t": -torch.ones_like(tm),
+                            }
+                            vals_d[bad_field] = (
+                                tm[:1] if bad_shape == "len1" else tm.unsqueeze(-1)
+                            )
+                            return SchedulerOutput(**vals_d)
+
+                        def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
+                            return snr
+
+                    p_bad = AffineProbPath(_BadShapeSched())
+                    with torch.no_grad():
+                        with self.assertRaises(AssertionError):
+                            p_bad.sample(x0_b[:2, :4], x1_b[:2, :4], t_b[:2])
+                    with self.assertRaises(AssertionError):
+                        p_bad.sample(
+                            x0_b[:2, :4].clone().requires_grad_(True),
+                            x1_b[:2, :4],
+                            t_b[:2],
+                        )
+
+            # _ZeroSafeScaleMulSampleFn.backward: 2nd-order create_graph + mixed-dtype grad_out
+            from flow_matching.path.affine import (
+                _poly_sub1_can_overflow_da,
+                _ZeroSafeScaleMulSampleFn,
+            )
+
+            self.assertTrue(_poly_sub1_can_overflow_da(0.5, torch.float16))
+            sc_2 = torch.tensor(
+                [[1.0], [2.0]], device=dev, dtype=torch.float64, requires_grad=True
+            )
+            x_2 = torch.tensor(
+                [[3.0, -1.0], [2.0, 4.0]],
+                device=dev,
+                dtype=torch.float64,
+                requires_grad=True,
+            )
+            y_2 = _ZeroSafeScaleMulSampleFn.apply(sc_2, x_2, False)
+            g_sc2, g_x2 = torch.autograd.grad(y_2.sum(), (sc_2, x_2), create_graph=True)
+            g2_sc, g2_x = torch.autograd.grad((g_sc2.sum() + g_x2.sum()), (sc_2, x_2))
+            self.assertTrue(torch.isfinite(g2_sc).all() and torch.isfinite(g2_x).all())
+            sc_m = torch.tensor([[2.0]], device=dev, dtype=torch.float64)
+            x_m = torch.tensor(
+                [[3.0, 4.0]], device=dev, dtype=torch.float32, requires_grad=True
+            )
+            y_m = _ZeroSafeScaleMulSampleFn.apply(sc_m, x_m, False)
+            (gx_m,) = torch.autograd.grad(
+                y_m,
+                (x_m,),
+                grad_outputs=torch.ones((1, 2), device=dev, dtype=torch.float32),
+            )
+            torch.testing.assert_close(
+                gx_m, torch.full((1, 2), 2.0, device=dev, dtype=torch.float32)
+            )
+
+            if dev == "cpu":
+                # make_fx (real/fake/symbolic x pre_dispatch) + compile on CondOT, Poly(1), Poly(0.5), Poly(0.1)
+                for sc_fx in (
+                    CondOTScheduler(),
+                    PolynomialConvexScheduler(1.0),
+                    PolynomialConvexScheduler(0.5),
+                    PolynomialConvexScheduler(0.1),
+                ):
+                    p_fx = AffineProbPath(sc_fx)
+                    for mode in modes:
+                        for pre_d in (False, True):
+                            gm = make_fx(
+                                lambda a, b, tm: p_fx.sample(a, b, tm).dx_t,
+                                tracing_mode=mode,
+                                pre_dispatch=pre_d,
+                            )(x0_b[:2, :4], x1_b[:2, :4], t_b[:2])
+                            out_fx = gm(x0_b[:2, :4], x1_b[:2, :4], t_b[:2])
+                            ref_fx = p_fx.sample(
+                                x0_b[:2, :4], x1_b[:2, :4], t_b[:2]
+                            ).dx_t
+                            torch.testing.assert_close(
+                                out_fx, ref_fx, rtol=0.0, atol=0.0
+                            )
+                            if (
+                                isinstance(sc_fx, PolynomialConvexScheduler)
+                                and float(sc_fx.n) == 1.0
+                            ):
+                                u_p1 = t_b[:2].clone().requires_grad_(True)
+                                out_p1_fx = gm(x0_b[:2, :4], x1_b[:2, :4], u_p1)
+                                self.assertTrue(out_p1_fx.requires_grad)
+                                (gu_p1_fx,) = torch.autograd.grad(
+                                    out_p1_fx.sum(), (u_p1,)
+                                )
+                                self.assertTrue(
+                                    torch.equal(gu_p1_fx, torch.zeros_like(u_p1))
+                                )
+                try:
+                    for sc_c in (CondOTScheduler(), PolynomialConvexScheduler(0.5)):
+                        p_c = AffineProbPath(sc_c)
+                        c_fn = torch.compile(
+                            lambda a, b, tm: p_c.sample(a, b, tm).dx_t,
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        torch.testing.assert_close(
+                            c_fn(x0_b[:2, :4], x1_b[:2, :4], t_b[:2]),
+                            p_c.sample(x0_b[:2, :4], x1_b[:2, :4], t_b[:2]).dx_t,
+                            rtol=0.0,
+                            atol=0.0,
+                        )
+                finally:
+                    torch._dynamo.reset()
+            else:
+                # Zero CUDA host syncs across CondOT, Poly(0.5), Poly(0.1), VP, LinearVP
+                torch.cuda.synchronize()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    for sc_sy in (
+                        CondOTScheduler(),
+                        PolynomialConvexScheduler(0.5),
+                        PolynomialConvexScheduler(0.1),
+                        VPScheduler(),
+                        LinearVPScheduler(),
+                    ):
+                        with torch.no_grad():
+                            _ = AffineProbPath(sc_sy).sample(x0_b, x1_b, t_b)
+                finally:
+                    torch.cuda.set_sync_debug_mode(0)
+
+    def test_sample_fast_paths_keep_main_semantics(self) -> None:
+        """Eager sample() fast paths keep main's results under FTZ, for subclasses, NaN bits and replays."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        class _NoInplace(torch.Tensor):
+            @classmethod
+            def __torch_function__(
+                cls,
+                func: object,
+                types: object,
+                args: tuple = (),
+                kwargs: object = None,
+            ) -> object:
+                name = getattr(func, "__name__", "")
+                if name.endswith("_") and not name.endswith("__"):
+                    raise RuntimeError(f"in-place op {name} forbidden")
+                kw = kwargs if isinstance(kwargs, dict) else {}
+                return super().__torch_function__(func, types, args, kw)  # type: ignore[misc]
+
+        class _PlainSub(torch.Tensor):
+            pass
+
+        int_view = {
+            torch.float16: torch.int16,
+            torch.float32: torch.int32,
+            torch.float64: torch.int64,
+        }
+
+        def _bits(z: torch.Tensor) -> torch.Tensor:
+            z = z.detach().as_subclass(torch.Tensor)
+            if z.dtype.is_complex:
+                z = torch.view_as_real(z)
+            return z.contiguous().view(int_view[z.dtype])
+
+        with self.subTest(part=1):
+            # 1. Flush-to-zero (isolated in a subprocess so the parent process's
+            #    MXCSR FTZ state is never mutated): x1 - x0 of two close normal
+            #    numbers flushes to 0, but rows with t = 0 must still give +inf / -inf
+            #    from the order of the endpoints.
+            import subprocess
+            import sys
+
+            ftz_script = (
+                "import math, torch\n"
+                "from flow_matching.path import AffineProbPath\n"
+                "from flow_matching.path.scheduler import PolynomialConvexScheduler\n"
+                "if torch.set_flush_denormal(True):\n"
+                "    for dt_f in (torch.float32, torch.float64):\n"
+                "        fi = torch.finfo(dt_f)\n"
+                "        tiny = fi.tiny\n"
+                "        near = float(torch.tensor(tiny, dtype=dt_f) * (1 + fi.eps))\n"
+                "        x0_f = torch.tensor([[tiny, near]], dtype=dt_f)\n"
+                "        x1_f = torch.tensor([[near, tiny]], dtype=dt_f)\n"
+                "        with torch.no_grad():\n"
+                "            dx_f = (\n"
+                "                AffineProbPath(PolynomialConvexScheduler(0.5))\n"
+                "                .sample(x0_f, x1_f, torch.zeros(1, dtype=dt_f))\n"
+                "                .dx_t\n"
+                "            )\n"
+                "        if dx_f.tolist() != [[math.inf, -math.inf]]:\n"
+                "            raise AssertionError(f'{dt_f}: {dx_f.tolist()}')\n"
+            )
+            res_ftz = subprocess.run(
+                [sys.executable, "-c", ftz_script],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            msg_ftz = res_ftz.stderr or res_ftz.stdout
+            self.assertEqual(res_ftz.returncode, 0, msg=msg_ftz)
+
+        with self.subTest(part=2):
+            # 2. A cotangent subclass that rejects in-place ops (VPScheduler VJP, t = 1 rows).
+            x0_v = torch.tensor([[0.5, -1.0], [2.0, 0.0]], dtype=torch.float64)
+            x1_v = torch.tensor(
+                [[1.5, 3.0], [-2.0, 1.0]], dtype=torch.float64, requires_grad=True
+            )
+            s_v = AffineProbPath(VPScheduler()).sample(
+                x0_v, x1_v, torch.tensor([1.0, 0.25], dtype=torch.float64)
+            )
+            cot_v = torch.ones_like(s_v.dx_t)
+            (g_plain,) = torch.autograd.grad(s_v.dx_t, x1_v, cot_v, retain_graph=True)
+            # A user-held grad_outputs tensor is never written to.
+            self.assertTrue(torch.equal(cot_v, torch.ones_like(cot_v)))
+            try:
+                (g_sub,) = torch.autograd.grad(
+                    s_v.dx_t,
+                    x1_v,
+                    torch.ones_like(s_v.dx_t).as_subclass(_NoInplace),
+                )
+            except RuntimeError as err:
+                self.fail(f"VJP with a cotangent subclass raised: {err}")
+            self.assertTrue(torch.equal(_bits(g_sub), _bits(g_plain)))
+
+        with self.subTest(part=3):
+            # 3. Tensor-subclass inputs with a differentiable t keep the plain-tensor values
+            #    (here 0.5 and float32 max, not 0.5 + 1 ulp and inf).
+            fmax32 = torch.finfo(torch.float32).max
+            x0_s = torch.tensor([[1.0, -fmax32]])
+            x1_s = torch.tensor([[2.0, fmax32]])
+            t_s = torch.tensor([1.0 - 2.0**-24])
+            path_s = AffineProbPath(PolynomialConvexScheduler(0.5))
+            ref_s = path_s.sample(x0_s, x1_s, t_s.clone().requires_grad_(True)).dx_t
+            sub_s = path_s.sample(
+                x0_s.as_subclass(_PlainSub),
+                x1_s.as_subclass(_PlainSub),
+                t_s.clone().as_subclass(_PlainSub).requires_grad_(True),
+            ).dx_t
+            self.assertTrue(torch.equal(_bits(sub_s), _bits(ref_s)))
+            self.assertEqual(ref_s.tolist(), [[0.5, fmax32]])
+
+        with self.subTest(part=4):
+            # 4. Complex t: the singular-row -inf keeps main's imaginary -0.0.
+            with torch.no_grad():
+                dx_c = (
+                    AffineProbPath(PolynomialConvexScheduler(0.5))
+                    .sample(
+                        torch.tensor([[2.0]], dtype=torch.float64),
+                        torch.tensor([[1.0]], dtype=torch.float64),
+                        torch.zeros(1, dtype=torch.complex128),
+                    )
+                    .dx_t
+                )
+            self.assertEqual(dx_c.real.item(), -math.inf)
+            self.assertLess(math.copysign(1.0, dx_c.imag.item()), 0.0)
+
+        with self.subTest(part=5):
+            # 5. NaN bits of no-grad results equal the grad path for float16 t, float32 x.
+            t_h = torch.tensor([math.nan, 0.5], dtype=torch.float16)
+            x0_h = torch.ones(2, 8)
+            x1_h = torch.full((2, 8), 2.0)
+            for sc_h in (
+                CondOTScheduler(),
+                PolynomialConvexScheduler(0.5),
+                CosineScheduler(),
+            ):
+                with torch.no_grad():
+                    s_ng = AffineProbPath(sc_h).sample(x0_h, x1_h, t_h)
+                s_gr = AffineProbPath(sc_h).sample(
+                    x0_h, x1_h.clone().requires_grad_(True), t_h
+                )
+                self.assertTrue(torch.equal(_bits(s_ng.x_t), _bits(s_gr.x_t)))
+                self.assertTrue(torch.equal(_bits(s_ng.dx_t), _bits(s_gr.dx_t)))
+
+        with self.subTest(part=6):
+            # 6. A graph traced with float32 inputs keeps main's dtype promotion on replay.
+            path_r = AffineProbPath(CondOTScheduler())
+            with torch.no_grad():
+                gm_r = make_fx(lambda a, b, c: path_r.sample(a, b, c).dx_t)(
+                    torch.ones(1, 1), torch.ones(1, 1), torch.full((1,), 0.5)
+                )
+                v_r = gm_r(
+                    torch.tensor([[-40000.0]], dtype=torch.float16),
+                    torch.tensor([[40000.0]], dtype=torch.float16),
+                    torch.tensor([0.5]),
+                )
+            self.assertEqual(v_r.dtype, torch.float32)
+            self.assertEqual(v_r.item(), 80000.0)
+
 
 if __name__ == "__main__":
     unittest.main()
