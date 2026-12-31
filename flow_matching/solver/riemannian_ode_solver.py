@@ -7,7 +7,6 @@
 import contextlib
 import math
 import numbers
-import sys
 from typing import Callable, cast, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -21,6 +20,11 @@ from flow_matching.utils.manifolds import (
     Manifold,
     PoincareBall,
     ProductManifold,
+)
+from flow_matching.utils.utils import (
+    _has_active_proxy_mode,
+    _is_compiling,
+    _is_fake_tensor,
 )
 
 
@@ -59,39 +63,13 @@ def _torch_major_minor() -> Tuple[int, int]:
 
 
 _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH = _torch_major_minor() >= (2, 5)
-_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 # The omitted time_grid keeps the default dtype seen at import time, as the
 # former module-level default tensor did.
 _DEFAULT_TIME_GRID_DTYPE = torch.get_default_dtype()
 
 
 def _is_abstract_or_proxy(tensor: Tensor) -> bool:
-    if tensor.is_meta:
-        return True
-    sub = getattr(torch, "_subclasses", None)
-    ft = getattr(sub, "fake_tensor", None) if sub is not None else None
-    is_fake = getattr(ft, "is_fake", None) if ft is not None else None
-    if is_fake is not None and is_fake(tensor):
-        return True
-    fx_mod = getattr(torch, "fx", None)
-    exp = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
-    pt = getattr(exp, "proxy_tensor", None) if exp is not None else None
-    get_mode = (
-        getattr(pt, "get_proxy_mode", None)
-        or getattr(pt, "get_innermost_proxy_mode", None)
-        if pt is not None
-        else None
-    )
-    if get_mode is not None:
-        return get_mode() is not None
-    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
-    get_stack = (
-        getattr(pd, "_get_current_dispatch_mode_stack", None)
-        if pd is not None
-        else None
-    )
-    modes = get_stack() if get_stack is not None else ()
-    return any("ProxyTorchDispatchMode" in type(m).__name__ for m in modes)
+    return tensor.is_meta or _is_fake_tensor(tensor) or _has_active_proxy_mode()
 
 
 class RiemannianODESolver(Solver):
@@ -273,13 +251,7 @@ class RiemannianODESolver(Solver):
                 time_grid.to(device=x_init.device), stable=True
             ).values
 
-        if _TORCH_IS_COMPILING is not None:
-            is_compiling = _TORCH_IS_COMPILING()
-        else:
-            # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
-            is_compiling = (
-                "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
-            )
+        is_compiling = _is_compiling()
         is_eager_concrete = not (
             is_compiling
             or torch.jit.is_tracing()

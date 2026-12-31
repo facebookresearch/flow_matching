@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import sys
 from typing import Callable, Optional
 
 import torch
@@ -12,6 +13,81 @@ from torch import Tensor
 # Typed binding of torch.jit.is_tracing (untyped and not re-exported under
 # mypy --strict); the default keeps working if a future PyTorch drops it.
 _jit_is_tracing: Callable[[], bool] = getattr(torch.jit, "is_tracing", lambda: False)
+
+_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
+    getattr(torch, "compiler", None), "is_compiling", None
+)
+
+
+def _is_compiling() -> bool:
+    """Return True when executing inside a ``torch.compile`` trace."""
+    if _COMPILER_IS_COMPILING is not None:
+        return bool(_COMPILER_IS_COMPILING())
+    # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
+    return "torch._dynamo" in sys.modules and bool(torch._dynamo.is_compiling())
+
+
+def _is_fake_tensor(tensor: Tensor) -> bool:
+    """Return True when ``tensor`` is a PyTorch ``FakeTensor``."""
+    sub = getattr(torch, "_subclasses", None)
+    ft = getattr(sub, "fake_tensor", None) if sub is not None else None
+    is_fake: Optional[Callable[[Tensor], bool]] = (
+        getattr(ft, "is_fake", None) if ft is not None else None
+    )
+    return bool(is_fake(tensor)) if is_fake is not None else False
+
+
+def _has_active_proxy_mode() -> bool:
+    """Return True when an FX proxy tracing mode is actively recording ops.
+
+    Handles regular and ``pre_dispatch=True`` ``make_fx`` tracing as well as
+    ``disable_proxy_modes_tracing()`` across PyTorch 2.1.2 through 2.16+.
+    """
+    fx_mod = getattr(torch, "fx", None)
+    exp_mod = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
+    pt_mod = getattr(exp_mod, "proxy_tensor", None) if exp_mod is not None else None
+    if pt_mod is None:
+        return False
+    # On PyTorch >= 2.5, get_proxy_mode() covers both regular and pre-dispatch
+    # PROXY infra modes and respects disable_proxy_modes_tracing().
+    get_proxy_mode = getattr(pt_mod, "get_proxy_mode", None)
+    if get_proxy_mode is not None:
+        return bool(get_proxy_mode() is not None)
+    proxy_cls = getattr(pt_mod, "ProxyTorchDispatchMode", None)
+    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
+    get_stack = getattr(pd, "_get_current_dispatch_mode_stack", None)
+    if (
+        proxy_cls is not None
+        and get_stack is not None
+        and any(
+            isinstance(m, proxy_cls) and getattr(m, "enable_tracing", True)
+            for m in get_stack()
+        )
+    ):
+        return True
+    # PyTorch 2.1-2.4 pre-dispatch tracing keeps its proxy mode off the regular
+    # stack and pushes a PreDispatchTorchFunctionMode.
+    pre_cls = getattr(pt_mod, "PreDispatchTorchFunctionMode", None)
+    ov = getattr(torch, "overrides", None)
+    len_tf = getattr(ov, "_len_torch_function_stack", None)
+    get_tf = getattr(ov, "_get_current_function_mode_stack", None)
+    if (
+        pre_cls is None
+        or get_tf is None
+        or (len_tf is not None and len_tf() == 0)
+        or not any(isinstance(m, pre_cls) for m in get_tf())
+    ):
+        return False
+    # PyTorch 2.3-2.4 disable_proxy_modes_tracing() unsets the pre-dispatch PROXY
+    # mode slot; PyTorch 2.1-2.2 has no such slot and keeps tracing inside it.
+    get_pre = getattr(
+        getattr(torch, "_ops", None), "_get_dispatch_mode_pre_dispatch", None
+    )
+    mode_keys = getattr(getattr(torch, "_C", None), "_TorchDispatchModeKey", None)
+    proxy_key = getattr(mode_keys, "PROXY", None)
+    if get_pre is not None and proxy_key is not None:
+        return bool(get_pre(proxy_key) is not None)
+    return True
 
 
 def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> Tensor:
@@ -86,9 +162,10 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
     # zero-copy broadcast view.
     if torch.is_grad_enabled() or _jit_is_tracing():
         input_tensor = input_tensor.clone()
-    return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
-        expand_to
-    )
+    expanded: Tensor = input_tensor.reshape(
+        input_tensor.shape[0], *([1] * dim_diff)
+    ).expand_as(expand_to)
+    return expanded
 
 
 def gradient(
