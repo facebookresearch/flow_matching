@@ -102,6 +102,60 @@ def _is_finite_real(val: Any) -> bool:
     return False
 
 
+def _safe_div(num: Tensor, denom: Tensor) -> Tensor:
+    """Compute ``num / denom`` with bitwise-exact values and isolated AD on singular elements.
+
+    Rewrites ``num / denom`` as ``(num / d_det) / (denom / d_det)`` on finite
+    quotients so ``div_backward`` divides by ``(denom / d_det)^2 == 1`` rather
+    than squaring tiny denominators (e.g. ``float32 1e-25`` or ``float64 1e-200``),
+    preventing ``0 * inf = NaN`` cross-row leakage while preserving exact selected
+    gradients. Subnormal denominators where ``1 / denom`` itself overflows are
+    also isolated so second-order backward cannot leak ``inf * 0 = NaN``.
+    """
+    num_d = num.detach()
+    denom_d = denom.detach()
+    q_d = num_d / denom_d
+    bad = (
+        (~torch.isfinite(q_d))
+        | (~torch.isfinite(denom_d))
+        | (denom_d == 0)
+        | (~torch.isfinite(1.0 / denom_d))
+    )
+    safe_num = torch.where(bad, torch.zeros_like(num), num)
+    safe_denom = torch.where(bad, torch.ones_like(denom), denom)
+    sd_det = safe_denom.detach()
+    live = (safe_num / sd_det) / (safe_denom / sd_det)
+    return torch.where(bad, q_d, live)
+
+
+def _safe_hypot(a: Tensor, b: Tensor) -> Tensor:
+    """Compute ``torch.hypot(a, b)`` with bitwise-exact values and isolated AD at zero/non-finite/subnormal inputs."""
+    a_d = a.detach()
+    b_d = b.detach()
+    h_d = torch.hypot(a_d, b_d)
+    bad = (
+        (h_d == 0)
+        | (~torch.isfinite(1.0 / h_d))
+        | (~torch.isfinite(a_d))
+        | (~torch.isfinite(b_d))
+        | (~torch.isfinite(h_d))
+    )
+    safe_a = torch.where(bad, torch.ones_like(a), a)
+    safe_b = torch.where(bad, torch.zeros_like(b), b)
+    return torch.where(bad, h_d, torch.hypot(safe_a, safe_b))
+
+
+def _safe_mul(a: Tensor, b: Tensor) -> Tensor:
+    """Compute ``a * b`` with bitwise-exact values and isolated AD on non-finite factors."""
+    a_d = a.detach()
+    b_d = b.detach()
+    p_d = a_d * b_d
+    bad = (~torch.isfinite(a_d)) | (~torch.isfinite(b_d)) | (~torch.isfinite(p_d))
+    safe_a = torch.where(bad, torch.zeros_like(a), a)
+    safe_b = torch.where(bad, torch.zeros_like(b), b)
+    return torch.where(bad, p_d, safe_a * safe_b)
+
+
 def _two_prod_float(a: float, b: float) -> tuple[float, float]:
     """Error-free Veltkamp-Dekker float64 product ``a * b == hi + lo`` (pure float, Dynamo-safe)."""
     hi = a * b
@@ -359,7 +413,12 @@ class ScheduleTransformedModel(ModelWrapper):
         time change can be an indeterminate ``0 / 0``, and the output is then ``NaN``
         (for example ``PolynomialConvexScheduler(2.0)`` to a custom scheduler with
         ``alpha_t = t**2`` at ``r = 0``). Start the solver at a small ``t > 0``, or
-        stop it just before such a final endpoint. When ``new_scheduler`` is
+        stop it just before such a final endpoint. Transform-owned singular
+        divisions and products for custom schedulers are isolated elementwise
+        without extra scheduler calls, so custom schedulers whose own forward
+        and inverse derivatives are finite do not leak ``NaN`` across batch rows
+        into shared times or trainable parameters (preserving ``NaN`` values on
+        indeterminate ``0 / 0`` rows). When ``new_scheduler`` is
         :class:`LinearVPScheduler`, non-identity transforms return ``NaN`` at
         its left domain boundary ``r = -1`` by policy: the formula is singular
         there, and the one-sided limit depends on the model (it can diverge or
@@ -796,12 +855,34 @@ class ScheduleTransformedModel(ModelWrapper):
             s_vp = 1.0 + zero_vp
             s_vp_sq = s_vp
             d_log_s_vp = zero_vp
+        elif not new_kind:
+            s_vp = _safe_hypot(alpha_r, sigma_r)
+            s_vp_sq = _safe_mul(s_vp, s_vp)
+            d_log_s_vp = _safe_div(
+                _safe_mul(alpha_r, d_alpha_r) + _safe_mul(sigma_r, d_sigma_r),
+                s_vp_sq,
+            )
         else:
             s_vp = torch.hypot(alpha_r, sigma_r)
             s_vp_sq = s_vp * s_vp
             d_log_s_vp = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_vp_sq
-        near_one = alpha_r >= sigma_r
+        near_one = (
+            (alpha_r > 0) & (alpha_r >= sigma_r.abs())
+            if not new_kind
+            else (alpha_r >= sigma_r)
+        )
         nonpos_a0 = (~near_one) & (alpha_r <= 0)
+        if not new_kind:
+            invalid_vp = (
+                nonpos_a0
+                | (s_vp.detach() == 0)
+                | (~torch.isfinite(s_vp.detach()))
+                | (~torch.isfinite(alpha_r.detach()))
+                | (~torch.isfinite(sigma_r.detach()))
+            )
+            near_one = near_one & (~invalid_vp)
+        else:
+            invalid_vp = nonpos_a0
         safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
         if new_kind == "linear_vp" and not (b == 0 and B > 0):
             # For LinearVP on near_one, T(t_r) = -2 * log(r) avoids
@@ -812,11 +893,20 @@ class ScheduleTransformedModel(ModelWrapper):
             z2 = z
             T_near1 = -2.0 * torch.log(safe_a1)
         else:
-            z = torch.where(near_one, sigma_r / safe_a1, torch.zeros_like(alpha_r))
+            z = torch.where(
+                near_one,
+                _safe_div(sigma_r, safe_a1) if not new_kind else sigma_r / safe_a1,
+                torch.zeros_like(alpha_r),
+            )
             z2 = z * z
             T_near1 = torch.log1p(z2)
-        safe_a0 = torch.where(near_one | nonpos_a0, torch.ones_like(alpha_r), alpha_r)
-        T_near0 = 2.0 * (torch.log(s_vp) - torch.log(safe_a0))
+        safe_a0 = torch.where(near_one | invalid_vp, torch.ones_like(alpha_r), alpha_r)
+        safe_s_log = (
+            torch.where(invalid_vp, torch.ones_like(s_vp), s_vp)
+            if not new_kind
+            else s_vp
+        )
+        T_near0 = 2.0 * (torch.log(safe_s_log) - torch.log(safe_a0))
         T = torch.where(near_one, T_near1, T_near0)
         if b == 0 and B > 0:
             # Cancel sigma_r analytically via g(z^2) = log1p(z^2) / z^2.
@@ -835,19 +925,31 @@ class ScheduleTransformedModel(ModelWrapper):
             sqrt_g = torch.sqrt(g)
             sqrt_2_over_B = (2.0 / B) ** 0.5
             q_near1 = sqrt_2_over_B * z * sqrt_g
-            dt_near1 = (
-                sqrt_2_over_B
-                * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
-                / (s_vp_sq * sqrt_g)
-            )
-            safe_T0 = torch.where(near_one | nonpos_a0, torch.ones_like(T), T)
-            q_near0 = torch.sqrt(2.0 * safe_T0 / B)
-            dt_near0 = (
-                2.0
-                * sigma_r
-                * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
-                / (safe_a0 * s_vp_sq * (B * q_near0))
-            )
+            if not new_kind:
+                wronsk_r = _safe_mul(sigma_r, d_alpha_r) - _safe_mul(alpha_r, d_sigma_r)
+                dt_near1 = _safe_div(
+                    sqrt_2_over_B * wronsk_r, _safe_mul(s_vp_sq, sqrt_g)
+                )
+                safe_T0 = torch.where(near_one | invalid_vp, torch.ones_like(T), T)
+                q_near0 = torch.sqrt(2.0 * safe_T0 / B)
+                dt_near0 = _safe_div(
+                    _safe_mul(2.0 * sigma_r, wronsk_r),
+                    _safe_mul(_safe_mul(safe_a0, s_vp_sq), B * q_near0),
+                )
+            else:
+                dt_near1 = (
+                    sqrt_2_over_B
+                    * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
+                    / (s_vp_sq * sqrt_g)
+                )
+                safe_T0 = torch.where(near_one | invalid_vp, torch.ones_like(T), T)
+                q_near0 = torch.sqrt(2.0 * safe_T0 / B)
+                dt_near0 = (
+                    2.0
+                    * sigma_r
+                    * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
+                    / (safe_a0 * s_vp_sq * (B * q_near0))
+                )
             q_vp = torch.where(near_one, q_near1, q_near0)
             dt_vp = torch.where(near_one, dt_near1, dt_near0)
         else:
@@ -896,13 +998,19 @@ class ScheduleTransformedModel(ModelWrapper):
                 q_big = 2.0 * T / (b + w_sqrt)
                 q_vp = torch.where(is_big, q_big, q_small)
             safe_a = torch.where(
-                nonpos_a0 | (alpha_r == 0), torch.ones_like(alpha_r), alpha_r
+                invalid_vp | (alpha_r == 0), torch.ones_like(alpha_r), alpha_r
             )
             safe_sd = torch.where(
-                nonpos_a0, torch.ones_like(sqrt_disc_unscaled), sqrt_disc_unscaled
+                invalid_vp, torch.ones_like(sqrt_disc_unscaled), sqrt_disc_unscaled
             )
             if unit_norm_new:
                 dt_fin = (2.0 * d_alpha_r) / (safe_a * safe_sd)
+            elif not new_kind:
+                wronsk_r = _safe_mul(sigma_r, d_alpha_r) - _safe_mul(alpha_r, d_sigma_r)
+                dt_fin = _safe_div(
+                    _safe_mul(2.0 * sigma_r, wronsk_r),
+                    _safe_mul(_safe_mul(safe_a, s_vp_sq), safe_sd),
+                )
             else:
                 dt_fin = (
                     2.0
@@ -920,8 +1028,8 @@ class ScheduleTransformedModel(ModelWrapper):
                 ),
             )
         nan_vp = torch.full_like(q_vp, float("nan"))
-        q_vp = torch.where(nonpos_a0, nan_vp, q_vp)
-        dt_vp = torch.where(nonpos_a0, nan_vp, dt_vp)
+        q_vp = torch.where(invalid_vp, nan_vp, q_vp)
+        dt_vp = torch.where(invalid_vp, nan_vp, dt_vp)
         if lvp_sing_vp is not None and b == 0 and B > 0:
             dt_vp = torch.where(
                 lvp_sing_vp,
@@ -956,6 +1064,16 @@ class ScheduleTransformedModel(ModelWrapper):
             t_acc = alpha_r
             dt_r = d_alpha_r
             d_log_s_r = zero_r
+        elif not new_kind:
+            s_r = _safe_hypot(alpha_r, sigma_r)
+            s_r_sq = _safe_mul(s_r, s_r)
+            t_acc = _safe_div(alpha_r, s_r)
+            wronsk_r = _safe_mul(sigma_r, d_alpha_r) - _safe_mul(alpha_r, d_sigma_r)
+            dt_r = _safe_div(_safe_mul(sigma_r, wronsk_r), _safe_mul(s_r_sq, s_r))
+            d_log_s_r = _safe_div(
+                _safe_mul(alpha_r, d_alpha_r) + _safe_mul(sigma_r, d_sigma_r),
+                s_r_sq,
+            )
         else:
             s_r = torch.hypot(alpha_r, sigma_r)
             s_r_sq = s_r * s_r
@@ -1057,9 +1175,17 @@ class ScheduleTransformedModel(ModelWrapper):
                 da_p = torch.where(k_neg, torch.zeros_like(da_p), da_p)
                 dsg_p = torch.where(k_neg, torch.zeros_like(dsg_p), dsg_p)
             s_p = a_p + sg_p
-            d_log_s_p = (da_p + dsg_p) / s_p
-            kappa_p = a_p / s_p
-            d_kappa_p = (sg_p * da_p - a_p * dsg_p) / (s_p * s_p)
+            if not new_kind:
+                d_log_s_p = _safe_div(da_p + dsg_p, s_p)
+                kappa_p = _safe_div(a_p, s_p)
+                d_kappa_p = _safe_div(
+                    _safe_mul(sg_p, da_p) - _safe_mul(a_p, dsg_p),
+                    _safe_mul(s_p, s_p),
+                )
+            else:
+                d_log_s_p = (da_p + dsg_p) / s_p
+                kappa_p = a_p / s_p
+                d_kappa_p = (sg_p * da_p - a_p * dsg_p) / (s_p * s_p)
             large_T: Optional[Tensor] = None
             t_large: Optional[Tensor] = None
             dt_large: Optional[Tensor] = None
@@ -1142,7 +1268,11 @@ class ScheduleTransformedModel(ModelWrapper):
                             | (~torch.isfinite(dk_over_k_det / safe_k.detach()))
                         )
                         k_main = torch.where(use_alt, torch.ones_like(safe_k), safe_k)
-                        dt_main = inv_n * t_p * (d_kappa_p / k_main)
+                        dt_main = (
+                            _safe_mul(inv_n * t_p, _safe_div(d_kappa_p, k_main))
+                            if not new_kind
+                            else inv_n * t_p * (d_kappa_p / k_main)
+                        )
                         k_alt = torch.where(use_alt, safe_k, torch.ones_like(safe_k))
                         alt_grad_ok = torch.isfinite(
                             torch.pow(k_alt.detach(), dt_exp - 1.0)
@@ -1156,7 +1286,11 @@ class ScheduleTransformedModel(ModelWrapper):
                             torch.zeros_like(d_kappa_p),
                         )
                         dt_alt_live = (
-                            inv_n * torch.pow(k_alt_live, dt_exp) * dk_alt_live
+                            _safe_mul(
+                                inv_n * torch.pow(k_alt_live, dt_exp), dk_alt_live
+                            )
+                            if not new_kind
+                            else inv_n * torch.pow(k_alt_live, dt_exp) * dk_alt_live
                         )
                         dt_alt_det = (
                             inv_n
@@ -1190,14 +1324,25 @@ class ScheduleTransformedModel(ModelWrapper):
                     k_mask = k_zero | large_T if large_T is not None else k_zero
                     safe_k = torch.where(k_mask, torch.ones_like(kappa_p), kappa_p)
                     t_p = torch.pow(kappa_p, inv_n)
-                    dt_p = torch.where(
-                        k_mask,
-                        torch.zeros_like(kappa_p),
-                        inv_n * torch.pow(safe_k, dt_exp) * d_kappa_p,
-                    )
+                    if not new_kind:
+                        dt_p = torch.where(
+                            k_mask,
+                            torch.zeros_like(kappa_p),
+                            _safe_mul(inv_n * torch.pow(safe_k, dt_exp), d_kappa_p),
+                        )
+                    else:
+                        dt_p = torch.where(
+                            k_mask,
+                            torch.zeros_like(kappa_p),
+                            inv_n * torch.pow(safe_k, dt_exp) * d_kappa_p,
+                        )
                 else:
                     t_p = torch.pow(kappa_p, inv_n)
-                    dt_p = inv_n * torch.pow(kappa_p, dt_exp) * d_kappa_p
+                    dt_p = (
+                        _safe_mul(inv_n * torch.pow(kappa_p, dt_exp), d_kappa_p)
+                        if not new_kind
+                        else inv_n * torch.pow(kappa_p, dt_exp) * d_kappa_p
+                    )
             if large_T is not None and t_large is not None and dt_large is not None:
                 t_p = torch.where(large_T, t_large, t_p)
                 dt_p = torch.where(large_T, dt_large, dt_p)
@@ -1219,15 +1364,45 @@ class ScheduleTransformedModel(ModelWrapper):
         d_alpha_r: Tensor,
         d_sigma_r: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        has_custom = (not orig_kind) or (not self._new_kind)
         if (
             isinstance(self.original_scheduler, ConvexScheduler)
             and self._uses_default_convex_snr_inverse
         ):
-            t_acc = self.original_scheduler.kappa_inverse(
-                kappa=alpha_r / (alpha_r + sigma_r)
+            # Only built-in CondOTScheduler guarantees non-finite output when
+            # alpha_r + sigma_r == 0 (kappa_inverse is the identity); custom
+            # kappa_inverse (e.g. tanh) can map +-inf to a finite t, so keeping
+            # raw division for custom originals avoids wrong finite derivatives.
+            kappa_in = (
+                _safe_div(alpha_r, alpha_r + sigma_r)
+                if orig_kind == "condot" and not self._new_kind
+                else alpha_r / (alpha_r + sigma_r)
             )
+            t_acc = self.original_scheduler.kappa_inverse(kappa=kappa_in)
         elif orig_kind == "cosine":
-            t_acc = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
+            if has_custom:
+                a_d = alpha_r.detach()
+                s_d = sigma_r.detach()
+                scale_at = torch.maximum(a_d.abs(), s_d.abs())
+                bad_at = (
+                    (scale_at == 0)
+                    | (~torch.isfinite(1.0 / scale_at))
+                    | (~torch.isfinite(a_d))
+                    | (~torch.isfinite(s_d))
+                )
+                safe_sc = torch.where(bad_at, torch.ones_like(scale_at), scale_at)
+                safe_a_at = (
+                    torch.where(bad_at, torch.zeros_like(alpha_r), alpha_r) / safe_sc
+                )
+                safe_s_at = (
+                    torch.where(bad_at, torch.ones_like(sigma_r), sigma_r) / safe_sc
+                )
+                raw_at = torch.atan2(a_d, s_d)
+                t_acc = (2.0 / torch.pi) * torch.where(
+                    bad_at, raw_at, torch.atan2(safe_a_at, safe_s_at)
+                )
+            else:
+                t_acc = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
         else:
             t_acc = self.original_scheduler.snr_inverse(alpha_r / sigma_r)
 
@@ -1248,17 +1423,41 @@ class ScheduleTransformedModel(ModelWrapper):
         safe_alpha_r = torch.where(use_alpha, alpha_r, torch.ones_like(alpha_r))
         safe_alpha_t = torch.where(use_alpha, alpha_t, torch.ones_like(alpha_t))
 
-        s_r = torch.where(use_alpha, alpha_r / safe_alpha_t, sigma_r / safe_sigma_t)
+        if has_custom:
+            # Isolate singular transform-owned divisions and products
+            # elementwise without re-calling custom schedulers or reducing
+            # shapes, so custom-domain checks, autograd.grad schedulers, and
+            # shape-expanding schedulers keep exact values and valid-row grads.
+            s_r = torch.where(
+                use_alpha,
+                _safe_div(alpha_r, safe_alpha_t),
+                _safe_div(sigma_r, safe_sigma_t),
+            )
+            dt_num = _safe_mul(sigma_r, d_alpha_r) - _safe_mul(alpha_r, d_sigma_r)
+            dt_den = _safe_mul(
+                _safe_mul(s_r, s_r),
+                _safe_mul(sigma_t, d_alpha_t) - _safe_mul(alpha_t, d_sigma_t),
+            )
+            dt_r = _safe_div(dt_num, dt_den)
+            d_log_s_r = torch.where(
+                use_alpha,
+                _safe_div(d_alpha_r, safe_alpha_r)
+                - _safe_mul(_safe_div(d_alpha_t, safe_alpha_t), dt_r),
+                _safe_div(d_sigma_r, safe_sigma_r)
+                - _safe_mul(_safe_div(d_sigma_t, safe_sigma_t), dt_r),
+            )
+        else:
+            s_r = torch.where(use_alpha, alpha_r / safe_alpha_t, sigma_r / safe_sigma_t)
 
-        dt_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
-            s_r * s_r * (sigma_t * d_alpha_t - alpha_t * d_sigma_t)
-        )
+            dt_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
+                s_r * s_r * (sigma_t * d_alpha_t - alpha_t * d_sigma_t)
+            )
 
-        d_log_s_r = torch.where(
-            use_alpha,
-            d_alpha_r / safe_alpha_r - (d_alpha_t / safe_alpha_t) * dt_r,
-            d_sigma_r / safe_sigma_r - (d_sigma_t / safe_sigma_t) * dt_r,
-        )
+            d_log_s_r = torch.where(
+                use_alpha,
+                d_alpha_r / safe_alpha_r - (d_alpha_t / safe_alpha_t) * dt_r,
+                d_sigma_r / safe_sigma_r - (d_sigma_t / safe_sigma_t) * dt_r,
+            )
 
         return t_acc, s_r, dt_r, d_log_s_r
 
@@ -1327,7 +1526,12 @@ class ScheduleTransformedModel(ModelWrapper):
             | invalid_t_x
         )
         safe_s = torch.where(nonfin, torch.ones_like(s_r), s_r)
-        x_in = (x.to(dtype=comb_dtype) / safe_s).to(dtype=x_in_dtype)
+        x_comb = x.to(dtype=comb_dtype)
+        x_in = (
+            _safe_div(x_comb, safe_s)
+            if (not orig_kind or not self._new_kind)
+            else x_comb / safe_s
+        ).to(dtype=x_in_dtype)
         # The masked rows return NaN; call the model at an interior time there so
         # a model that is singular at t = 0 (e.g. (x - eps(x, t)) / t) cannot send
         # 0 * inf = NaN into shared inputs and weights in backward.
@@ -1353,7 +1557,12 @@ class ScheduleTransformedModel(ModelWrapper):
         # preserving genuine x / s_r overflows (e.g. fp16 x = 60000).
         safe_dlog_u = torch.where(nonfin, torch.zeros_like(dlog_u), dlog_u)
         safe_dt_u = torch.where(nonfin, torch.zeros_like(dt_u), dt_u)
-        u_r = safe_dlog_u * x_u + safe_dt_u * safe_s.to(dtype=u_comb_dtype) * u_u
+        if not orig_kind or not self._new_kind:
+            u_r = _safe_mul(safe_dlog_u, x_u) + _safe_mul(
+                _safe_mul(safe_dt_u, safe_s.to(dtype=u_comb_dtype)), u_u
+            )
+        else:
+            u_r = safe_dlog_u * x_u + safe_dt_u * safe_s.to(dtype=u_comb_dtype) * u_u
         raw_nonfin = (
             dlog_u.detach() * x_u.detach() + (dt_u * s_u).detach() * u_u.detach()
         )
