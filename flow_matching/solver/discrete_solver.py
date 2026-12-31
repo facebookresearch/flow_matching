@@ -454,6 +454,8 @@ class MixtureDiscreteEulerSolver(Solver):
         time_grid: Optional[Tensor] = None,
         return_intermediates: bool = False,
         verbose: bool = False,
+        *,
+        denoise_final_step: bool = True,
         **model_extras,
     ) -> Tensor:
         """
@@ -495,6 +497,12 @@ class MixtureDiscreteEulerSolver(Solver):
             time_grid (Optional[Tensor]): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to ``None``, which uses ``torch.tensor([0.0, 1.0])`` in the default dtype that was set when ``flow_matching.solver`` was imported (``float32`` unless ``torch.set_default_dtype`` was called before the import).
             return_intermediates (bool): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool): Whether to print progress bars. Defaults to False.
+            denoise_final_step (bool): Keyword-only. If True (default), the final
+                integration step jumps directly to a sample drawn from the predicted
+                posterior ``p_{1|t}`` (denoising to ``t = 1``). If False, the final
+                step runs the same discretized CTMC Euler transition kernel used on
+                earlier steps and returns the Euler state at ``time_grid[-1]`` (see
+                Notes). Defaults to True.
             **model_extras: Additional input for the model.
 
         Notes:
@@ -503,15 +511,38 @@ class MixtureDiscreteEulerSolver(Solver):
             sample the per-coordinate entrance marginal
             ``(1 - k_next) * p0 + k_next * p_{1|0}``. Independent coordinate
             draws need not reproduce the joint law for a correlated target.
-            On the final integration step (``i == n_steps - 1``), the solver
-            always sets ``x_t = x_1`` drawn from ``model(x_t, t)`` (including
-            when ``time_grid[-1] < 1.0`` such as ``[0, 1 - eps]``).
+            When ``denoise_final_step=True`` (default), the final integration
+            step (``i == n_steps - 1``) sets ``x_t = x_1`` drawn from
+            ``model(x_t, t)`` (including when ``time_grid[-1] < 1.0`` such as
+            ``[0, 1 - eps]``). When ``denoise_final_step=False``, the final
+            step runs the same discretized CTMC Euler transition kernel as
+            earlier steps. With the same seed, the result then equals the
+            state at ``time_grid[-1]`` of a longer run whose discretization
+            has the same points up to ``time_grid[-1]`` (the same explicit
+            ``time_grid`` prefix, or a ``step_size`` grid on which
+            ``time_grid[-1]`` is a grid point: a ``step_size`` that does not
+            reach ``time_grid[-1]`` in whole steps ends with a shorter step)
+            and whose ``div_free`` callable returns the same values and draws
+            no random numbers. As the step size goes to 0, its law converges
+            to the marginal of the CTMC defined by ``model`` (the path
+            marginal ``p_t`` when ``model`` returns the exact posterior). At
+            ``time_grid[-1] == 1`` the result is not denoised: a coordinate
+            whose sampled ``x_1`` always differs from its token (for example
+            a mask token) keeps that token with probability ``exp(-H_n)`` for
+            ``CondOTScheduler``, ``div_free=0`` and ``n`` uniform steps from
+            ``t = 0`` (``H_n`` is the harmonic number; 5.3% for ``n = 10``).
+            The final step also draws its uniforms (one ``torch.rand`` of the
+            state's shape when ``div_free`` is 0 at that step, up to four
+            when it is positive), so the generator state after sampling
+            differs from ``denoise_final_step=True``.
             Repeated checkpoints do not cause additional model evaluations.
-            A callable ``div_free`` is evaluated and validated once for every
-            non-final step (and once at ``t_0`` when ``n_steps == 1``) before
-            sampling starts (before any model calls), so
-            stateful callbacks see zero prior model evaluations and random
-            callbacks draw before the sampling loop.
+            A callable ``div_free`` is evaluated and validated before sampling
+            starts (before any model calls)—once for every non-final step (and
+            once at ``t_0`` when ``n_steps == 1``) when
+            ``denoise_final_step=True``, or once for every step (``n_steps``
+            times) when ``denoise_final_step=False``—so stateful callbacks see
+            zero prior model evaluations and random callbacks draw before the
+            sampling loop.
             Custom :class:`~flow_matching.path.scheduler.ConvexScheduler` subclasses use their own
             ``scheduler_output.sigma_t`` directly in the jump rate
             ``d_alpha_t / sigma_t``, so fixed-seed samples can differ when
@@ -528,7 +559,7 @@ class MixtureDiscreteEulerSolver(Solver):
             AssertionError: If ``div_free`` is positive without ``source_distribution_p``
                 or if ``step_size`` is not smaller than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
-            TypeError: If ``x_init`` is not a ``Tensor``, ``return_intermediates`` or ``verbose`` is not a ``bool``,
+            TypeError: If ``x_init`` is not a ``Tensor``, ``return_intermediates``, ``verbose``, or ``denoise_final_step`` is not a ``bool``,
                 ``time_grid`` is neither ``None`` nor a real numeric ``Tensor``, ``step_size`` is a
                 boolean, non-real value, or empty/multi-element tensor or array, or
                 ``dtype_categorical`` is not a floating-point ``torch.dtype``, or
@@ -545,6 +576,14 @@ class MixtureDiscreteEulerSolver(Solver):
         """
         if not isinstance(x_init, Tensor):
             raise TypeError(f"x_init must be a Tensor, got {type(x_init).__name__}.")
+        if type(denoise_final_step) is not bool:
+            bad_type = type(denoise_final_step)
+            type_name = (
+                bad_type.__qualname__
+                if bad_type.__module__ == "builtins"
+                else f"{bad_type.__module__}.{bad_type.__qualname__}"
+            )
+            raise TypeError(f"denoise_final_step must be a bool, got {type_name}.")
         if type(return_intermediates) is not bool:
             raise TypeError(
                 f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
@@ -700,14 +739,15 @@ class MixtureDiscreteEulerSolver(Solver):
         snapshots = {0: x_init}
         t_discretization = t_discretization.to(device=x_init.device)
 
-        # Evaluate and validate callable div_free once per non-final step before
+        # Evaluate and validate callable div_free upfront for every CTMC step before
         # any model calls so invalid return values or missing source_distribution_p
         # fail loud after 0 model evaluations AND tensor callbacks execute with
         # zero per-step CUDA host syncs inside the sampling loop.
+        n_ctmc_steps = max(n_steps - 1, 0) if denoise_final_step else n_steps
         div_free_vals_cpu: Optional[List[float]] = None
         any_div_free_positive = div_free_const_positive
         if div_free_fn is not None:
-            n_df_evals = (n_steps - 1) if n_steps > 1 else n_steps
+            n_df_evals = max(n_ctmc_steps, 1) if n_steps >= 1 else 0
             div_free_vals_cpu = [
                 _validate_div_free_value(
                     div_free_fn(t_discretization[i : i + 1].clone())
@@ -802,6 +842,7 @@ class MixtureDiscreteEulerSolver(Solver):
         # per-step bool(k_t == 0) CUDA host syncs without speculatively calling
         # unknown custom schedulers with multi-element t.
         k_all: Optional[Tensor] = None
+        k_end: Optional[Tensor] = None
         d_k_all: Optional[Tensor] = None
         fwd_num_all: Optional[Tensor] = None
         fwd_den_all: Optional[Tensor] = None
@@ -815,7 +856,7 @@ class MixtureDiscreteEulerSolver(Solver):
         h0_coef_all: Optional[Tensor] = None
         need_fallback_cpu: Optional[List[bool]] = None
         pre_rate_dtype: Optional[torch.dtype] = None
-        if n_steps > 1 and (
+        if n_ctmc_steps >= 1 and (
             _is_builtin_condot(scheduler) or _is_builtin_poly(scheduler)
         ):
             t_sched = t_discretization[:-1]
@@ -851,23 +892,31 @@ class MixtureDiscreteEulerSolver(Solver):
                 # For exact PolynomialConvexScheduler, kappa(t) == 0 iff t == 0
                 # (avoiding float32 underflow of t**n to 0 for large n at small t).
                 # Vectorized once-per-call precomputation of div_free > 0 jump
-                # hazards across all n_steps - 1 steps (eliminating per-step
+                # hazards across all n_ctmc_steps CTMC steps (eliminating per-step
                 # log/exp/where hazard and fallback dispatch overhead) and one
                 # combined host transfer for all step-control flags.
+                if not denoise_final_step:
+                    k_end = self.path.scheduler(t=t_discretization[-1:]).alpha_t
                 if _is_builtin_poly(scheduler):
                     k_zero_t = t_sched == 0
-                    k_pos_t = t_sched > 0
+                    k_pos_t = (
+                        t_discretization > 0 if not denoise_final_step else t_sched > 0
+                    )
                 else:
                     k_zero_t = k_all == 0
-                    k_pos_t = k_all > 0
+                    k_pos_t = (
+                        torch.cat([k_all, cast(Tensor, k_end)]) > 0
+                        if not denoise_final_step
+                        else k_all > 0
+                    )
                 p0_left_excl_pre = cast(Tensor, p0_left_excl)
                 pre_rate_dtype = torch.promote_types(
                     fwd_num_all.dtype, p0_left_excl_pre.dtype
                 )
-                h_all_r = h_all[:-1].to(dtype=pre_rate_dtype)
+                h_all_r = h_all[:n_ctmc_steps].to(dtype=pre_rate_dtype)
                 if div_free_vals_cpu is not None:
                     df_t = torch.tensor(
-                        div_free_vals_cpu,
+                        div_free_vals_cpu[:n_ctmc_steps],
                         device=x_init.device,
                         dtype=pre_rate_dtype,
                     )
@@ -882,23 +931,24 @@ class MixtureDiscreteEulerSolver(Solver):
                 h1_coef_all = _safe_hazard_coef(
                     h_all_r,
                     f1_all,
-                    fwd_num_all[:-1].to(dtype=pre_rate_dtype),
-                    fwd_den_all[:-1].to(dtype=pre_rate_dtype),
+                    fwd_num_all[:n_ctmc_steps].to(dtype=pre_rate_dtype),
+                    fwd_den_all[:n_ctmc_steps].to(dtype=pre_rate_dtype),
                 ).to(dtype=pre_rate_dtype)
                 h0_coef_all = _safe_hazard_coef(
                     h_all_r,
                     f0_all,
-                    rev_num_all[:-1].to(dtype=pre_rate_dtype),
-                    rev_den_all[:-1].to(dtype=pre_rate_dtype),
+                    rev_num_all[:n_ctmc_steps].to(dtype=pre_rate_dtype),
+                    rev_den_all[:n_ctmc_steps].to(dtype=pre_rate_dtype),
                 ).to(dtype=pre_rate_dtype)
                 fb_t = torch.isinf(h1_coef_all) | torch.isinf(h0_coef_all)
                 packed_flags = (
                     torch.cat([k_zero_t, k_pos_t, fb_t]).to(device="cpu").tolist()
                 )
                 n_k = len(t_sched)
+                n_pos = len(k_pos_t)
                 k_is_zero_cpu = packed_flags[:n_k]
-                k_is_pos_cpu = packed_flags[n_k : 2 * n_k]
-                need_fallback_cpu = packed_flags[2 * n_k :]
+                k_is_pos_cpu = packed_flags[n_k : n_k + n_pos]
+                need_fallback_cpu = packed_flags[n_k + n_pos :]
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -929,7 +979,7 @@ class MixtureDiscreteEulerSolver(Solver):
                     x_1 = x_t.clone()
 
                 # Checks if final step
-                if i == n_steps - 1:
+                if denoise_final_step and i == n_steps - 1:
                     x_t = x_1
                 else:
                     if (
@@ -1060,8 +1110,12 @@ class MixtureDiscreteEulerSolver(Solver):
                             # extreme weights never underflow/overflow dtype_categorical.
                             k_next = (
                                 k_all[i + 1 : i + 2]
-                                if k_all is not None
-                                else self.path.scheduler(t_next).alpha_t
+                                if k_all is not None and i + 1 < len(k_all)
+                                else (
+                                    k_end
+                                    if k_end is not None
+                                    else self.path.scheduler(t_next).alpha_t
+                                )
                             )
                             k_next_positive = (
                                 k_is_pos_cpu[i + 1]
