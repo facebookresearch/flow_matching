@@ -158,32 +158,48 @@ def scoped_sys_path(
 
     def _restore() -> None:
         removed: List[Tuple[str, Any]] = []
-        for name in list(sys.modules):
-            mod = sys.modules.get(name, _MISSING)
-            if mod is _MISSING:
-                continue
-            if preexisting.get(name, _MISSING) is not mod and (
-                _matches_prefix_or_stub(name) or _module_under_directory(mod, abs_dir)
-            ):
-                sys.modules.pop(name, None)
-                removed.append((name, mod))
-        for name, orig in saved_mods.items():
-            if orig is _MISSING:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = orig
-        for name, mod in removed:
-            parent_name, _, child = name.rpartition(".")
-            parent = ns_parents.get(parent_name)
-            if parent is None:
-                continue
-            parent_dict, parent_before = parent
-            if mod is not None and parent_dict.get(child, _MISSING) is mod:
-                if child in parent_before:
-                    parent_dict[child] = parent_before[child]
+        scan_exc: Optional[BaseException] = None
+        try:
+            for name in list(sys.modules):
+                mod = sys.modules.get(name, _MISSING)
+                if mod is _MISSING or preexisting.get(name, _MISSING) is mod:
+                    continue
+                try:
+                    matched = _matches_prefix_or_stub(name) or _module_under_directory(
+                        mod, abs_dir
+                    )
+                except BaseException as exc:
+                    # Keep scanning so every scoped module is removed; re-raise the
+                    # first error, but never drop a KeyboardInterrupt or SystemExit.
+                    if scan_exc is None or (
+                        isinstance(scan_exc, Exception)
+                        and not isinstance(exc, Exception)
+                    ):
+                        scan_exc = exc
+                    continue
+                if matched:
+                    sys.modules.pop(name, None)
+                    removed.append((name, mod))
+            if scan_exc is not None:
+                raise scan_exc
+        finally:
+            for name, orig in saved_mods.items():
+                if orig is _MISSING:
+                    sys.modules.pop(name, None)
                 else:
-                    del parent_dict[child]
-        sys.path[:] = saved_path
+                    sys.modules[name] = orig
+            for name, mod in removed:
+                parent_name, _, child = name.rpartition(".")
+                parent = ns_parents.get(parent_name)
+                if parent is None:
+                    continue
+                parent_dict, parent_before = parent
+                if mod is not None and parent_dict.get(child, _MISSING) is mod:
+                    if child in parent_before:
+                        parent_dict[child] = parent_before[child]
+                    else:
+                        del parent_dict[child]
+            sys.path[:] = saved_path
 
     try:
         for name in list(sys.modules):
@@ -202,7 +218,15 @@ def scoped_sys_path(
 
     try:
         yield
-    finally:
+    except BaseException as body_exc:
+        try:
+            _restore()
+        except Exception as restore_exc:
+            # Report the scope body's own error (e.g. a test assertion); keep the
+            # exit-scan error as its cause.
+            raise body_exc from restore_exc
+        raise
+    else:
         _restore()
 
 
