@@ -359,7 +359,23 @@ class ScheduleTransformedModel(ModelWrapper):
         time change can be an indeterminate ``0 / 0``, and the output is then ``NaN``
         (for example ``PolynomialConvexScheduler(2.0)`` to a custom scheduler with
         ``alpha_t = t**2`` at ``r = 0``). Start the solver at a small ``t > 0``, or
-        stop it just before such a final endpoint.
+        stop it just before such a final endpoint. When ``new_scheduler`` is
+        :class:`LinearVPScheduler`, non-identity transforms return ``NaN`` at
+        its left domain boundary ``r = -1`` by policy: the formula is singular
+        there, and the one-sided limit depends on the model (it can diverge or
+        stay finite), so it is not estimated. Negative ``r`` is an extrapolation
+        outside ``[0, 1]``: :class:`CondOTScheduler` and :class:`CosineScheduler`
+        originals then call the model at ``t < 0`` or ``t > 1``;
+        :class:`VPScheduler` originals have no real ``t_r`` for ``r <= 0`` and
+        return ``NaN``; and :class:`PolynomialConvexScheduler` originals with
+        ``n != 1`` return ``NaN`` for ``r`` in ``(-1/sqrt(2), 0)``, where
+        ``kappa < 0`` is outside the supported inverse branch (the inverse
+        ``kappa^(1/n)`` is not extended to negative ``kappa``, even where a real
+        root exists, as for odd integer ``n``). Rows with a non-finite time change
+        ``t_r`` and the ``r = -1`` rows return ``NaN`` and call the wrapped model
+        at ``t = 0.5``; the ``r = -1`` rows and the :class:`VPScheduler` and
+        :class:`PolynomialConvexScheduler` rows above add nothing to the
+        gradients of other rows.
 
     Args:
         velocity_model (ModelWrapper): The original velocity model to be transformed.
@@ -785,11 +801,11 @@ class ScheduleTransformedModel(ModelWrapper):
             s_vp_sq = s_vp * s_vp
             d_log_s_vp = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_vp_sq
         near_one = alpha_r >= sigma_r
-        zero_a0 = (~near_one) & (alpha_r == 0)
+        nonpos_a0 = (~near_one) & (alpha_r <= 0)
         safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
         if new_kind == "linear_vp" and not (b == 0 and B > 0):
             # For LinearVP on near_one, T(t_r) = -2 * log(r) avoids
-            # LinearVP's singular d(sigma_r)/dr at r = 1; r = 0 is outside
+            # LinearVP's singular d(sigma_r)/dr at r = 1; r <= 0 is outside
             # the finite VP inverse domain and masked to NaN without leaking
             # into unselected batch rows.
             z = torch.zeros_like(alpha_r)
@@ -799,7 +815,7 @@ class ScheduleTransformedModel(ModelWrapper):
             z = torch.where(near_one, sigma_r / safe_a1, torch.zeros_like(alpha_r))
             z2 = z * z
             T_near1 = torch.log1p(z2)
-        safe_a0 = torch.where(near_one | zero_a0, torch.ones_like(alpha_r), alpha_r)
+        safe_a0 = torch.where(near_one | nonpos_a0, torch.ones_like(alpha_r), alpha_r)
         T_near0 = 2.0 * (torch.log(s_vp) - torch.log(safe_a0))
         T = torch.where(near_one, T_near1, T_near0)
         if b == 0 and B > 0:
@@ -824,7 +840,7 @@ class ScheduleTransformedModel(ModelWrapper):
                 * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
                 / (s_vp_sq * sqrt_g)
             )
-            safe_T0 = torch.where(near_one | zero_a0, torch.ones_like(T), T)
+            safe_T0 = torch.where(near_one | nonpos_a0, torch.ones_like(T), T)
             q_near0 = torch.sqrt(2.0 * safe_T0 / B)
             dt_near0 = (
                 2.0
@@ -879,15 +895,20 @@ class ScheduleTransformedModel(ModelWrapper):
                 )
                 q_big = 2.0 * T / (b + w_sqrt)
                 q_vp = torch.where(is_big, q_big, q_small)
-            safe_a = torch.where(alpha_r == 0, torch.ones_like(alpha_r), alpha_r)
+            safe_a = torch.where(
+                nonpos_a0 | (alpha_r == 0), torch.ones_like(alpha_r), alpha_r
+            )
+            safe_sd = torch.where(
+                nonpos_a0, torch.ones_like(sqrt_disc_unscaled), sqrt_disc_unscaled
+            )
             if unit_norm_new:
-                dt_fin = (2.0 * d_alpha_r) / (safe_a * sqrt_disc_unscaled)
+                dt_fin = (2.0 * d_alpha_r) / (safe_a * safe_sd)
             else:
                 dt_fin = (
                     2.0
                     * sigma_r
                     * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
-                    / (safe_a * s_vp_sq * sqrt_disc_unscaled)
+                    / (safe_a * s_vp_sq * safe_sd)
                 )
             dt_vp = torch.where(
                 disc_neg,
@@ -899,8 +920,8 @@ class ScheduleTransformedModel(ModelWrapper):
                 ),
             )
         nan_vp = torch.full_like(q_vp, float("nan"))
-        q_vp = torch.where(zero_a0, nan_vp, q_vp)
-        dt_vp = torch.where(zero_a0, nan_vp, dt_vp)
+        q_vp = torch.where(nonpos_a0, nan_vp, q_vp)
+        dt_vp = torch.where(nonpos_a0, nan_vp, dt_vp)
         if lvp_sing_vp is not None and b == 0 and B > 0:
             dt_vp = torch.where(
                 lvp_sing_vp,
@@ -1021,11 +1042,24 @@ class ScheduleTransformedModel(ModelWrapper):
                 sg_p = sigma_r.to(dtype=poly_acc_dtype)
                 da_p = d_alpha_r.to(dtype=poly_acc_dtype)
                 dsg_p = d_sigma_r.to(dtype=poly_acc_dtype)
+            inv_n = 1.0 / n_orig
+            k_neg: Optional[Tensor] = None
+            if inv_n != 1.0:
+                # kappa < 0 (for example LinearVP r in (-1/sqrt(2), 0)) is outside
+                # the supported inverse branch t_r in [0, 1] (a real root exists
+                # only for odd integer n, and it is not used). Give those rows a
+                # finite placeholder (kappa = 1/2) and return NaN below, so pow's
+                # backward cannot send 0 * NaN into other rows.
+                k_neg = (a_p.detach() / (a_p.detach() + sg_p.detach())) < 0
+                half_p = torch.full_like(a_p, 0.5)
+                a_p = torch.where(k_neg, half_p, a_p)
+                sg_p = torch.where(k_neg, half_p, sg_p)
+                da_p = torch.where(k_neg, torch.zeros_like(da_p), da_p)
+                dsg_p = torch.where(k_neg, torch.zeros_like(dsg_p), dsg_p)
             s_p = a_p + sg_p
             d_log_s_p = (da_p + dsg_p) / s_p
             kappa_p = a_p / s_p
             d_kappa_p = (sg_p * da_p - a_p * dsg_p) / (s_p * s_p)
-            inv_n = 1.0 / n_orig
             large_T: Optional[Tensor] = None
             t_large: Optional[Tensor] = None
             dt_large: Optional[Tensor] = None
@@ -1167,6 +1201,10 @@ class ScheduleTransformedModel(ModelWrapper):
             if large_T is not None and t_large is not None and dt_large is not None:
                 t_p = torch.where(large_T, t_large, t_p)
                 dt_p = torch.where(large_T, dt_large, dt_p)
+            if k_neg is not None:
+                nan_p = torch.full_like(t_p, float("nan"))
+                t_p = torch.where(k_neg, nan_p, t_p)
+                dt_p = torch.where(k_neg, nan_p, dt_p)
             t_acc = t_p.to(dtype=acc_dtype)
             s_r = s_p.to(dtype=acc_dtype)
             dt_r = dt_p.to(dtype=acc_dtype)
@@ -1200,9 +1238,11 @@ class ScheduleTransformedModel(ModelWrapper):
         d_alpha_t = t_scheduler_output.d_alpha_t
         d_sigma_t = t_scheduler_output.d_sigma_t
 
-        # Use the equivalent alpha-ratio form when alpha_r > sigma_r so r -> 1
-        # (where sigma_r = sigma_t = 0) stays finite without 0 / 0 cancellation.
-        use_alpha = alpha_r > sigma_r
+        # Use the equivalent alpha-ratio form when |alpha_r| > |sigma_r| so both
+        # r -> 1 and negative-alpha r -> -1 (for example LinearVPScheduler on
+        # (-1, 0), where sigma_r -> 0 and sigma_t -> 0) stay accurate without
+        # 0 / 0 cancellation or NaN cross-row gradients.
+        use_alpha = alpha_r.abs() > sigma_r.abs()
         safe_sigma_r = torch.where(use_alpha, torch.ones_like(sigma_r), sigma_r)
         safe_sigma_t = torch.where(use_alpha, torch.ones_like(sigma_t), sigma_t)
         safe_alpha_r = torch.where(use_alpha, alpha_r, torch.ones_like(alpha_r))
@@ -1273,6 +1313,12 @@ class ScheduleTransformedModel(ModelWrapper):
         # or out-of-domain VP at r = 0.0) cannot poison unselected rows, broadcast
         # inputs x, or shared model weights with 0 * inf / 0 * NaN.
         invalid_t = ~torch.isfinite(t_model_raw)
+        if lvp_sing is not None and self._new_kind == "linear_vp":
+            # The LinearVP singular constants above apply at r = 1.0 (r -> 1-).
+            # At r = -1.0 (the left end of LinearVPScheduler's domain [-1, 1]) they
+            # do not apply, and the one-sided limit depends on the model (it can
+            # diverge or stay finite), so these rows return NaN by policy.
+            invalid_t = invalid_t | (lvp_sing & (r < 0))
         invalid_t_x = unsqueeze_to_match(invalid_t, x)
         nonfin = (
             (~torch.isfinite(dt_r))
@@ -1282,7 +1328,10 @@ class ScheduleTransformedModel(ModelWrapper):
         )
         safe_s = torch.where(nonfin, torch.ones_like(s_r), s_r)
         x_in = (x.to(dtype=comb_dtype) / safe_s).to(dtype=x_in_dtype)
-        t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
+        # The masked rows return NaN; call the model at an interior time there so
+        # a model that is singular at t = 0 (e.g. (x - eps(x, t)) / t) cannot send
+        # 0 * inf = NaN into shared inputs and weights in backward.
+        t_model = torch.where(invalid_t, torch.full_like(t_model_raw, 0.5), t_model_raw)
         u_t = self.model(x=x_in, t=t_model, **extras)
         # A 0-d t (solver steps) keeps the velocity in the model's dtype (matching
         # PyTorch scalar-tensor type promotion) so solvers do not widen half-precision
@@ -1456,6 +1505,22 @@ class ScheduleTransformedModel(ModelWrapper):
                     lvp_sing,
                 )
             else:
+                if lvp_sing is not None and new_kind == "linear_vp":
+                    # _combine_velocity returns NaN on LinearVP r = -1 rows. Give the
+                    # original inverse and scheduler a finite interior input there
+                    # (alpha_r = sigma_r = 1, so kappa = 1/2 and snr = 1): a custom
+                    # inverse with an infinite derivative at kappa = 1 or snr = -inf
+                    # would otherwise send 0 * inf = NaN into r.grad and shared inputs.
+                    lvp_neg = lvp_sing & (r < 0)
+                    one_r = torch.ones_like(alpha_r)
+                    alpha_r = torch.where(lvp_neg, one_r, alpha_r)
+                    sigma_r = torch.where(lvp_neg, one_r, sigma_r)
+                    d_alpha_r = torch.where(
+                        lvp_neg, torch.zeros_like(d_alpha_r), d_alpha_r
+                    )
+                    d_sigma_r = torch.where(
+                        lvp_neg, torch.zeros_like(d_sigma_r), d_sigma_r
+                    )
                 t_acc, s_r, dt_r, d_log_s_r = self._compute_general_coeffs(
                     orig_kind, alpha_r, sigma_r, d_alpha_r, d_sigma_r
                 )
