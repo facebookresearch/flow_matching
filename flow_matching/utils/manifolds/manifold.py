@@ -16,6 +16,11 @@ from torch.func import jvp, vmap
 _COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
 )
+_JIT_IS_TRACING: Callable[[], bool] = getattr(torch.jit, "is_tracing", lambda: False)
+# The PyTorch 2.1 type stubs do not declare DispatchKey.PreDispatch.
+_PRE_DISPATCH_KEY: Any = getattr(
+    getattr(torch._C, "DispatchKey", None), "PreDispatch", None
+)
 
 
 def _is_compiling() -> bool:
@@ -97,19 +102,12 @@ def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
     return _promote_float_dtypes(x.dtype, y.dtype)
 
 
-def _is_jit_tracing() -> bool:
-    fn = getattr(torch.jit, "is_tracing", None)
-    return bool(fn()) if callable(fn) else False
-
-
 def _is_proxy_tracing() -> bool:
     """Return True inside ``make_fx`` proxy tracing (real, fake, or symbolic) without eager imports."""
     # Pre-dispatch make_fx tracing on PyTorch 2.1-2.4 keeps its proxy mode off the
     # regular mode stack; its dispatch key is in the thread-local include set.
-    # The PyTorch 2.1 type stubs do not declare DispatchKey.PreDispatch.
-    pre_dispatch_key = getattr(torch._C.DispatchKey, "PreDispatch", None)
-    if pre_dispatch_key is not None and (
-        torch._C._dispatch_tls_is_dispatch_key_included(pre_dispatch_key)
+    if _PRE_DISPATCH_KEY is not None and (
+        torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY)
     ):
         return True
     pt = sys.modules.get("torch.fx.experimental.proxy_tensor")
@@ -119,21 +117,14 @@ def _is_proxy_tracing() -> bool:
         )
         if callable(get_mode):
             return get_mode() is not None
-    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
-    get_stack = (
-        getattr(pd, "_get_current_dispatch_mode_stack", None)
-        if pd is not None
-        else None
-    )
-    modes = get_stack() if callable(get_stack) else ()
-    return any("ProxyTorchDispatchMode" in type(m).__name__ for m in modes)
+    return False
 
 
 def _can_cpu_data_branch(x: Tensor, *others: Tensor) -> bool:
     """Return True only for plain eager CPU tensors outside compile/JIT/proxy/functorch."""
     if _is_compiling() or x.device.type != "cpu" or type(x) is not Tensor:
         return False
-    if _is_jit_tracing() or _is_proxy_tracing():
+    if _JIT_IS_TRACING() or _is_proxy_tracing():
         return False
     is_ft = torch._C._functorch.is_functorch_wrapped_tensor
     if is_ft(x):
