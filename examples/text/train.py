@@ -26,6 +26,7 @@ from torch import optim
 from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import GPT2TokenizerFast
 from utils import checkpointing, logging
+from utils.config_validation import validate_if_wandb_enabled
 
 _MIN_FP32_EPS = float(torch.finfo(torch.float32).tiny)
 
@@ -231,6 +232,9 @@ def _apply_resume_optim_state(
 
 
 def run_train(rank: int, cfg: OmegaConf) -> None:
+    # Reading any cfg value below resolves interpolations and the checks echo bad
+    # values: reject resolvers first whenever W&B may be enabled.
+    validate_if_wandb_enabled(cfg, omegaconf_module=OmegaConf)
     raw_optimizer = (
         cfg.optim.get("optimizer", "AdamW")
         if hasattr(cfg.optim, "get")

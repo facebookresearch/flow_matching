@@ -6,6 +6,7 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
+import io
 import os
 import re
 import stat
@@ -150,13 +151,58 @@ def _resolve_root_and_checkpoint(work_dir: str) -> tuple:
     return work_path, work_path / "checkpoints" / "checkpoint.pth"
 
 
+_MAX_CONFIG_YAML_BYTES = 10 * 1024 * 1024
+
+
+def _read_regular_text_bounded(
+    path: Path, *, max_bytes: int = _MAX_CONFIG_YAML_BYTES
+) -> str:
+    """Read a UTF-8 config file following user symlinks without blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        # A dangling symlink is a broken config, not a missing one: never let
+        # callers fall back to another config file.
+        if os.path.islink(path):
+            raise ValueError(f"Config file at {path} is a dangling symlink.") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Config file at {path} must be a regular file.")
+        if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb") as fp:
+            fd = -1
+            raw = fp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError(
+                    f"Config file at {path} exceeded maximum allowed size ({max_bytes} bytes)."
+                )
+            return raw.decode("utf-8")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _parse_cfg_text(yaml_text: str, path: Path) -> OmegaConf:
+    """Parse config text read from path; YAML errors still name the file."""
+    stream = io.StringIO(yaml_text)
+    # PyYAML reports getattr(stream, "name", "<file>") in error marks.
+    setattr(stream, "name", os.path.abspath(path))
+    return OmegaConf.load(stream)
+
+
 def load_cfg_from_path(work_dir: str) -> OmegaConf:
     root_dir, _ = _resolve_root_and_checkpoint(work_dir)
-    run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
-    if run_cfg_path.is_file():
-        return OmegaConf.load(run_cfg_path)
-    cfg_path = root_dir / ".hydra/config.yaml"
-    return OmegaConf.load(cfg_path)
+    cfg_path = root_dir / "checkpoints" / "run_config.yaml"
+    try:
+        yaml_text = _read_regular_text_bounded(cfg_path)
+    except FileNotFoundError:
+        cfg_path = root_dir / ".hydra/config.yaml"
+        yaml_text = _read_regular_text_bounded(cfg_path)
+    return _parse_cfg_text(yaml_text, cfg_path)
 
 
 def load_model_from_path(

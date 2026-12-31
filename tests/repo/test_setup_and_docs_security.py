@@ -372,6 +372,41 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                     b'<svg xmlns="http://www.w3.org/2000/svg">'
                     b"<g cursor=\"image-set('https://evil.example/c.png' 1x), auto\"/></svg>",
                 ),
+                (
+                    "unclosed_second_url",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b'<rect filter="url(#a) url(https://evil.example/f.svg#x"/></svg>',
+                ),
+                (
+                    "unclosed_quoted_url",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b'<rect mask="url(#a), url(\'https://evil.example/leak.png"/></svg>',
+                ),
+                (
+                    "quoted_paren_in_url",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b"<rect fill=\"url('#a)https://evil.example/leak')\"/></svg>",
+                ),
+                (
+                    "css_comment_in_attr",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b'<rect fill="url(/*x*/#a)"/></svg>',
+                ),
+                (
+                    "css_image_func",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b"<rect mask=\"image('https://evil.example/leak.png')\"/></svg>",
+                ),
+                (
+                    "css_src_func",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b"<rect mask=\"src('https://evil.example/leak.png')\"/></svg>",
+                ),
+                (
+                    "css_cross_fade_func",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b"<rect mask=\"cross-fade('https://evil.example/a.png', 'https://evil.example/b.png')\"/></svg>",
+                ),
             ):
                 script_svg_resp = MagicMock()
                 script_svg_resp.__enter__.return_value = script_svg_resp
@@ -385,6 +420,37 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                 ):
                     mod._download("https://img.shields.io/static/v1?label=xss", dest)
                 self.assertFalse(dest.exists())
+
+            # Balanced local `#id` url() references (bare, single-quoted, double-quoted) stay accepted.
+            mod._validate_safe_svg(
+                b'<svg xmlns="http://www.w3.org/2000/svg">'
+                b"<rect filter=\"url(#a) url('#b')\" clip-path='url(\"#c\")'/></svg>"
+            )
+            # Each url()/CSS rule rejects its own case (the reason is checked, so a
+            # case rejected by a different rule cannot hide a removed rule).
+            for label, rect_attr, reason in (
+                ("css_comment", b'fill="url(#a) /*x*/"', "CSS comment"),
+                (
+                    "unclosed_second_url",
+                    b'filter="url(#a) url(https://evil.example/f.svg#x"',
+                    "malformed url",
+                ),
+                ("mismatched_quotes", b'fill="url(\'#a&quot;)"', "external url"),
+                (
+                    "image_func",
+                    b"mask=\"image('https://evil.example/x.png')\"",
+                    "unsafe SVG attribute value",
+                ),
+            ):
+                with (
+                    self.subTest(svg_rule=label),
+                    self.assertRaisesRegex(ValueError, reason),
+                ):
+                    mod._validate_safe_svg(
+                        b'<svg xmlns="http://www.w3.org/2000/svg"><rect '
+                        + rect_attr
+                        + b"/></svg>"
+                    )
 
             # Each encoding check fails for its own reason: a bare ValueError can also
             # come from expat (invalid UTF-8 without a declaration) or from str.encode.
