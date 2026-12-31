@@ -7,6 +7,7 @@
 import errno
 import hashlib
 import http.client
+import io
 import ipaddress
 import os
 import re
@@ -316,13 +317,17 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         if newurl is None or header_key is None:
             if fp is not None:
                 fp.close()
-            raise urllib.error.HTTPError(
+            # Pass an empty BytesIO (closed immediately) rather than None so Python 3.10.9
+            # HTTPError.__init__ still initializes addinfourl attributes (`.url`/`.closed`).
+            missing_err = urllib.error.HTTPError(
                 str(redact_checkpoint_url(req.full_url, assume_url=True)),
                 code,
                 msg,
                 headers,
-                None,
+                io.BytesIO(),
             )
+            missing_err.close()
+            raise missing_err
 
         try:
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in newurl):
@@ -373,12 +378,37 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
                 )
             resolved = urljoin(req.full_url, newurl)
             validated = self._url_validator(resolved)
-            new_req = super().redirect_request(req, fp, code, msg, headers, validated)
+            # Python 3.10's HTTPRedirectHandler.redirect_request accepts (301, 302, 303, 307)
+            # only (308 was added in 3.11); 307 preserves GET/HEAD semantics identically
+            # while non-GET/HEAD methods keep code 308 for accurate HTTPError reporting.
+            # Pass an empty BytesIO when fp is None so Python 3.10.9 HTTPError.__init__
+            # initializes addinfourl attributes (`.url`/`.closed`) without KeyError('file').
+            effective_code = (
+                307 if code == 308 and req.get_method() in ("GET", "HEAD") else code
+            )
+            super_fp = fp if fp is not None else io.BytesIO()
+            new_req = super().redirect_request(
+                req, super_fp, effective_code, msg, headers, validated
+            )
+        except urllib.error.HTTPError as exc:
+            redacted_exc_url = str(redact_checkpoint_url(exc.url, assume_url=True))
+            exc.url = redacted_exc_url
+            exc.filename = redacted_exc_url
+            if getattr(exc, "fp", None) is not None and hasattr(exc.fp, "url"):
+                exc.fp.url = redacted_exc_url
+            exc.close()
+            if fp is not None and not getattr(fp, "closed", False):
+                fp.close()
+            raise
         except BaseException:
             if fp is not None and not getattr(fp, "closed", False):
                 fp.close()
             raise
         if new_req is not None:
+            # stdlib HTTPRedirectHandler constructs a new Request without method=,
+            # silently downgrading HEAD to GET on 307/308; preserve HEAD per RFC 9110.
+            if code in (307, 308) and req.get_method() == "HEAD":
+                new_req.method = "HEAD"
             # Never forward Proxy-Authorization, Authorization, or Cookie across redirects
             # (prevents HTTPS_PROXY credentials leaking to a NO_PROXY origin server).
             for key in list(new_req.headers.keys()):
@@ -420,14 +450,13 @@ def _sha256_stream(fp: BinaryIO) -> str:
     return digest.hexdigest()
 
 
-def open_regular_file_readonly_nofollow(path: Path) -> BinaryIO:
-    """Open a cached checkpoint without following leaf symlinks or blocking on FIFOs."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
+def open_regular_file_readonly_nofollow(
+    path: Path, *, follow_symlinks: bool = False
+) -> BinaryIO:
+    """Open a checkpoint file without blocking on FIFOs (and without following leaf symlinks by default)."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(os.fspath(path), flags)
     try:
         st = os.fstat(fd)

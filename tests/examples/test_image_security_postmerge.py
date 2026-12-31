@@ -35,6 +35,10 @@ else:
     )
 
 
+_PEER_REFRESH_MODES = ("peer_refresh_rewrite", "peer_refresh_touch_after_hash")
+_PEER_RANK_MODES = ("peer_rewrite_during_load",) + _PEER_REFRESH_MODES
+
+
 def _call_unblocked_fifo(
     test: unittest.TestCase, fifo: pathlib.Path, fn: Any, *, unblock_mode: int
 ) -> Any:
@@ -60,6 +64,26 @@ def _call_unblocked_fifo(
     if "exc" in box:
         raise box["exc"]
     return box.get("value")
+
+
+def _load_or_fail(test: unittest.TestCase, fn: Any) -> Any:
+    try:
+        return fn()
+    except Exception as exc:  # a valid local checkpoint must load
+        test.fail(f"local checkpoint load raised {type(exc).__name__}: {exc}")
+
+
+def _assert_non_regular_rejected(test: unittest.TestCase, fn: Any) -> None:
+    try:
+        fn()
+    except test.failureException:
+        raise
+    except ValueError as exc:
+        test.assertIn("non-regular checkpoint file", str(exc))
+    except Exception as exc:  # another error means the file was opened and read
+        test.fail(f"expected ValueError, got {type(exc).__name__}: {exc}")
+    else:
+        test.fail("a non-regular checkpoint file was loaded")
 
 
 def _ddp_rank0_toctou_worker(
@@ -149,7 +173,8 @@ def _ddp_rank0_cache_hit_worker(
 
             def _load_then_append(f: Any, *args: Any, **kwargs: Any) -> Any:
                 out = real_load(f, *args, **kwargs)
-                if rank == 0:
+                target_rank = 1 if mode in _PEER_RANK_MODES else 0
+                if rank == target_rank:
                     with open(cached, "ab") as g:
                         g.write(b"tamper")
                 return out
@@ -169,6 +194,8 @@ def _ddp_rank0_cache_hit_worker(
                     return _MemResp(pathlib.Path(hub_dir, "good.bin").read_bytes())
 
             def _dl_in_memory(*args: Any, **kwargs: Any) -> pathlib.Path:
+                if mode in _PEER_REFRESH_MODES and rank == 1:
+                    cached.unlink(missing_ok=True)
                 kwargs["opener"] = _MemOpener()
                 return real_dl(*args, **kwargs)
 
@@ -203,6 +230,53 @@ def _ddp_rank0_cache_hit_worker(
                         cd_mod, "download_https_checkpoint", side_effect=_dl_in_memory
                     )
                 )
+            elif mode in _PEER_REFRESH_MODES:
+                # Force rank 1 into needs_refresh by planting stale bytes before broadcast,
+                # then let _dl_in_memory refresh it and mutate the inode during rank 1's load.
+                def _stale_then_bcast(obj: Any, *args: Any, **kwargs: Any) -> Any:
+                    if rank == 0:
+                        stale_tmp = cached.parent / "stale.tmp"
+                        stale_tmp.write_bytes(evil_bytes)
+                        os.replace(stale_tmp, cached)
+                    return real_bcast(obj, *args, **kwargs)
+
+                patches.append(
+                    patch.object(
+                        dist, "broadcast_object_list", side_effect=_stale_then_bcast
+                    )
+                )
+                patches.append(
+                    patch.object(
+                        cd_mod, "download_https_checkpoint", side_effect=_dl_in_memory
+                    )
+                )
+                if mode == "peer_refresh_rewrite":
+                    patches.append(
+                        patch.object(
+                            ls_mod.torch, "load", side_effect=_load_then_append
+                        )
+                    )
+                else:
+                    # Change the refreshed inode right after rank 1 hashes it: the
+                    # content stamp must date from before the hash.
+                    real_sha = cd_mod._sha256_stream
+                    sha_calls = [0]
+
+                    def _sha_then_touch(f: Any) -> str:
+                        digest = real_sha(f)
+                        sha_calls[0] += 1
+                        if rank == 1 and sha_calls[0] == 2:
+                            st = os.stat(cached)
+                            os.utime(
+                                cached, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9)
+                            )
+                        return digest
+
+                    patches.append(
+                        patch.object(
+                            cd_mod, "_sha256_stream", side_effect=_sha_then_touch
+                        )
+                    )
             else:
                 patches.append(
                     patch.object(ls_mod.torch, "load", side_effect=_load_then_append)
@@ -518,8 +592,69 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 self.assertEqual(loaded["epoch"], 1)
                 self.assertEqual(spy.call_count, 0)
 
+                # Local --resume must follow user symlinks to regular checkpoints,
+                # but fail fast with ValueError on FIFOs (direct or symlinked) and /dev/zero.
+                local_ckpt = pathlib.Path(tmpdir) / "local_good.pth"
+                local_ckpt.write_bytes(good_bytes)
+                local_sym = pathlib.Path(tmpdir) / "local_link.pth"
+                os.symlink(local_ckpt, local_sym)
+                self.assertEqual(
+                    _load_or_fail(self, lambda: ls_mod._load_checkpoint(local_sym))[
+                        "epoch"
+                    ],
+                    1,
+                )
+
+                # torch.load needs a path for mmap loads: a global mmap setting must keep
+                # local --resume working (as on the parent commit).
+                try:
+                    ser_config: Any = importlib.import_module(
+                        "torch.utils.serialization"
+                    ).config
+                except ModuleNotFoundError:
+                    ser_config = None
+                if ser_config is not None:
+                    prev_mmap = ser_config.load.mmap
+                    ser_config.load.mmap = True
+                    try:
+                        for mmap_path in (local_ckpt, local_sym):
+                            with self.subTest(mmap_local=mmap_path.name):
+                                mmap_loaded = _load_or_fail(
+                                    self,
+                                    lambda p=mmap_path: ls_mod._load_checkpoint(p),
+                                )
+                                self.assertEqual(mmap_loaded["epoch"], 1)
+                                self.assertEqual(
+                                    mmap_loaded["model"]["w"].tolist(), [1.0]
+                                )
+                    finally:
+                        ser_config.load.mmap = prev_mmap
+
+                if hasattr(os, "mkfifo"):
+                    local_fifo = pathlib.Path(tmpdir) / "local_fifo.pth"
+                    os.mkfifo(local_fifo)
+                    local_fifo_sym = pathlib.Path(tmpdir) / "local_fifo_link.pth"
+                    os.symlink(local_fifo, local_fifo_sym)
+                    for target_fifo in (local_fifo, local_fifo_sym):
+                        with self.subTest(local_fifo=target_fifo.name):
+                            _assert_non_regular_rejected(
+                                self,
+                                lambda p=target_fifo: _call_unblocked_fifo(
+                                    self,
+                                    local_fifo,
+                                    lambda: ls_mod._load_checkpoint(p),
+                                    unblock_mode=os.O_WRONLY,
+                                ),
+                            )
+                if os.path.exists("/dev/zero"):
+                    with self.subTest(local_device="/dev/zero"):
+                        _assert_non_regular_rejected(
+                            self, lambda: ls_mod._load_checkpoint("/dev/zero")
+                        )
+
                 # 9. DDP rank 0 (real download, pinned cache hit): a swap after the
-                # download and a change during rank 0's torch.load fail on both ranks.
+                # download, a change during rank 0 or peer rank's torch.load, and a
+                # peer live symlink.
                 if dist.is_available() and dist.is_gloo_available():
                     (pathlib.Path(tmpdir) / "url.txt").write_text(url, encoding="utf-8")
                     (pathlib.Path(tmpdir) / "evil.bin").write_bytes(evil_bytes)
@@ -527,6 +662,15 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                     for mode, expected in (
                         ("swap_after_download", "failed SHA256 check on rank 0 load"),
                         ("rewrite_during_load", "changed while rank 0 was loading it"),
+                        (
+                            "peer_rewrite_during_load",
+                            "changed while rank 1 was loading it",
+                        ),
+                        ("peer_refresh_rewrite", "changed while rank 1 was loading it"),
+                        (
+                            "peer_refresh_touch_after_hash",
+                            "changed while rank 1 was loading it",
+                        ),
                         ("peer_finds_live_link", "LOADED"),
                     ):
                         _fresh_cache()
@@ -561,7 +705,10 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                                     self.assertEqual(outcome, "LOADED")
                                 else:
                                     self.assertNotEqual(outcome, "LOADED")
-                                if rank_id == 0 or mode == "swap_after_download":
+                                if (
+                                    rank_id == (1 if mode in _PEER_RANK_MODES else 0)
+                                    or mode == "swap_after_download"
+                                ):
                                     self.assertIn(expected, outcome)
                                 self.assertTrue(pg_ok)
 
@@ -604,12 +751,18 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 "https://metadata/computeMetadata/v1/",
                 "https://metadata.goog/computeMetadata/v1/",
                 "https://sub.metadata.goog/ckpt.pth",
+                "https://169.254.169.254\\evil.com/ckpt.pth",
             ):
                 with (
                     self.subTest(bad_host_url=bad_host_url),
                     self.assertRaises(ValueError),
                 ):
                     ls_mod._validate_checkpoint_url(bad_host_url)
+                with (
+                    self.subTest(bad_hop_url=bad_host_url),
+                    self.assertRaises(ValueError),
+                ):
+                    ls_mod._validate_download_hop(bad_host_url)
 
             for bad_param_url in (
                 "https://example.org/ckpt.pth;token=SECRET_PARAM",
@@ -625,6 +778,21 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 self.assertEqual(
                     ls_mod._validate_download_hop(bad_param_url), bad_param_url
                 )
+
+            # Only a backslash inside the authority splits the host between urllib and
+            # WHATWG parsers; redirect hops with one in the path, query, or fragment
+            # stay accepted as before.
+            for bs_hop_url in (
+                "https://cdn.example.org/run\\a/ckpt.pth",
+                "https://cdn.example.org/ckpt.pth?sig=a\\b",
+                "https://cdn.example.org/ckpt.pth#a\\b",
+            ):
+                with self.subTest(backslash_hop_url=bs_hop_url):
+                    try:
+                        accepted_hop = ls_mod._validate_download_hop(bs_hop_url)
+                    except ValueError as exc:
+                        self.fail(f"redirect hop rejected: {exc}")
+                    self.assertEqual(accepted_hop, bs_hop_url)
 
     def test_image_train_atomic_args_json_and_fifo_safe_append_log(self) -> None:
         # Stub optional torchvision/PIL/torchmetrics so train.py imports cleanly on CPU.
