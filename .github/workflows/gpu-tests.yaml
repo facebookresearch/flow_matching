@@ -128,6 +128,10 @@ jobs:
                   "test_no_cuda_memory_leak_across_unet_recreation_without_gc",
                   "tests.examples.test_examples_r3_models.TestExamplesR3Models."
                   "test_transformer_respects_outer_cuda_fp16_autocast",
+                  "tests.loss.test_cfm_loss.TestConditionalFlowMatchingLoss."
+                  "test_masking_autograd_autocast_compile_empty_and_zero_cuda_syncs",
+                  "tests.path.test_mixture_fp16_softmax.TestMixtureFP16Softmax."
+                  "test_mixture_fp16_builtin_softmax_preserves_small_tails_and_vjps",
               }
               missing = sorted(required - result.successful_ids)
               if missing:
