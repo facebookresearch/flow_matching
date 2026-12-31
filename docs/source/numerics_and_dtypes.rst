@@ -135,7 +135,9 @@ Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
     return ``NaN``; and ``PolynomialConvexScheduler`` originals with ``n != 1`` return ``NaN`` for ``r``
     in ``(-1/sqrt(2), 0)``, where ``kappa < 0`` is outside the supported inverse branch (``kappa**(1/n)``
     is not extended to negative ``kappa``, even where a real root exists such as odd integer ``n``), while
-    extrapolating to ``t > 1`` on ``(-1, -1/sqrt(2))`` (where ``kappa > 1``). In non-identity transforms,
+    extrapolating to ``t > 1`` on ``(-1, -1/sqrt(2))`` (where ``kappa > 1``). The wrapped model receives
+    the time in ``r.dtype``, so in low precision (for example ``bfloat16``) a time slightly above ``1``
+    can round to exactly ``1`` before the model call. In non-identity transforms,
     rows with a non-finite ``t_r`` and ``r = -1`` rows return ``NaN`` and call the wrapped model at
     ``t = 0.5``; for row-independent models with finite placeholder derivatives, the ``r = -1`` rows, the
     ``VPScheduler`` rows in ``[-1, 0]`` (inside ``LinearVPScheduler``'s domain ``[-1, 1]``), and the
