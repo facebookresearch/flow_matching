@@ -120,7 +120,9 @@ def _align_conversion_axes(x: Tensor, y: Tensor, t: Tensor) -> tuple[Tensor, Ten
         return x, y
     right_aligned = all(
         _guard_or_false(a == b) or _guard_or_false(a == 1) or _guard_or_false(b == 1)
-        for a, b in zip(wide.shape[wide.ndim - narrow.ndim :], narrow.shape)
+        for a, b in zip(
+            wide.shape[wide.ndim - narrow.ndim :], narrow.shape, strict=True
+        )
     )
     if right_aligned:
         raise ValueError(
@@ -464,7 +466,11 @@ class _ZeroSafeScaleMulSampleFn(torch.autograd.Function):
                 and safe_go.ndim >= safe_s.ndim
                 and all(
                     a == b or b == 1
-                    for a, b in zip(safe_go.shape[-safe_s.ndim :], safe_s.shape)
+                    for a, b in zip(
+                        safe_go.shape[safe_go.ndim - safe_s.ndim :],
+                        safe_s.shape,
+                        strict=True,
+                    )
                 )
             ):
                 gx = safe_go.mul_(safe_s)

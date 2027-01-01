@@ -667,7 +667,7 @@ class TestTextR3Fixes(unittest.TestCase):
         class _MiniDS:
             def __init__(self, cols: dict) -> None:
                 self._cols = {k: list(v) for k, v in cols.items()}
-                self.features = {k: None for k in self._cols}
+                self.features = dict.fromkeys(self._cols)
 
             def __len__(self) -> int:
                 return len(next(iter(self._cols.values()))) if self._cols else 0

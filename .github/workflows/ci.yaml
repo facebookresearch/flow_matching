@@ -51,12 +51,12 @@ jobs:
           import ast
           import pathlib
 
-          for root in ("flow_matching", "tests"):
+          for root in ("flow_matching", "tests", "examples", "docs"):
               for path in sorted(pathlib.Path(root).rglob("*.py")):
                   ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 10))
           setup_py = pathlib.Path("setup.py")
           ast.parse(setup_py.read_text(encoding="utf-8"), filename=str(setup_py), feature_version=(3, 10))
-          print("Python 3.10 AST check passed for flow_matching/, tests/, and setup.py.")
+          print("Python 3.10 AST check passed for flow_matching/, tests/, examples/, docs/, and setup.py.")
           EOF
 
   test-cpu:
@@ -112,13 +112,20 @@ jobs:
               raise SystemExit("The compiler-free CPU test must run and pass.")
           EOF
           mypy --ignore-missing-imports --follow-imports=silent \
-            --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
+            --check-untyped-defs --disallow-untyped-defs --disallow-incomplete-defs \
+            --warn-redundant-casts --no-implicit-optional \
             --strict-equality --warn-unused-configs \
             flow_matching/
           mypy --follow-imports=silent \
             --warn-redundant-casts --no-implicit-optional \
             --strict-equality --warn-unreachable \
             tests/
+          for extra_target in examples/image examples/text docs setup.py; do
+            mypy --ignore-missing-imports --follow-imports=silent \
+              --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
+              --strict-equality --warn-unused-configs --explicit-package-bases \
+              "$extra_target"
+          done
           python - <<'EOF'
           import unittest
 

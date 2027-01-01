@@ -36,11 +36,10 @@ jobs:
       - name: Lint examples and docs (flake8)
         run: flake8 examples docs
 
-      - name: Run ruff pyflakes, security, syntax, and escape checks across repository
+      - name: Run ruff pyflakes, security, bugbear, syntax, and escape checks across repository
         run: |
-          ruff check --select F,E9,W605,C4,PIE,S,A flow_matching
-          ruff check --select F,E9,W605 --extend-exclude '*.ipynb' tests examples docs setup.py
-          ruff check --select F821,E9,W605 examples
+          ruff check --extend-exclude '*.ipynb' flow_matching tests examples docs setup.py
+          ruff check --isolated --select F821,E9,W605 examples
 
       - name: Run repository, notebook, and workflow hygiene checks (zero skips)
         run: |
@@ -656,6 +655,9 @@ jobs:
           )
           EOF
           )
+          mypy --check-untyped-defs --disallow-untyped-defs --disallow-incomplete-defs \
+            --warn-redundant-casts --no-implicit-optional --strict-equality \
+            --warn-unused-configs flow_matching/
           python -m unittest discover -s tests/loss -t . -v
           python -m unittest discover -s tests/path -t . -v
           python -m unittest discover -s tests/solver -t . -v
@@ -732,13 +734,19 @@ jobs:
           python -c "import torch, torchvision; print('torch:', torch.__version__, 'torchvision:', torchvision.__version__)"
           mypy --version
           ruff --version
-          ruff check --select F,E9,W605,C4,PIE,S,A flow_matching
-          ruff check --select F,E9,W605 --extend-exclude '*.ipynb' tests examples docs setup.py
-          ruff check --select F821,E9,W605 examples
+          ruff check --extend-exclude '*.ipynb' flow_matching tests examples docs setup.py
+          ruff check --isolated --select F821,E9,W605 examples
           mypy --ignore-missing-imports --follow-imports=silent \
-            --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
+            --check-untyped-defs --disallow-untyped-defs --disallow-incomplete-defs \
+            --warn-redundant-casts --no-implicit-optional \
             --strict-equality --warn-unused-configs flow_matching/
           mypy --follow-imports=silent \
             --warn-redundant-casts --no-implicit-optional \
             --strict-equality --warn-unreachable tests/
+          for extra_target in examples/image examples/text docs setup.py; do
+            mypy --ignore-missing-imports --follow-imports=silent \
+              --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
+              --strict-equality --warn-unused-configs --explicit-package-bases \
+              "$extra_target"
+          done
           python -m unittest discover tests -q

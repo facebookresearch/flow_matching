@@ -8,7 +8,7 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 from einops import repeat
@@ -28,6 +28,13 @@ class Rotary(torch.nn.Module):
     """
     From: https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
     """
+
+    inv_freq: Tensor
+    seq_len_cached: Optional[int]
+    cos_cached: Optional[Tensor]
+    sin_cached: Optional[Tensor]
+    _inv_freq_cached: Optional[Tensor]
+    _inv_freq_version_cached: Optional[int]
 
     def __init__(self, dim: int, base: int = 10_000):
         super().__init__()

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 import torch
-from flow_matching.path import ProbPath
+from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.solver import MixtureDiscreteEulerSolver
 from flow_matching.utils import ModelWrapper
 from torch import nn, Tensor
@@ -43,7 +43,7 @@ def generate_samples(
     tokenizer: PreTrainedTokenizer,
     rank: int,
     device: torch.device,
-    path: ProbPath,
+    path: MixtureDiscreteProbPath,
     source_distribution: SourceDistribution,
     sample_batch_size: int,
     sequence_length: int,

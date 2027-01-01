@@ -110,9 +110,7 @@ def _import_image_unet():
     saved_modules = {
         k: sys.modules[k]
         for k in list(sys.modules)
-        if k in ("models", "training")
-        or k.startswith("models.")
-        or k.startswith("training.")
+        if k in ("models", "training") or k.startswith(("models.", "training."))
     }
     try:
         for k in list(saved_modules):
@@ -123,9 +121,7 @@ def _import_image_unet():
         for k in [
             k
             for k in list(sys.modules)
-            if k in ("models", "training")
-            or k.startswith("models.")
-            or k.startswith("training.")
+            if k in ("models", "training") or k.startswith(("models.", "training."))
         ]:
             sys.modules.pop(k, None)
         sys.modules.update(saved_modules)

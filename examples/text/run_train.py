@@ -184,7 +184,7 @@ def _validate_and_record_resume_override(
                 "optim override on resume must be a mapping or dotted key."
             )
         existing_optim_keys = (
-            set(str(k) for k in loaded_cfg["optim"].keys())
+            {str(k) for k in loaded_cfg["optim"].keys()}
             if "optim" in loaded_cfg and isinstance(loaded_cfg["optim"], DictConfig)
             else set()
         )
@@ -313,7 +313,9 @@ def _protected_values_equal(actual: Any, expected: Any) -> bool:
     if isinstance(expected, list) and isinstance(actual, list):
         if len(expected) != len(actual):
             return False
-        return all(_protected_values_equal(x, y) for x, y in zip(actual, expected))
+        return all(
+            _protected_values_equal(x, y) for x, y in zip(actual, expected, strict=True)
+        )
     return actual == expected
 
 
@@ -426,7 +428,7 @@ def _validate_same_dir_relaunch_overrides(
         return
     parser = OverridesParser.create()
     schema_cfg = (
-        OmegaConf.create({"optim": {k: None for k in _KNOWN_OPTIM_KEYS}})
+        OmegaConf.create({"optim": dict.fromkeys(_KNOWN_OPTIM_KEYS)})
         if hasattr(OmegaConf, "create")
         else None
     )

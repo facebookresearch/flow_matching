@@ -1507,7 +1507,7 @@ class TestExamplesUXPolishGuards(unittest.TestCase):
                         class _FakeSplit:
                             def __init__(self, cols: list) -> None:
                                 self.column_names = list(cols)
-                                self.features = {c: None for c in cols}
+                                self.features = dict.fromkeys(cols)
 
                             def map(self, fn: Any, **_kw: Any) -> "_FakeSplit":
                                 seen_map_qualnames.append(fn.__qualname__)

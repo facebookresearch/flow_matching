@@ -129,23 +129,23 @@ def run_eval(
             remaining -= cur_batch
             dist.barrier()
 
-        samples = torch.cat(samples, dim=0)
+        all_samples = torch.cat(samples, dim=0)
 
         # Write all generated samples for this rank once so batches do not overwrite each other.
         file_name = work_dirs.samples / "iter_0" / f"sample_{rank}.txt"
         file_name.parent.mkdir(exist_ok=True, parents=True)
         with open(file_name, "w", encoding="utf-8") as file:
-            for sentence in tokenizer.batch_decode(samples):
+            for sentence in tokenizer.batch_decode(all_samples):
                 file.write(f"{sentence}\n{'=' * 20} New sample {'=' * 20}\n")
 
         perplexity = evaluate.compute_perplexity(
-            samples=samples,
+            samples=all_samples,
             perplexity_batch_size=cfg.eval.perplexity_batch_size,
         )
         dist.all_reduce(perplexity, dist.ReduceOp.SUM)
         perplexity = perplexity / world_size
 
-        entropy = evaluate.compute_entropy(samples=samples)
+        entropy = evaluate.compute_entropy(samples=all_samples)
         dist.all_reduce(entropy, dist.ReduceOp.SUM)
         entropy = entropy / world_size
 

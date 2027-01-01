@@ -9,7 +9,7 @@ import math
 import re
 from argparse import Namespace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Union
+from typing import Any, cast, Dict, Iterable, List, Mapping, Optional, Set, Sized, Union
 
 import PIL.Image
 import torch
@@ -107,8 +107,9 @@ class CFGScaledModel(ModelWrapper):
         self,
         x: torch.Tensor,
         t: torch.Tensor,
-        cfg_scale: float,
+        cfg_scale: float = 0.0,
         label: Optional[torch.Tensor] = None,
+        **extras: Any,
     ) -> torch.Tensor:
         is_discrete = self._is_discrete()
         if cfg_scale != 0.0 and is_discrete:
@@ -348,7 +349,7 @@ def eval_model(
     last_labels = None
     last_step = -1
     try:
-        num_batches = len(data_loader)
+        num_batches: Optional[int] = len(cast(Sized, data_loader))
     except TypeError:
         num_batches = None
     if args.output_dir and distributed_mode.is_main_process():
@@ -447,7 +448,7 @@ def eval_model(
                 if last_sample_shape is not None and last_labels is not None
                 else (None, None, int(fid_samples))
             )
-            gathered_meta = [None] * distributed_mode.get_world_size()
+            gathered_meta: List[Any] = [None] * distributed_mode.get_world_size()
             dist.all_gather_object(gathered_meta, local_meta)
             if last_sample_shape is None:
                 my_rank = distributed_mode.get_rank()

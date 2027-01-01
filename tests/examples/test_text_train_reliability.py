@@ -809,6 +809,7 @@ class TestTextTrainReliability(unittest.TestCase):
                             capture_output=True,
                             text=True,
                             timeout=30,
+                            check=False,
                         )
                         self.assertNotEqual(res.returncode, 0)
                         self.assertIn("ValueError", res.stderr)
@@ -837,6 +838,7 @@ class TestTextTrainReliability(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    check=False,
                 )
                 self.assertEqual(res_leg_req.returncode, 0, res_leg_req.stderr)
                 preserved_leg = OmegaConf.load(lp / ".hydra" / "config.yaml")
@@ -867,6 +869,7 @@ class TestTextTrainReliability(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    check=False,
                 )
                 self.assertEqual(res_def.returncode, 0, res_def.stderr)
                 self.assertEqual(
@@ -900,6 +903,7 @@ class TestTextTrainReliability(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    check=False,
                 )
                 self.assertEqual(res_null.returncode, 0, res_null.stderr)
                 self.assertFalse((out_null / ".hydra").exists())
@@ -935,6 +939,7 @@ class TestTextTrainReliability(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    check=False,
                 )
                 self.assertEqual(res_meta.returncode, 0, res_meta.stderr)
                 self.assertFalse((out_meta / ".hydra").exists())
@@ -960,6 +965,7 @@ class TestTextTrainReliability(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    check=False,
                 )
                 self.assertEqual(res_interp.returncode, 0, res_interp.stderr)
                 self.assertFalse((out_interp / "${hydra_dir}").exists())
@@ -988,6 +994,7 @@ class TestTextTrainReliability(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    check=False,
                 )
                 self.assertEqual(res_sweep.returncode, 0, res_sweep.stderr)
                 for job_idx in ("0", "1"):
@@ -1102,6 +1109,7 @@ class TestTextTrainReliability(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=60,
+                    check=False,
                 )
                 self.assertEqual(res_oop.returncode, 0, res_oop.stderr)
                 preserved_w0 = OmegaConf.load(w_job0 / ".hydra" / "config.yaml")

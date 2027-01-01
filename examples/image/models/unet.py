@@ -12,7 +12,7 @@ import math
 import sys
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -208,11 +208,11 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
         # sdpa_kernel backend settings so 1st-order backward executes a single
         # forward pass and matches native SDPA autograd bitwise.
         with torch.enable_grad():
-            inputs = tuple(
-                t.detach().requires_grad_(need)
-                for t, need in zip((q, k, v), ctx.needs_input_grad)
-            )
-            out = F.scaled_dot_product_attention(*inputs)
+            q_in = q.detach().requires_grad_(ctx.needs_input_grad[0])
+            k_in = k.detach().requires_grad_(ctx.needs_input_grad[1])
+            v_in = v.detach().requires_grad_(ctx.needs_input_grad[2])
+            inputs = (q_in, k_in, v_in)
+            out = F.scaled_dot_product_attention(q_in, k_in, v_in)
         ctx.forward_graph = (inputs, out)
         return out.detach()
 
@@ -236,14 +236,14 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
                 # derivatives without double-counting in the outer autograd graph.
                 inputs = tuple(
                     t.view_as(t) if need else t.detach()
-                    for t, need in zip((q, k, v), req)
+                    for t, need in zip((q, k, v), req, strict=True)
                 )
                 with (
                     _autocast_context(dev_type, dtype=ac_dtype, enabled=ac_enabled),
                     _math_sdp_context(),
                 ):
                     out = F.scaled_dot_product_attention(*inputs)
-                req_inputs = [t for t, need in zip(inputs, req) if need]
+                req_inputs = [t for t, need in zip(inputs, req, strict=True) if need]
                 req_grads = iter(
                     torch.autograd.grad(
                         out,
@@ -269,12 +269,12 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
                 ):
                     inputs = tuple(
                         t.detach().requires_grad_(need)
-                        for t, need in zip((q, k, v), req)
+                        for t, need in zip((q, k, v), req, strict=True)
                     )
                     out = F.scaled_dot_product_attention(*inputs)
         else:
             inputs, out = forward_graph
-        req_inputs = [t for t, need in zip(inputs, req) if need]
+        req_inputs = [t for t, need in zip(inputs, req, strict=True) if need]
         req_grads = iter(torch.autograd.grad(out, req_inputs, grad_out))
         return tuple(next(req_grads) if need else None for need in req)
 
@@ -358,7 +358,7 @@ class AttentionPool2d(nn.Module):
         spacial_dim: int,
         embed_dim: int,
         num_heads_channels: int,
-        output_dim: int = None,
+        output_dim: Optional[int] = None,
     ):
         super().__init__()
         if (
@@ -407,7 +407,7 @@ class TimestepEmbedSequential(nn.Sequential, TimestepBlock):
     support it as an extra input.
     """
 
-    def forward(self, x, emb):
+    def forward(self, x: Any, emb: Any) -> Any:  # type: ignore[override]
         for layer in self:
             if isinstance(layer, TimestepBlock):
                 x = layer(x, emb)
@@ -533,6 +533,8 @@ class ResBlock(TimestepBlock):
 
         self.updown = up or down
 
+        self.h_upd: nn.Module
+        self.x_upd: nn.Module
         if up:
             self.h_upd = Upsample(channels, False, dims)
             self.x_upd = Upsample(channels, False, dims)
@@ -542,6 +544,7 @@ class ResBlock(TimestepBlock):
         else:
             self.h_upd = self.x_upd = nn.Identity()
 
+        self.emb_layers: nn.Module
         if emb_off:
             self.emb_layers = ConstantEmbedding(
                 emb_channels,
@@ -648,6 +651,7 @@ class AttentionBlock(nn.Module):
         self.use_checkpoint = use_checkpoint
         self.norm = normalization(channels)
         self.qkv = conv_nd(1, channels, channels * 3, 1)
+        self.attention: nn.Module
         if use_new_attention_order:
             # split qkv before split heads
             self.attention = QKVAttention(self.num_heads)
@@ -815,9 +819,9 @@ class UNetModel(nn.Module):
     model_channels: int = 128
     out_channels: int = 3
     num_res_blocks: int = 2
-    attention_resolutions: Tuple[int] = (1, 2, 2, 2)
+    attention_resolutions: Tuple[int, ...] = (1, 2, 2, 2)
     dropout: float = 0.0
-    channel_mult: Tuple[int] = (1, 2, 4, 8)
+    channel_mult: Tuple[int, ...] = (1, 2, 4, 8)
     conv_resample: bool = True
     dims: int = 2
     num_classes: Optional[int] = None
@@ -1000,6 +1004,7 @@ class UNetModel(nn.Module):
             self.num_heads_upsample = self.num_heads
 
         self.time_embed_dim = self.model_channels * 4
+        self.time_embed: Callable[[torch.Tensor], torch.Tensor]
         if self.ignore_time:
             # Plain module-level callable avoids both a closure reference cycle to
             # self and PicklingError under pickle.dumps / torch.save while keeping
@@ -1035,7 +1040,7 @@ class UNetModel(nn.Module):
         ds = 1
         for level, mult in enumerate(self.channel_mult):
             for _ in range(self.num_res_blocks):
-                layers = [
+                layers: List[nn.Module] = [
                     ResBlock(
                         ch,
                         self.time_embed_dim,

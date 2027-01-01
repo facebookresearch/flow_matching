@@ -6,7 +6,7 @@
 
 import math
 from contextlib import nullcontext
-from typing import Optional
+from typing import Dict, Iterator, Optional
 
 import torch
 from flow_matching.loss import MixturePathGeneralizedKL
@@ -14,7 +14,6 @@ from flow_matching.path import ProbPath
 from omegaconf.dictconfig import DictConfig
 from torch import nn, Tensor
 from torch.amp import GradScaler
-from torch.utils.data import DataLoader
 from utils.logging import TrainLogger
 
 from .flow import SourceDistribution
@@ -81,7 +80,7 @@ def step(
     loss_fn: nn.Module,
     path: ProbPath,
     scaler: GradScaler,
-    iterator: DataLoader,
+    iterator: Iterator[Dict[str, Tensor]],
     device: torch.device,
     source_distribution: SourceDistribution,
     logger: TrainLogger,

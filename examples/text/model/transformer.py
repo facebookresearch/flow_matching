@@ -36,7 +36,8 @@ from .timestep_embedder import (
 def bias_dropout_add_scale(
     x: Tensor, scale: Tensor, residual: Optional[Tensor], prob: float, training: bool
 ) -> Tensor:
-    return residual + scale * F.dropout(x, p=prob, training=training)
+    out = scale * F.dropout(x, p=prob, training=training)
+    return out if residual is None else residual + out
 
 
 def modulate(x: Tensor, shift: Tensor, scale: Tensor) -> Tensor:

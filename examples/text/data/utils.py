@@ -8,7 +8,7 @@
 
 import itertools
 from collections.abc import Mapping
-from typing import Any, Dict, Optional
+from typing import Any, cast, Dict, Optional, Sized
 
 import torch
 from torch import Tensor
@@ -155,7 +155,7 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
             self._YIELDED: cursor,
             self._EPOCH: int(self.epoch),
             self._SEED: int(self.seed),
-            self._DATASET_LEN: len(self.dataset),
+            self._DATASET_LEN: len(cast(Sized, self.dataset)),
         }
 
     def validate_state_dict(self, state_dict: Dict[str, Any]) -> None:
@@ -168,7 +168,7 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
                 raise ValueError(
                     f"Sampler dataset_len must be a non-negative exact int, got {raw_ds_len!r}"
                 )
-            cur_ds_len = len(self.dataset)
+            cur_ds_len = len(cast(Sized, self.dataset))
             if raw_ds_len != cur_ds_len:
                 raise ValueError(
                     f"Sampler dataset_len mismatch: checkpoint had {raw_ds_len} "

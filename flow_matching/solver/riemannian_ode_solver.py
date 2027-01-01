@@ -7,7 +7,7 @@
 import contextlib
 import math
 import numbers
-from typing import Callable, cast, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, cast, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -36,7 +36,7 @@ def _reproj_half_open_domain(manifold: Manifold, x: Tensor) -> Tensor:
         parts = []
         offset = 0
         changed = False
-        for m, dim in zip(manifold.manifolds, manifold.dims):
+        for m, dim in zip(manifold.manifolds, manifold.dims, strict=True):
             chunk = x[..., offset : offset + dim]
             new_chunk = _reproj_half_open_domain(cast(Manifold, m), chunk)
             if new_chunk is not chunk:
@@ -99,7 +99,7 @@ class RiemannianODESolver(Solver):
         enable_grad: bool = False,
         preserve_time_dtype: Optional[bool] = None,
         widen_model_input: bool = True,
-        **model_extras,
+        **model_extras: Any,
     ) -> Tensor:
         r"""Solve the ODE with ``velocity_model`` on the manifold.
 
@@ -115,7 +115,7 @@ class RiemannianODESolver(Solver):
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
             preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32`` (for ``float64`` states, ``t`` is promoted to ``float64`` to match ``ODESolver`` and ``SDESolver``). If ``None`` (default), uses ``x_init.dtype`` while ``x_m`` is in ``x_init.dtype`` and ``float32`` once ``widen_model_input=True`` widens ``x_m`` (even if a ``float64`` grid or velocity promotes ``x_m`` further); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` preserves the ``float32``/``float64`` integration dtype (also promoting half-precision explicit ``time_grid`` to ``float32`` for any state dtype when ``step_size is None``). Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times or gradients with respect to ``time_grid`` are required. Defaults to None.
             widen_model_input (bool, optional): When integrating ``float16``/``bfloat16`` states in ``float32``, controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
-            **model_extras: Additional input for the model.
+            **model_extras (Any): Additional input for the model.
 
         Note:
             If ``velocity_model`` uses CUDA graphs (for example
@@ -179,7 +179,7 @@ class RiemannianODESolver(Solver):
 
         if promote_half:
 
-            def velocity_func(x, t):
+            def velocity_func(x: Tensor, t: Tensor) -> Tensor:
                 nonlocal saw_wider_velocity
                 if saw_wider_velocity and widen_model_input:
                     x_m = x
@@ -207,7 +207,7 @@ class RiemannianODESolver(Solver):
 
         elif state_dtype.is_floating_point and preserve_time_dtype is not True:
 
-            def velocity_func(x, t):
+            def velocity_func(x: Tensor, t: Tensor) -> Tensor:
                 # Match state_dtype (float64 states receive float64 t even on the
                 # default float32 grid; float32 states receive float32 t even on a
                 # float64 grid unless preserve_time_dtype=True).
@@ -216,7 +216,7 @@ class RiemannianODESolver(Solver):
 
         else:
 
-            def velocity_func(x, t):
+            def velocity_func(x: Tensor, t: Tensor) -> Tensor:
                 return self.velocity_model(x=x, t=t, **model_extras)
 
         # --- Factor this out.
@@ -589,7 +589,7 @@ class RiemannianODESolver(Solver):
             def _run_steps(t0_iter: Iterable[Tensor]) -> None:
                 nonlocal xt, i_ret
                 for step_idx, (t0, t1) in enumerate(
-                    zip(t0_iter, t_discretization[1:])  # type: ignore[arg-type]
+                    zip(t0_iter, t_discretization[1:], strict=True)  # type: ignore[arg-type]
                 ):
                     if (
                         (use_cpu_plan and step_idx > last_plan_step)

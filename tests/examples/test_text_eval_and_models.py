@@ -960,6 +960,7 @@ class TestTextEvalAndModelFixes(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    check=False,
                 )
                 # Without optional transformers/datasets installed in minimal CI,
                 # skip checking exit code 0 only if ModuleNotFoundError is on a

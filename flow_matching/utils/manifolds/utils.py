@@ -45,7 +45,7 @@ def _reproj_half_output(manifold: Manifold, out: Tensor) -> Tensor:
     if isinstance(manifold, ProductManifold) and cls is ProductManifold:
         parts = []
         offset = 0
-        for sub_m, dim in zip(manifold.manifolds, manifold.dims):
+        for sub_m, dim in zip(manifold.manifolds, manifold.dims, strict=True):
             end = offset + dim
             parts.append(
                 _reproj_half_output(cast(Manifold, sub_m), out[..., offset:end])

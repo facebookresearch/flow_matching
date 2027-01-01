@@ -530,7 +530,7 @@ def save_on_master(*args, **kwargs) -> None:
                     entry.unlink()
             except OSError:
                 pass
-        tmp_path: Optional[Path] = (
+        tmp_path: Path = (
             target_path.parent
             / f".{target_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         )

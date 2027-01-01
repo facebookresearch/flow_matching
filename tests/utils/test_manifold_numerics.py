@@ -224,7 +224,7 @@ class TestManifoldNumerics(unittest.TestCase):
         #    and compile with fullgraph=True (instance overrides on ALL PyTorch >= 2.1,
         #    class overrides on PyTorch >= 2.5 where Dynamo traces class dicts).
         class _CoarseSphere(Sphere):
-            EPS = {
+            EPS = {  # noqa: RUF012
                 torch.float16: 1.0,
                 torch.bfloat16: 1.0,
                 torch.float32: 1.0,

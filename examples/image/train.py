@@ -17,7 +17,7 @@ import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, cast, Dict, List, Optional, Sized, Tuple
 
 import numpy as np
 import torch
@@ -196,7 +196,8 @@ def _build_dataset(args: argparse.Namespace) -> torch.utils.data.Dataset:
                     raise RuntimeError(
                         f"Peer failed to reopen CIFAR-10 dataset: {first_reopen_err}"
                     )
-            assert ds is not None
+            if ds is None:
+                raise RuntimeError("CIFAR-10 dataset was not initialized.")
             return ds
         return datasets.CIFAR10(
             root=args.data_path,
@@ -498,8 +499,10 @@ def _run(args: argparse.Namespace) -> None:
     dataset_train = _build_dataset(args)
     world_size = distributed_mode.get_world_size()
     global_rank = distributed_mode.get_rank()
-    sampler_train = torch.utils.data.DistributedSampler(
-        dataset_train, num_replicas=world_size, rank=global_rank, shuffle=True
+    sampler_train: torch.utils.data.DistributedSampler[Any] = (
+        torch.utils.data.DistributedSampler(
+            dataset_train, num_replicas=world_size, rank=global_rank, shuffle=True
+        )
     )
     pin_mem = args.pin_mem and device.type == "cuda"
     data_loader_train = torch.utils.data.DataLoader(
@@ -510,20 +513,21 @@ def _run(args: argparse.Namespace) -> None:
         pin_memory=pin_mem,
         drop_last=True,
     )
+    dataset_len = len(cast(Sized, dataset_train))
     if (
         not args.eval_only
         and args.start_epoch < args.epochs
         and len(data_loader_train) == 0
     ):
         raise ValueError(
-            f"Training data_loader has 0 batches (dataset size={len(dataset_train)}, "
+            f"Training data_loader has 0 batches (dataset size={dataset_len}, "
             f"batch_size={args.batch_size}, world_size={world_size}, drop_last=True)."
         )
     # Deterministically permute and shard evaluation without DistributedSampler
     # padding so every real image is counted once globally AND synthetic labels
     # cover all classes uniformly even on class-sorted datasets like ImageFolder.
     eval_gen = torch.Generator().manual_seed(args.seed)
-    eval_perm = torch.randperm(len(dataset_train), generator=eval_gen).tolist()
+    eval_perm = torch.randperm(dataset_len, generator=eval_gen).tolist()
     eval_indices = eval_perm[global_rank::world_size]
     dataset_eval_base = _build_eval_base_dataset(dataset_train)
     dataset_eval = torch.utils.data.Subset(dataset_eval_base, eval_indices)
@@ -545,13 +549,13 @@ def _run(args: argparse.Namespace) -> None:
     model_without_ddp = model
     if args.distributed:
         model_device = next(model.parameters()).device
-        ddp_kwargs = (
-            {"device_ids": [model_device.index]}
+        ddp_device_ids = (
+            [model_device.index]
             if model_device.type == "cuda" and model_device.index is not None
-            else {}
+            else None
         )
         model = torch.nn.parallel.DistributedDataParallel(
-            model, find_unused_parameters=True, **ddp_kwargs
+            model, find_unused_parameters=True, device_ids=ddp_device_ids
         )
         model_without_ddp = model.module
 
