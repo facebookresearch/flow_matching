@@ -132,6 +132,8 @@ jobs:
                   "test_masking_autograd_autocast_compile_empty_and_zero_cuda_syncs",
                   "tests.path.test_mixture_fp16_softmax.TestMixtureFP16Softmax."
                   "test_mixture_fp16_builtin_softmax_preserves_small_tails_and_vjps",
+                  "tests.test_universal_core_contracts.TestUniversalCoreContracts."
+                  "test_cuda_zero_host_syncs_and_cpu_scalar_time_across_core_apis",
               }
               missing = sorted(required - result.successful_ids)
               if missing:
