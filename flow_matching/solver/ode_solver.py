@@ -261,7 +261,7 @@ def _validate_tolerances(
         or (isinstance(atol_v, (Tensor, np.ndarray)) and atol_v.ndim >= 1)
         or (isinstance(rtol_v, (Tensor, np.ndarray)) and rtol_v.ndim >= 1)
     ):
-        for a_i, r_i in zip(_as_state_seq(atol_v), _as_state_seq(rtol_v)):
+        for a_i, r_i in zip(_as_state_seq(atol_v), _as_state_seq(rtol_v), strict=True):
             _check_tolerance_pair_nonzero(a_i, r_i)
     else:
         _check_tolerance_pair_nonzero(atol_v, rtol_v)
@@ -355,7 +355,7 @@ def _check_initial_adaptive_scale(
 
     a_seq = _unpack(atol_v)
     r_seq = _unpack(rtol_v)
-    for idx, (a_i, r_i, y_i) in enumerate(zip(a_seq, r_seq, y_init)):
+    for idx, (a_i, _r_i, y_i) in enumerate(zip(a_seq, r_seq, y_init, strict=True)):
         if y_i.numel() == 0 or _is_in_transform(y_i):
             continue
         a_m = _tolerance_zero_mask(a_i)
@@ -530,10 +530,12 @@ class ODESolver(Solver):
                 < 0
             ).to(dtype=compute_dtype) * 2.0 - 1.0
 
-        def ode_func(x, t):
+        def ode_func(x: Tensor, t: Tensor) -> Tensor:
             return self.velocity_model(x=x, t=t, **model_extras)
 
-        def dynamics_func(t, states):
+        def dynamics_func(
+            t: Tensor, states: Tuple[Tensor, Tensor]
+        ) -> Tuple[Tensor, Tensor]:
             xt = states[0]
             with torch.set_grad_enabled(True):
                 xt.requires_grad_()
@@ -683,7 +685,7 @@ class ODESolver(Solver):
         batched_divergence: bool = False,
         preserve_time_dtype: Optional[bool] = None,
         widen_model_input: bool = True,
-        **model_extras,
+        **model_extras: Any,
     ) -> Tensor: ...
 
     @overload
@@ -704,7 +706,7 @@ class ODESolver(Solver):
         batched_divergence: bool = False,
         preserve_time_dtype: Optional[bool] = None,
         widen_model_input: bool = True,
-        **model_extras,
+        **model_extras: Any,
     ) -> Tuple[Tensor, Tensor]: ...
 
     @overload
@@ -724,7 +726,7 @@ class ODESolver(Solver):
         batched_divergence: bool = False,
         preserve_time_dtype: Optional[bool] = None,
         widen_model_input: bool = True,
-        **model_extras,
+        **model_extras: Any,
     ) -> Tuple[Tensor, Tensor]: ...
 
     @overload
@@ -744,7 +746,7 @@ class ODESolver(Solver):
         batched_divergence: bool = False,
         preserve_time_dtype: Optional[bool] = None,
         widen_model_input: bool = True,
-        **model_extras,
+        **model_extras: Any,
     ) -> Union[Tensor, Tuple[Tensor, Tensor]]: ...
 
     def sample(
@@ -763,7 +765,7 @@ class ODESolver(Solver):
         batched_divergence: bool = False,
         preserve_time_dtype: Optional[bool] = None,
         widen_model_input: bool = True,
-        **model_extras,
+        **model_extras: Any,
     ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
         r"""Solve the ODE with the velocity field.
 
@@ -805,7 +807,7 @@ class ODESolver(Solver):
             batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
             preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` for floating-point states (including ``float16``/``bfloat16`` states integrated in ``float32``). If ``None`` (default), matches ``x.dtype`` in non-half sampling (keeping promoted ``float64`` states paired with ``float64`` ``t``), uses ``x_init.dtype`` in likelihood paths and before widening in half-precision sampling, and uses ``float32`` once ``widen_model_input=True`` widens a half-precision ``x_model`` (even if a ``float64`` grid or velocity promotes ``x_model`` further); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times or gradients with respect to ``time_grid`` / ``step_size`` are required, and note that ``float16``/``bfloat16`` states accumulate in ``float32`` until cast back on return. Defaults to None.
             widen_model_input (bool): When integrating ``float16``/``bfloat16`` states in ``float32`` during plain sampling (``log_p0 is None``), controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
-            **model_extras: Additional input for the model.
+            **model_extras (Any): Additional input for the model.
 
         Note:
             If ``velocity_model`` uses CUDA graphs (for example
@@ -975,7 +977,7 @@ class ODESolver(Solver):
         if state_dtype != compute_dtype:
             saw_wider_velocity = False
 
-            def ode_func(t, x):
+            def ode_func(t: Tensor, x: Tensor) -> Tensor:
                 nonlocal saw_wider_velocity
                 x_model = (
                     x
@@ -1005,19 +1007,19 @@ class ODESolver(Solver):
 
         elif state_dtype.is_floating_point and preserve_time_dtype is False:
 
-            def ode_func(t, x):
+            def ode_func(t: Tensor, x: Tensor) -> Tensor:
                 t_model = t if t.dtype == state_dtype else t.to(dtype=state_dtype)
                 return self.velocity_model(x=x, t=t_model, **model_extras)
 
         elif state_dtype.is_floating_point and preserve_time_dtype is None:
 
-            def ode_func(t, x):
+            def ode_func(t: Tensor, x: Tensor) -> Tensor:
                 t_model = t if t.dtype == x.dtype else t.to(dtype=x.dtype)
                 return self.velocity_model(x=x, t=t_model, **model_extras)
 
         else:
 
-            def ode_func(t, x):
+            def ode_func(t: Tensor, x: Tensor) -> Tensor:
                 return self.velocity_model(x=x, t=t, **model_extras)
 
         ode_opts = _ode_options(effective_method, step_size_val)
@@ -1072,7 +1074,7 @@ class ODESolver(Solver):
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
         preserve_time_dtype: Optional[bool] = None,
-        **model_extras,
+        **model_extras: Any,
     ) -> Tuple[Tensor, Tensor]:
         r"""Solve for log likelihood given a target sample at :math:`t=1`.
 
@@ -1093,7 +1095,7 @@ class ODESolver(Solver):
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
             preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` for floating-point states (including ``float16``/``bfloat16`` states integrated in ``float32``). If ``None`` (default), casts ``t`` to ``x_1.dtype`` so models receive matching dtypes out of the box; ``False`` always casts ``t`` to ``x_1.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``) or overflow gradients with respect to ``time_grid`` / ``step_size``, so pass ``preserve_time_dtype=True`` when high-precision stage times or time gradients are required. Defaults to None.
-            **model_extras: Additional input for the model.
+            **model_extras (Any): Additional input for the model.
 
         Raises:
             TypeError: If ``x_1`` is not a floating-point ``Tensor``,

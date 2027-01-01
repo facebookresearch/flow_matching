@@ -73,6 +73,7 @@ class TestNoRuntimeAsserts(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
         self.assertEqual(
             proc.returncode,

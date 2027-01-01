@@ -136,7 +136,7 @@ class TestImageOvernightFixes(unittest.TestCase):
                 "MASTER_ADDR",
                 "MASTER_PORT",
             )
-            base_clean = {k: "" for k in env_keys}
+            base_clean = dict.fromkeys(env_keys, "")
             bad_envs = [
                 {"RANK": "0", "WORLD_SIZE": "0"},
                 {"RANK": "2", "WORLD_SIZE": "2"},

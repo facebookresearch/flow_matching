@@ -7,7 +7,7 @@
 import math
 import numbers
 from contextlib import nullcontext
-from typing import Any, Callable, cast, List, Optional, Tuple, Union
+from typing import Any, Callable, cast, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -293,7 +293,7 @@ class MixtureDiscreteEulerSolver(Solver):
         memo: Optional[set[torch.nn.Module]] = None,
         prefix: str = "",
         remove_duplicate: bool = True,
-    ):
+    ) -> Iterator[Tuple[str, torch.nn.Module]]:
         self._sync_path_scheduler()
         return super().named_modules(
             memo=memo, prefix=prefix, remove_duplicate=remove_duplicate
@@ -456,7 +456,7 @@ class MixtureDiscreteEulerSolver(Solver):
         verbose: bool = False,
         *,
         denoise_final_step: bool = True,
-        **model_extras,
+        **model_extras: Any,
     ) -> Tensor:
         """
         Sample a sequence of discrete values from the given model.
@@ -503,7 +503,7 @@ class MixtureDiscreteEulerSolver(Solver):
                 step runs the same discretized CTMC Euler transition kernel used on
                 earlier steps and returns the Euler state at ``time_grid[-1]`` (see
                 Notes). Defaults to True.
-            **model_extras: Additional input for the model.
+            **model_extras (Any): Additional input for the model.
 
         Notes:
             For a positive, continuous ``div_free`` at the source, the refresh

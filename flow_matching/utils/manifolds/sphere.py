@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Any, Tuple
+from typing import Any, Dict, Tuple
 
 import torch
 from torch import Tensor
@@ -86,7 +86,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         region rather than constructing it inside the compiled function.
     """
 
-    EPS = {
+    EPS: Dict[torch.dtype, float] = {  # noqa: RUF012
         torch.float16: 1e-2,
         torch.bfloat16: 1e-2,
         torch.float32: 1e-4,

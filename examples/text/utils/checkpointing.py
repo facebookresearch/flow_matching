@@ -224,8 +224,8 @@ def load_model_from_path(
         and torch.distributed.is_available()
         and torch.distributed.is_initialized()
     ):
-        ddp_kwargs = {"device_ids": [device]} if device.type == "cuda" else {}
-        model = DDP(model, **ddp_kwargs)
+        ddp_device_ids = [device] if device.type == "cuda" else None
+        model = DDP(model, device_ids=ddp_device_ids)
 
     with _open_regular_checkpoint_readonly(ckpt_path) as ckpt_fp:
         loaded_state = torch.load(ckpt_fp, map_location=device, weights_only=True)

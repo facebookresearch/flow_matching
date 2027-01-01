@@ -643,15 +643,15 @@ class TestImageReliabilityAndModels(unittest.TestCase):
                 prev_swap2 = torch.__future__.get_swap_module_params_on_conversion()
                 torch.__future__.set_swap_module_params_on_conversion(True)
                 try:
-                    kw = dict(
-                        in_channels=3,
-                        model_channels=32,
-                        out_channels=3,
-                        num_res_blocks=1,
-                        attention_resolutions=(),
-                        channel_mult=(1,),
-                        time_factor=1000.0,
-                    )
+                    kw = {
+                        "in_channels": 3,
+                        "model_channels": 32,
+                        "out_channels": 3,
+                        "num_res_blocks": 1,
+                        "attention_resolutions": (),
+                        "channel_mult": (1,),
+                        "time_factor": 1000.0,
+                    }
                     cpu_seq = nn.Sequential(
                         nn.Linear(4, 4, bias=False), unet_mod.UNetModel(**kw)
                     )

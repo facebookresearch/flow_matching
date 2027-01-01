@@ -11,7 +11,7 @@ import secrets
 import stat
 import time
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional
+from typing import Any, BinaryIO, cast, Dict, List, Optional
 
 import torch
 from data import DataState
@@ -173,15 +173,15 @@ class TrainState:
         self._optim_schedule = dict(value) if value is not None else None
 
     def compile_model(self) -> None:
-        self._model = torch.compile(self._model)
+        self._model = cast(nn.Module, torch.compile(self._model))
 
     def _unwrap_model(self) -> nn.Module:
         model: nn.Module = self._model
         while hasattr(model, "module") or hasattr(model, "_orig_mod"):
             if hasattr(model, "module"):
-                model = model.module
+                model = cast(nn.Module, model.module)
             elif hasattr(model, "_orig_mod"):
-                model = model._orig_mod
+                model = cast(nn.Module, model._orig_mod)
         return model
 
     def _current_world_size(self) -> int:

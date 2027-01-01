@@ -4,30 +4,40 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from abc import ABC
+from abc import ABC, abstractmethod
 from typing import Optional, Tuple
 
 import torch
 from flow_matching.loss import MixturePathGeneralizedKL
-from flow_matching.path import MixtureDiscreteProbPath, ProbPath
+from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import PolynomialConvexScheduler
 from torch import Tensor
 from torch.nn.modules.loss import _Loss
 
 
 class SourceDistribution(ABC):
-    def __init__(
-        self,
-    ) -> None: ...
+    @property
+    @abstractmethod
+    def masked(self) -> bool: ...
 
+    @property
+    def mask_token(self) -> Optional[int]:
+        return None
+
+    @abstractmethod
     def sample(self, tensor_size: Tuple[int, ...], device: torch.device) -> Tensor: ...
 
+    @abstractmethod
     def sample_like(self, tensor_like: Tensor) -> Tensor: ...
 
 
 class MaskedSourceDistribution(SourceDistribution):
     def __init__(self, mask_token: int) -> None:
-        self.mask_token = mask_token
+        self._mask_token = mask_token
+
+    @property
+    def mask_token(self) -> int:
+        return self._mask_token
 
     @property
     def masked(self) -> bool:
@@ -57,8 +67,12 @@ class UniformSourceDistribution(SourceDistribution):
         return torch.randint_like(tensor_like, high=self.vocab_size, dtype=torch.long)
 
 
-def get_path(scheduler_type: str, exponent: Optional[float] = None) -> ProbPath:
+def get_path(
+    scheduler_type: str, exponent: Optional[float] = None
+) -> MixtureDiscreteProbPath:
     if scheduler_type == "polynomial":
+        if exponent is None:
+            raise ValueError("exponent must be provided for polynomial scheduler.")
         scheduler = PolynomialConvexScheduler(n=exponent)
     else:
         raise ValueError(
@@ -83,7 +97,9 @@ def get_source_distribution(
         )
 
 
-def get_loss_function(loss_function: str, path: Optional[ProbPath] = None) -> _Loss:
+def get_loss_function(
+    loss_function: str, path: Optional[MixtureDiscreteProbPath] = None
+) -> _Loss:
     if loss_function == "cross_entropy":
         return torch.nn.CrossEntropyLoss()
     elif loss_function == "generalized_kl":

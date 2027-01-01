@@ -205,7 +205,8 @@ class _PeerCheckedHTTPSConnection(http.client.HTTPSConnection):
         if checker is None:
             return socket.create_connection(address, *args, **kwargs)
 
-        if self._tunnel_host is None:
+        tunnel_host: Optional[str] = getattr(self, "_tunnel_host", None)
+        if tunnel_host is None:
             host, port = address[0], address[1]
             lookup_host = _idna_ascii_host(host)
             # Fail closed on DNS errors so a transient failure (e.g. SERVFAIL) never
@@ -259,13 +260,14 @@ class _PeerCheckedHTTPSConnection(http.client.HTTPSConnection):
         # block internal addresses.
         sock = socket.create_connection(address, *args, **kwargs)
         try:
-            lookup_tunnel = _idna_ascii_host(self._tunnel_host)
-            for info in socket.getaddrinfo(lookup_tunnel, self._tunnel_port):
+            lookup_tunnel = _idna_ascii_host(tunnel_host)
+            tunnel_port = getattr(self, "_tunnel_port", None)
+            for info in socket.getaddrinfo(lookup_tunnel, tunnel_port):
                 target_ip_str = str(info[4][0]).split("%", 1)[0]
                 target = ipaddress.ip_address(target_ip_str)
                 if checker(target):
                     raise ValueError(
-                        f"Checkpoint host {self._tunnel_host!r} resolved to disallowed IP {target}."
+                        f"Checkpoint host {tunnel_host!r} resolved to disallowed IP {target}."
                     )
         except OSError:
             pass
@@ -414,7 +416,7 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
             for key in list(new_req.headers.keys()):
                 if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
                     del new_req.headers[key]
-            new_req._fm_redirect_count = redirect_count
+            setattr(new_req, "_fm_redirect_count", redirect_count)
         return new_req
 
 

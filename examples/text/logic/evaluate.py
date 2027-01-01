@@ -13,7 +13,7 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 from flow_matching.loss import MixturePathGeneralizedKL
-from flow_matching.path import MixtureDiscreteProbPath, ProbPath
+from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import PolynomialConvexScheduler
 from flow_matching.utils import ModelWrapper
 from torch import nn, Tensor
@@ -77,7 +77,7 @@ def compute_perplexity(samples: Tensor, perplexity_batch_size: int) -> Tensor:
 def _sample_entropy(sample: List) -> float:
     histogram = Counter(sample)
     total = sum(histogram.values())
-    entropy = 0
+    entropy = 0.0
 
     for count in histogram.values():
         p = count / total
@@ -102,7 +102,7 @@ def estimate_likelihood(
     model: nn.Module,
     dataloader: DataLoader,
     source_distribution: SourceDistribution,
-    path: ProbPath,
+    path: MixtureDiscreteProbPath,
     n_discretization: int,
     device: torch.device,
     batch_size: int = 32,

@@ -55,15 +55,15 @@ class TestExamplesR3Models(unittest.TestCase):
                 unet_mod = importlib.import_module("models.unet")
                 ema_mod = importlib.import_module("models.ema")
 
-                kw = dict(
-                    in_channels=3,
-                    model_channels=32,
-                    out_channels=3,
-                    num_res_blocks=1,
-                    attention_resolutions=(),
-                    channel_mult=(1,),
-                    time_factor=1000.0,
-                )
+                kw = {
+                    "in_channels": 3,
+                    "model_channels": 32,
+                    "out_channels": 3,
+                    "num_res_blocks": 1,
+                    "attention_resolutions": (),
+                    "channel_mult": (1,),
+                    "time_factor": 1000.0,
+                }
                 u = unet_mod.UNetModel(**kw)
                 u_ref = weakref.ref(u)
                 del u
@@ -186,15 +186,15 @@ class TestExamplesR3Models(unittest.TestCase):
             unet_mod = importlib.import_module("models.unet")
             ema_mod = importlib.import_module("models.ema")
 
-            kw = dict(
-                in_channels=3,
-                model_channels=32,
-                out_channels=3,
-                num_res_blocks=1,
-                attention_resolutions=(),
-                channel_mult=(1,),
-                time_factor=1000.0,
-            )
+            kw = {
+                "in_channels": 3,
+                "model_channels": 32,
+                "out_channels": 3,
+                "num_res_blocks": 1,
+                "attention_resolutions": (),
+                "channel_mult": (1,),
+                "time_factor": 1000.0,
+            }
             l_src = nn.Linear(4, 4, bias=False)
             l_dst = nn.Linear(4, 4, bias=False)
             with torch.no_grad():

@@ -253,7 +253,7 @@ class TestTextSecurityOvernight(unittest.TestCase):
                 )
                 log_dir_orphan = pathlib.Path(tmpdir) / "run_orphan"
                 log_dir_orphan.mkdir()
-                with self.assertRaises(Exception):
+                with self.assertRaises((KeyError, ValueError, AttributeError)):
                     log_mod.TrainLogger(
                         log_dir=log_dir_orphan, rank=0, cfg=bad_missing_cfg
                     )

@@ -63,7 +63,7 @@ def _align_logits_and_tokens(
         return posterior, x_t
     right_aligned = all(
         _guard_or_false(a == b) or _guard_or_false(a == 1) or _guard_or_false(b == 1)
-        for a, b in zip(wide[len(wide) - len(narrow) :], narrow)
+        for a, b in zip(wide[len(wide) - len(narrow) :], narrow, strict=True)
     )
     if right_aligned:
         raise ValueError(
@@ -131,7 +131,7 @@ def _reduce_to_shape(grad: Tensor, target_shape: torch.Size) -> Tensor:
         grad = grad.sum(dim=0)
     reduce_dims = [
         i
-        for i, (g_sz, t_sz) in enumerate(zip(grad.shape, target_shape))
+        for i, (g_sz, t_sz) in enumerate(zip(grad.shape, target_shape, strict=True))
         if t_sz == 1 and g_sz != 1
     ]
     if reduce_dims:

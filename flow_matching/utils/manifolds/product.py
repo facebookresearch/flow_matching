@@ -152,7 +152,7 @@ class ProductManifold(Manifold):
 
     def _factor_runs(self) -> List[Tuple[Manifold, int, int, int]]:
         runs: List[Tuple[Manifold, int, int, int]] = []
-        for m, d in zip(self._iter_manifolds(), self.dims):
+        for m, d in zip(self._iter_manifolds(), self.dims, strict=True):
             if runs:
                 prev_m, prev_width, prev_count, prev_dim = runs[-1]
                 if (
@@ -203,7 +203,9 @@ class ProductManifold(Manifold):
     def _split_pair(
         self, a: Tensor, b: Tensor
     ) -> Tuple[Tuple[Tensor, ...], Tuple[Tensor, ...]]:
-        per_factor = [(m, d, 1, d) for m, d in zip(self._iter_manifolds(), self.dims)]
+        per_factor = [
+            (m, d, 1, d) for m, d in zip(self._iter_manifolds(), self.dims, strict=True)
+        ]
         return self._split_pair_for_runs(a, b, per_factor)
 
     def _split_pair_for_runs(
@@ -224,7 +226,7 @@ class ProductManifold(Manifold):
         runs = self._factor_runs()
         xs, ys = self._split_pair_for_runs(a, b, runs)
         outs = []
-        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys):
+        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys, strict=True):
             fn = getattr(m, method)
             if count > 1:
                 out = fn(
@@ -272,7 +274,7 @@ class ProductManifold(Manifold):
         runs = self._factor_runs()
         xs = self._split_for_runs(x, runs)
         outs = []
-        for (m, _, count, factor_dim), xi in zip(runs, xs):
+        for (m, _, count, factor_dim), xi in zip(runs, xs, strict=True):
             if count > 1:
                 out = m.projx(xi.unflatten(-1, (count, factor_dim))).flatten(-2)
             else:
@@ -349,7 +351,7 @@ class ProductManifold(Manifold):
         runs = self._factor_runs()
         xs, ys = self._split_pair_for_runs(x, y, runs)
         parts = []
-        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys):
+        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys, strict=True):
             xi_in = xi.to(dtype=acc_dtype) if both_float else xi
             yi_in = yi.to(dtype=acc_dtype) if both_float else yi
             if count > 1:
@@ -432,7 +434,7 @@ class ProductManifold(Manifold):
         d_alpha_batched = d_alpha_t.unsqueeze(-2) if d_alpha_t.ndim > 0 else d_alpha_t
         xs_out = []
         dxs_out = []
-        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys):
+        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys, strict=True):
             if count > 1:
                 xt_b, dxt_b = m.geodesic_and_velocity(
                     xi.unflatten(-1, (count, factor_dim)),

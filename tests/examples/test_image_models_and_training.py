@@ -442,15 +442,15 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
             unet_mod = importlib.import_module("models.unet")
             ema_mod = importlib.import_module("models.ema")
 
-            kw = dict(
-                in_channels=3,
-                model_channels=32,
-                out_channels=3,
-                num_res_blocks=1,
-                attention_resolutions=(),
-                channel_mult=(1,),
-                time_factor=1000.0,
-            )
+            kw = {
+                "in_channels": 3,
+                "model_channels": 32,
+                "out_channels": 3,
+                "num_res_blocks": 1,
+                "attention_resolutions": (),
+                "channel_mult": (1,),
+                "time_factor": 1000.0,
+            }
             u_src = unet_mod.UNetModel(**kw)
             u_dst = unet_mod.UNetModel(**kw)
             ema_src = ema_mod.EMA(u_src)
@@ -1146,43 +1146,43 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
             tiny_ds = [(torch.full((3, 4, 4), float(i)), i % 2) for i in range(5)]
 
             def _make_args(**over: Any) -> argparse.Namespace:
-                d = dict(
-                    dataset="cifar10",
-                    data_path=tmpdir,
-                    output_dir=tmpdir,
-                    device="cpu",
-                    seed=0,
-                    batch_size=4,
-                    num_workers=0,
-                    pin_mem=False,
-                    distributed=False,
-                    discrete_flow_matching=False,
-                    cfg_scale=0.2,
-                    use_ema=True,
-                    time_factor=1.0,
-                    lr=1e-3,
-                    optimizer_betas=[0.9, 0.95],
-                    decay_lr=False,
-                    epochs=3,
-                    start_epoch=0,
-                    accum_iter=1,
-                    fid_samples=5,
-                    eval_only=False,
-                    eval_frequency=2,
-                    test_run=False,
-                    resume="",
-                    compute_fid=False,
-                    save_fid_samples=False,
-                    class_drop_prob=0.0,
-                    skewed_timesteps=False,
-                    edm_schedule=False,
-                    ode_method="euler",
-                    ode_options={"step_size": 0.5},
-                    discrete_fm_steps=2,
-                    sym=0.0,
-                    sym_func=False,
-                    sampling_dtype="float32",
-                )
+                d = {
+                    "dataset": "cifar10",
+                    "data_path": tmpdir,
+                    "output_dir": tmpdir,
+                    "device": "cpu",
+                    "seed": 0,
+                    "batch_size": 4,
+                    "num_workers": 0,
+                    "pin_mem": False,
+                    "distributed": False,
+                    "discrete_flow_matching": False,
+                    "cfg_scale": 0.2,
+                    "use_ema": True,
+                    "time_factor": 1.0,
+                    "lr": 1e-3,
+                    "optimizer_betas": [0.9, 0.95],
+                    "decay_lr": False,
+                    "epochs": 3,
+                    "start_epoch": 0,
+                    "accum_iter": 1,
+                    "fid_samples": 5,
+                    "eval_only": False,
+                    "eval_frequency": 2,
+                    "test_run": False,
+                    "resume": "",
+                    "compute_fid": False,
+                    "save_fid_samples": False,
+                    "class_drop_prob": 0.0,
+                    "skewed_timesteps": False,
+                    "edm_schedule": False,
+                    "ode_method": "euler",
+                    "ode_options": {"step_size": 0.5},
+                    "discrete_fm_steps": 2,
+                    "sym": 0.0,
+                    "sym_func": False,
+                    "sampling_dtype": "float32",
+                }
                 d.update(over)
                 return argparse.Namespace(**d)
 

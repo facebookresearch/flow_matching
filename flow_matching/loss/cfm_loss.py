@@ -88,7 +88,7 @@ def _riemannian_norm_sq(
     if isinstance(manifold, ProductManifold):
         total = torch.zeros(diff.shape[:-1], device=diff.device, dtype=diff.dtype)
         offset = 0
-        for sub_m, dim in zip(manifold.manifolds, manifold.dims):
+        for sub_m, dim in zip(manifold.manifolds, manifold.dims, strict=True):
             end = offset + dim
             total = total + _riemannian_norm_sq(
                 cast(Manifold, sub_m),

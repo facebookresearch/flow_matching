@@ -1,8 +1,6 @@
 [flake8]
 extend-ignore =
-    B006
     B007
-    B008
     B010
     B023
     B028
@@ -18,9 +16,8 @@ extend-ignore =
     E501
     E731
     W391
-    W605
 exclude=build,notebooks,protobuf
 
 # ignore unused imports in __init__.py files
 per-file-ignores =
-    __init__.py:F401 
+    __init__.py:F401

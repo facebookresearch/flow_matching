@@ -1,3 +1,70 @@
 [build-system]
 requires = ["setuptools>=66.1"]
 build-backend = "setuptools.build_meta"
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+# Unified high-signal lint guardrails shared across local development and CI.
+select = [
+    "F",
+    "E9",
+    "W605",
+    "B",
+    "C4",
+    "PIE",
+    "S",
+    "A",
+    "PLE",
+    "PLW0108",
+    "PLW1510",
+    "PLW1641",
+    "RUF012",
+    "RUF013",
+]
+ignore = [
+    # Intentional getattr/setattr helpers used for cross-version PyTorch/Dynamo
+    # compatibility and mypy --strict without stub errors.
+    "B009",
+    "B010",
+    # Non-cryptographic torch/PRNG seeding and controlled internal calls.
+    "S311",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
+# Tests legitimately use asserts in existing suites, pickle round-trips,
+# random/temp/subprocess harnesses, loop-captured helper lambdas, and intentional
+# unhashable __eq__ probe classes.
+"tests/**" = [
+    "A",
+    "B007",
+    "B023",
+    "B904",
+    "B905",
+    "PLW0108",
+    "PLW1641",
+    "S",
+]
+"examples/**/*.ipynb" = [
+    "A",
+    "B",
+    "C4",
+    "PIE",
+    "PLE",
+    "PLW0108",
+    "PLW1510",
+    "PLW1641",
+    "RUF012",
+    "RUF013",
+    "S",
+]
+# Intentionally vetted security helpers (peer-IP validated HTTPS opener and
+# defensive best-effort cleanup of hook handles / OmegaConf probes).
+"examples/image/training/checkpoint_download.py" = ["S310"]
+"examples/image/models/ema.py" = ["S110"]
+"examples/text/model/timestep_embedder.py" = ["S110"]
+"examples/text/utils/config_validation.py" = ["S110"]
+# Sphinx requires the module-level variable to be named `copyright`.
+"docs/source/conf.py" = ["A001"]

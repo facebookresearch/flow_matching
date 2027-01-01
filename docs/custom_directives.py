@@ -15,7 +15,7 @@ import stat
 import tempfile
 import xml.parsers.expat as expat
 from pathlib import Path
-from typing import List
+from typing import Any, ClassVar, Dict, List
 from urllib.parse import quote, urlencode, urlparse
 
 import requests
@@ -328,7 +328,9 @@ def _get_relpath(target, base):
 
 
 class BaseShield(Image, SphinxDirective):
-    def run(self, params, alt, section) -> List[nodes.Node]:
+    def _build_shield(
+        self, params: Dict[str, str], alt: str, section: str
+    ) -> List[nodes.Node]:
         url = f"https://img.shields.io/static/v1?{urlencode(params, quote_via=quote)}"
         path = _fetch_image(url)
         self.arguments = [path]
@@ -381,7 +383,7 @@ class SupportedDevices(BaseShield):
             "color": BLUE,
             "style": "flat-square",
         }
-        return super().run(params, alt, "devices")
+        return self._build_shield(params, alt, "devices")
 
 
 class SupportedProperties(BaseShield):
@@ -400,7 +402,7 @@ class SupportedProperties(BaseShield):
             "color": GREEN,
             "style": "flat-square",
         }
-        return super().run(params, alt, "properties")
+        return self._build_shield(params, alt, "properties")
 
 
 _CARDLIST_START_HTML = """\
@@ -453,7 +455,7 @@ class CustomCardStart(Directive):
 
 
 class CustomCardItem(Directive):
-    option_spec = {
+    option_spec: ClassVar[Dict[str, Any]] = {
         "header": directives.unchanged,
         "image": directives.unchanged,
         "link": directives.unchanged,

@@ -18,7 +18,10 @@ def _has_internal_overlap(t: torch.Tensor) -> bool:
     checker = getattr(torch, "_debug_has_internal_overlap", None)
     if callable(checker):
         return bool(checker(t) != 0)
-    return any(stride == 0 and size > 1 for stride, size in zip(t.stride(), t.shape))
+    return any(
+        stride == 0 and size > 1
+        for stride, size in zip(t.stride(), t.shape, strict=True)
+    )
 
 
 def _set_submodule_param(root: Module, dotted_name: str, param: Parameter) -> None:
@@ -46,7 +49,9 @@ def _ema_state_dict_hook(
         # live backup tensor under every alias (including tied/shared parameters).
         param_id_to_clone: Dict[int, torch.Tensor] = {}
         with torch.inference_mode(False), torch.no_grad():
-            for param, backup in zip(module._tracked_params(), module.backup_params):
+            for param, backup in zip(
+                module._tracked_params(), module.backup_params, strict=True
+            ):
                 param_id_to_clone[id(param)] = (
                     backup.detach().to(device=param.device, dtype=param.dtype).clone()
                 )
@@ -147,7 +152,10 @@ def _attach_ema_load_observers(
             parts = alias_name.split(".")
             parent: torch.nn.Module = module.model
             for part in parts[:-1]:
-                parent = parent._modules[part]
+                child = parent._modules[part]
+                if child is None:
+                    raise RuntimeError(f"Missing submodule {part!r} for {alias_name!r}")
+                parent = child
             orig_owners.append((alias_name, parent))
             by_submod.setdefault(parent, []).append((idx, alias_name, parts[-1]))
 
@@ -882,6 +890,10 @@ class EMA(Module):
     ``keep_vars=True``) so eval-mode checkpoints match train-mode checkpoints.
     """
 
+    num_updates: torch.Tensor
+    _temp_obs_handles: Any
+    _pending_load_info: Any
+
     def __init__(self, model: Module, decay: float = 0.999):
         super().__init__()
         self.model = model
@@ -984,7 +996,7 @@ class EMA(Module):
 
     def update_ema(self) -> None:
         tracked = self._tracked_params()
-        pairs = list(zip(self.shadow_params, tracked))
+        pairs = list(zip(self.shadow_params, tracked, strict=True))
         for shadow, param in pairs:
             if shadow.shape != param.shape:
                 raise ValueError(
@@ -1077,13 +1089,16 @@ class EMA(Module):
                         w_grp: Union[float, torch.Tensor]
                         if weight_host is not None:
                             if small_decay:
-                                assert decay_host is not None
+                                if decay_host is None:
+                                    raise RuntimeError("decay_host must be set.")
                                 d_grp = decay_host
                             w_grp = weight_host
                         else:
-                            assert weight_t is not None
+                            if weight_t is None:
+                                raise RuntimeError("weight_t must be set.")
                             if small_decay:
-                                assert decay_t is not None
+                                if decay_t is None:
+                                    raise RuntimeError("decay_t must be set.")
                                 d_grp = decay_t.to(device=dev, dtype=work_dt)
                             w_grp = weight_t.to(device=dev, dtype=work_dt)
                         # Budget temporary buffers at max(64 MiB, largest single
@@ -1112,7 +1127,7 @@ class EMA(Module):
                                 if hasattr(torch, "_foreach_copy_"):
                                     torch._foreach_copy_(sc, pc)
                                 else:
-                                    for dst, src in zip(sc, pc):
+                                    for dst, src in zip(sc, pc, strict=True):
                                         dst.copy_(src)
                                 return
                             if not _low and not _small_decay:
@@ -1141,15 +1156,16 @@ class EMA(Module):
                                 torch._foreach_mul_(half_s, 0.5)
                                 torch._foreach_mul_(half_p, 0.5)
                             else:
-                                half_s = torch._foreach_mul(sc, 0.5)
-                                half_p = torch._foreach_mul(pc, 0.5)
+                                half_s = list(torch._foreach_mul(sc, 0.5))
+                                half_p = list(torch._foreach_mul(pc, 0.5))
                             diffs = torch._foreach_sub(half_s, half_p)
                             if _small_decay:
                                 # When self.decay < 0.5, anchor at half_p and step
                                 # by decay * (half_s - half_p) so 1 - decay never
                                 # rounds to 1 (avoiding -inf doubling overflow at
                                 # +-fmax and cancellation on tiny positive decay).
-                                assert _d is not None
+                                if _d is None:
+                                    raise RuntimeError("_d must be set.")
                                 del half_s
                                 torch._foreach_mul_(diffs, _d)
                                 torch._foreach_add_(half_p, diffs)
@@ -1164,14 +1180,14 @@ class EMA(Module):
                             if hasattr(torch, "_foreach_copy_"):
                                 torch._foreach_copy_(sc, out_list)
                             else:
-                                for dst, src in zip(sc, out_list):
+                                for dst, src in zip(sc, out_list, strict=True):
                                     dst.copy_(src)
                             del out_list, diffs
 
                         s_chunk: List[torch.Tensor] = []
                         p_chunk: List[torch.Tensor] = []
                         chunk_bytes = 0
-                        for sh, pr in zip(shadows_grp, params_grp):
+                        for sh, pr in zip(shadows_grp, params_grp, strict=True):
                             nbytes = sh.numel() * bytes_per_elem
                             if s_chunk and chunk_bytes + nbytes > max_chunk_bytes:
                                 _flush_chunk(s_chunk, p_chunk)
@@ -1182,26 +1198,29 @@ class EMA(Module):
                         if s_chunk:
                             _flush_chunk(s_chunk, p_chunk)
         else:
-            fallback_pairs = pairs
+            fallback_pairs = [(sh, pr) for sh, pr in pairs]
 
-        for shadow, param in fallback_pairs:
-            with torch.inference_mode(shadow.is_inference()), torch.no_grad():
-                param_val = (
-                    param.detach().clone()
-                    if (param.is_inference() and not shadow.is_inference())
-                    else param
+        for fb_shadow, fb_param in fallback_pairs:
+            with torch.inference_mode(fb_shadow.is_inference()), torch.no_grad():
+                param_val: torch.Tensor = (
+                    fb_param.detach().clone()
+                    if (fb_param.is_inference() and not fb_shadow.is_inference())
+                    else fb_param
                 )
+                shadow = fb_shadow
                 if self.decay == 0.0:
                     shadow.copy_(param_val.to(device=shadow.device, dtype=shadow.dtype))
                 elif shadow.dtype in (torch.float16, torch.bfloat16):
                     d_local: Union[float, torch.Tensor]
                     w_local: Union[float, torch.Tensor]
                     if weight_host is not None:
-                        assert decay_host is not None
+                        if decay_host is None:
+                            raise RuntimeError("decay_host must be set.")
                         d_local = decay_host
                         w_local = weight_host
                     else:
-                        assert decay_t is not None and weight_t is not None
+                        if decay_t is None or weight_t is None:
+                            raise RuntimeError("decay_t and weight_t must be set.")
                         d_local = decay_t.to(device=shadow.device, dtype=torch.float32)
                         w_local = weight_t.to(device=shadow.device, dtype=torch.float32)
                     s_f = shadow.float()
@@ -1218,11 +1237,13 @@ class EMA(Module):
                     )
                 else:
                     if weight_host is not None:
-                        assert decay_host is not None
+                        if decay_host is None:
+                            raise RuntimeError("decay_host must be set.")
                         d_local = decay_host
                         w_local = weight_host
                     else:
-                        assert decay_t is not None and weight_t is not None
+                        if decay_t is None or weight_t is None:
+                            raise RuntimeError("decay_t and weight_t must be set.")
                         d_local = decay_t.to(device=shadow.device, dtype=shadow.dtype)
                         w_local = weight_t.to(device=shadow.device, dtype=shadow.dtype)
                     p_dev = param_val.to(device=shadow.device, dtype=shadow.dtype)
@@ -1246,7 +1267,9 @@ class EMA(Module):
         return self.model(*args, **kwargs)
 
     def copy_to_model(self) -> None:
-        for shadow, param in zip(self.shadow_params, self._tracked_params()):
+        for shadow, param in zip(
+            self.shadow_params, self._tracked_params(), strict=True
+        ):
             with torch.inference_mode(param.is_inference()), torch.no_grad():
                 param.copy_(shadow)
 
@@ -1337,9 +1360,9 @@ class EMA(Module):
                 and b.shape == p.shape
                 and b.device == p.device
                 and b.dtype == p.dtype
-                for p, b in zip(tracked, self.backup_params)
+                for p, b in zip(tracked, self.backup_params, strict=True)
             ):
-                for param, backup in zip(tracked, self.backup_params):
+                for param, backup in zip(tracked, self.backup_params, strict=True):
                     backup.copy_(param)
             else:
                 self.backup_params = [param.detach().clone() for param in tracked]
@@ -1347,6 +1370,8 @@ class EMA(Module):
     def restore_to_model(self) -> None:
         if not self.backup_params:
             return
-        for param, backup in zip(self._tracked_params(), self.backup_params):
+        for param, backup in zip(
+            self._tracked_params(), self.backup_params, strict=True
+        ):
             with torch.inference_mode(param.is_inference()), torch.no_grad():
                 param.copy_(backup)

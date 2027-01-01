@@ -160,7 +160,10 @@ def _attach_param_load_observers(
         parts = dotted.split(".")
         parent: nn.Module = root
         for part in parts[:-1]:
-            parent = parent._modules[part]
+            child = parent._modules[part]
+            if child is None:
+                raise RuntimeError(f"Missing submodule {part!r} for {dotted!r}")
+            parent = child
         if skip_root and parent is root:
             continue
         by_submod.setdefault(parent, []).append((dotted, parts[-1]))
@@ -192,9 +195,12 @@ def _attach_param_load_observers(
 
 def _set_submodule_attr(root: nn.Module, dotted_name: str, value, is_param: bool):
     parts = dotted_name.split(".")
-    parent = root
+    parent: nn.Module = root
     for part in parts[:-1]:
-        parent = parent._modules[part]
+        child = parent._modules[part]
+        if child is None:
+            raise RuntimeError(f"Missing submodule {part!r} for {dotted_name!r}")
+        parent = child
     if is_param:
         parent._parameters[parts[-1]] = value
     else:
@@ -590,11 +596,17 @@ class TimestepEmbedder(nn.Module):
         )
 
     def forward(self, time: Tensor) -> Tensor:
+        first_layer = self.mlp[0]
+        weight_dtype = (
+            first_layer.weight.dtype
+            if isinstance(first_layer, nn.Linear)
+            else time.dtype
+        )
         t_freq = _timestep_embedding_unchecked(
             time=time,
             dim=self.frequency_embedding_size,
             max_period=self.max_period,
             time_factor=self.time_factor,
-        ).to(dtype=self.mlp[0].weight.dtype)
+        ).to(dtype=weight_dtype)
         t_emb = self.mlp(t_freq)
         return t_emb

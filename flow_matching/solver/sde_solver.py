@@ -109,7 +109,7 @@ def _align_time_to_state(t: Tensor, state: Tensor) -> Tensor:
     if 0 < t_aligned.ndim < state.ndim:
         t_aligned = unsqueeze_to_match(t_aligned, state)
     if t_aligned.ndim == state.ndim and any(
-        m != 1 and m != s for m, s in zip(t_aligned.shape, state.shape)
+        m != 1 and m != s for m, s in zip(t_aligned.shape, state.shape, strict=True)
     ):
         raise ValueError(
             f"Tensor shape {tuple(t.shape)} cannot broadcast to state shape {tuple(state.shape)}."

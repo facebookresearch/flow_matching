@@ -201,7 +201,7 @@ def _apply_resume_optim_state(
                     cfg.optim[sched_key] = state.optim_schedule[sched_key]
         state.optim_schedule = _build_optim_schedule_snapshot(cfg)
     if explicit_optim_overrides:
-        for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
+        for g, hparams in zip(optimizer.param_groups, orig_opt_hparams, strict=True):
             for field in ("lr", "eps", "weight_decay", "fused"):
                 if field in explicit_optim_overrides and field in hparams:
                     g[field] = hparams[field]
@@ -333,8 +333,8 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         num_parameters = sum(p.numel() for p in model.parameters())
         logger.info(f"Number of parameters in the model: {num_parameters}")
 
-        ddp_kwargs = {"device_ids": [rank]} if device.type == "cuda" else {}
-        model = DDP(model, static_graph=True, **ddp_kwargs)
+        ddp_device_ids = [rank] if device.type == "cuda" else None
+        model = DDP(model, static_graph=True, device_ids=ddp_device_ids)
         logger.info(model)
 
         # Optimizer initialization

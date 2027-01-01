@@ -169,7 +169,12 @@ def _get_hf_dataset_rank0_first(
                 except Exception as exc:
                     local_exc = exc
                     rank0_err[0] = f"{type(exc).__name__}: {exc}"
-            dist.broadcast_object_list(rank0_err, src=0, group=prep_group)
+            if prep_group == dist.GroupMember.NON_GROUP_MEMBER:
+                raise RuntimeError(
+                    "Current rank is not a member of dataset prep group."
+                )
+            pg = prep_group
+            dist.broadcast_object_list(rank0_err, src=0, group=pg)
             if rank0_err[0] is None:
                 if rank != 0:
                     try:
@@ -187,7 +192,7 @@ def _get_hf_dataset_rank0_first(
                     if local_exc is not None
                     else (None, len(ds))
                 )
-                dist.all_gather_object(statuses, status, group=prep_group)
+                dist.all_gather_object(statuses, status, group=pg)
         finally:
             dist.destroy_process_group(prep_group)
         if rank0_err[0] is not None:

@@ -762,7 +762,9 @@ class CFGModelWrapper(ModelWrapper):
             )
         while mask.ndim < u_cond.ndim:
             mask = mask.unsqueeze(-1)
-        if any(m != 1 and m != g for m, g in zip(mask.shape, u_cond.shape)):
+        if any(
+            m != 1 and m != g for m, g in zip(mask.shape, u_cond.shape, strict=True)
+        ):
             raise ValueError(
                 f"Time tensor shape {tuple(t.shape)} cannot broadcast to output shape {tuple(u_cond.shape)}."
             )
